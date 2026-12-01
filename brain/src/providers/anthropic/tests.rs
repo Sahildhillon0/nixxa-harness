@@ -365,7 +365,8 @@ async fn the_request_carries_key_version_tools_caching_and_fallback() {
             "job_status",
             "job_output",
             "job_stop",
-            "notes__search"
+            "notes__search",
+            "propose_plan"
         ]
     );
     assert!(body.get("thinking").is_none(), "Sonnet 5.5 thinks adaptively by default");

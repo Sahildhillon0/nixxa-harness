@@ -114,6 +114,11 @@ pub(crate) fn event(event: &Event) {
         }
         // Message text and streamed tokens are content, not metadata.
         Event::Message { .. } | Event::TextDelta { .. } | Event::ApprovalNeeded { .. } => {}
+        Event::PlanProposed { .. }
+        | Event::PlanStepStarted { .. }
+        | Event::PlanStepFinished { .. }
+        | Event::PlanStopped { .. }
+        | Event::CheckResult { .. } => {}
     }
 }
 

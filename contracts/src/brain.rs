@@ -24,6 +24,13 @@ pub enum Intent {
         /// Short summary of what was done.
         summary: String,
     },
+    /// Propose a plan to be approved as a whole (plan mode).
+    Plan {
+        /// Short summary.
+        summary: String,
+        /// Ordered steps.
+        steps: Vec<crate::PlanStep>,
+    },
 }
 
 /// Token usage and cost of one think step.

@@ -294,7 +294,8 @@ async fn a_local_request_goes_to_the_account_url_without_auth() {
             "job_status",
             "job_output",
             "job_stop",
-            "notes__search"
+            "notes__search",
+            "propose_plan"
         ]
     );
     assert_eq!(body["tools"][0]["type"], "function");

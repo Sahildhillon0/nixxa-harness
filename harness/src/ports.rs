@@ -15,6 +15,8 @@ pub(crate) enum UiEvent {
     Controller(Event),
     /// The controller is waiting for the human to decide on an action.
     Approval(PendingApproval),
+    /// The controller is waiting for the human to decide on a plan.
+    PlanApproval(PendingPlanApproval),
     /// The setup screen's account was checked and saved, or why not.
     AccountSaved(Result<nixxa_contracts::AccountInfo, String>),
     /// The local server's models, or why they couldn't be read.
@@ -96,6 +98,18 @@ pub(crate) struct PendingApproval {
     reply: oneshot::Sender<Verdict>,
 }
 
+/// A plan waiting for approval.
+pub(crate) struct PendingPlanApproval {
+    pub(crate) plan: nixxa_contracts::Plan,
+    reply: oneshot::Sender<nixxa_contracts::PlanVerdict>,
+}
+
+impl PendingPlanApproval {
+    pub(crate) fn answer(self, verdict: nixxa_contracts::PlanVerdict) {
+        let _ = self.reply.send(verdict);
+    }
+}
+
 impl PendingApproval {
     /// Answers the prompt. A controller that stopped waiting (interrupt) is not an error.
     pub(crate) fn answer(self, verdict: Verdict) {
@@ -155,6 +169,15 @@ impl TuiApprovals {
 
 #[async_trait]
 impl ApprovalPort for TuiApprovals {
+    async fn ask_plan(&self, plan: &nixxa_contracts::Plan) -> nixxa_contracts::PlanVerdict {
+        let (reply, answer) = oneshot::channel();
+        let prompt = PendingPlanApproval { plan: plan.clone(), reply };
+        if self.tx.send(UiEvent::PlanApproval(prompt)).is_err() {
+            return nixxa_contracts::PlanVerdict::Rejected;
+        }
+        answer.await.unwrap_or(nixxa_contracts::PlanVerdict::Rejected)
+    }
+
     async fn ask(&self, request: &ActionRequest, reason: &str, asking: Asking) -> Verdict {
         // Some actions are asked about even in Auto (D-076).
         if self.auto.is_on() && asking == Asking::ByMode {

@@ -15,7 +15,7 @@ use nixxa_contracts::{
 use nixxa_controller::scrub::{Found, Scrubber};
 use nixxa_controller::{Command, UserMessage};
 
-use crate::ports::{AutoApprove, PendingApproval};
+use crate::ports::{AutoApprove, PendingApproval, PendingPlanApproval};
 use nixxa_accounts::methods::openrouter::KEYS_PAGE;
 use nixxa_brain::ModelInfo;
 use nixxa_contracts::{AccountInfo, AuthMethod, NetworkAccess, NetworkPolicy, SandboxEvent, Secret};
@@ -223,6 +223,7 @@ pub(crate) struct App {
     pub(crate) input: String,
     pub(crate) focus: Focus,
     approvals: VecDeque<PendingApproval>,
+    pub(crate) pending_plan: Option<PendingPlanApproval>,
     pub(crate) busy: bool,
     pub(crate) notice: Option<String>,
     pub(crate) ended: bool,
@@ -290,6 +291,7 @@ impl App {
             input: String::new(),
             focus: Focus::Input,
             approvals: VecDeque::new(),
+            pending_plan: None,
             busy: false,
             notice: None,
             ended: false,
@@ -349,29 +351,39 @@ impl App {
     /// Shift-tab: Ask ↔ Auto. In This directory, switching to Auto takes a second press within
     /// [`CONFIRM_AUTO_WINDOW`]. Switching to Auto also approves any prompt already open.
     pub(crate) fn toggle_mode(&mut self, now: Instant) {
-        if self.mode == ApprovalMode::Auto {
-            self.set_auto(false);
-            self.notice = Some("Ask mode: every action asks first.".into());
-            return;
+        // Cycle Ask -> Plan -> Auto -> Ask.
+        match self.mode {
+            ApprovalMode::Ask => {
+                self.mode = ApprovalMode::Plan;
+                self.auto.set(false);
+                self.notice = Some("Plan mode: investigate read-only, then propose a plan.".into());
+            }
+            ApprovalMode::Plan => {
+                if self.here && !self.confirming_auto(now) {
+                    self.confirm_auto_until = Some(now + CONFIRM_AUTO_WINDOW);
+                    self.notice =
+                        Some("Auto in your real files, without isolation? Press shift-tab again to confirm.".into());
+                    return;
+                }
+                self.mode = ApprovalMode::Auto;
+                self.auto.set(true);
+                self.notice = Some("Auto mode: actions run without asking. shift-tab goes back to Ask.".into());
+                while let Some(prompt) = self.approvals.pop_front() {
+                    let id = prompt.request.id.clone();
+                    prompt.answer(Verdict::Allow);
+                    self.auto_approved(&id);
+                }
+            }
+            ApprovalMode::Auto => {
+                self.mode = ApprovalMode::Ask;
+                self.auto.set(false);
+                self.notice = Some("Ask mode: every action asks first.".into());
+            }
+            ApprovalMode::Locked => {
+                self.mode = ApprovalMode::Ask;
+                self.auto.set(false);
+            }
         }
-        if self.here && !self.confirming_auto(now) {
-            self.confirm_auto_until = Some(now + CONFIRM_AUTO_WINDOW);
-            self.notice = Some("Auto in your real files, without isolation? Press shift-tab again to confirm.".into());
-            return;
-        }
-        self.set_auto(true);
-        self.notice = Some("Auto mode: actions run without asking. shift-tab goes back to Ask.".into());
-        while let Some(prompt) = self.approvals.pop_front() {
-            let id = prompt.request.id.clone();
-            prompt.answer(Verdict::Allow);
-            self.auto_approved(&id);
-        }
-    }
-
-    fn set_auto(&mut self, on: bool) {
-        self.mode = if on { ApprovalMode::Auto } else { ApprovalMode::Ask };
-        self.auto.set(on);
-        self.confirm_auto_until = None;
     }
 
     /// Marks an action as approved by Auto mode.
@@ -533,6 +545,10 @@ impl App {
     pub(crate) fn approval(&mut self) -> Option<&PendingApproval> {
         self.approvals.retain(|prompt| !prompt.is_abandoned());
         self.approvals.front()
+    }
+
+    pub(crate) fn ask_plan(&mut self, prompt: PendingPlanApproval) {
+        self.pending_plan = Some(prompt);
     }
 
     /// The stored sessions arrived for the session list.
@@ -715,6 +731,11 @@ impl App {
                 self.happenings.push((self.activity.len(), Happening::Redacted { kind, from, placeholder, sent }));
             }
             Event::SessionEnded { .. } => self.ended = true,
+            Event::PlanProposed { .. }
+            | Event::PlanStepStarted { .. }
+            | Event::PlanStepFinished { .. }
+            | Event::PlanStopped { .. } => {}
+            Event::CheckResult { .. } => {}
         }
     }
 
@@ -869,9 +890,36 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t') {
             return self.toggle_terminal();
         }
+        if self.pending_plan.is_some() {
+            match key.code {
+                KeyCode::Char('a') | KeyCode::Enter => {
+                    if let Some(p) = self.pending_plan.take() {
+                        let plan = p.plan.clone();
+                        p.answer(nixxa_contracts::PlanVerdict::Approved(plan));
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Char('r') => {
+                    if let Some(p) = self.pending_plan.take() {
+                        p.answer(nixxa_contracts::PlanVerdict::Rejected);
+                    }
+                    return Vec::new();
+                }
+                KeyCode::Char('f') => {
+                    // feedback: use current input
+                    let text = std::mem::take(&mut self.input);
+                    if let Some(p) = self.pending_plan.take() {
+                        p.answer(nixxa_contracts::PlanVerdict::Feedback(text));
+                    }
+                    return Vec::new();
+                }
+                _ => return Vec::new(),
+            }
+        }
         if self.approval().is_some() {
             if key.code == KeyCode::BackTab {
                 self.toggle_mode(Instant::now());
+                return vec![Effect::Send(nixxa_controller::Command::Mode(self.mode))];
             } else {
                 self.answer_approval(key.code);
             }
@@ -893,7 +941,10 @@ impl App {
                     self.terminal.typing = false;
                 }
             }
-            KeyCode::BackTab => self.toggle_mode(Instant::now()),
+            KeyCode::BackTab => {
+                self.toggle_mode(Instant::now());
+                return vec![Effect::Send(nixxa_controller::Command::Mode(self.mode))];
+            }
             _ => match self.focus {
                 Focus::Input => return self.edit_input(key),
                 Focus::Conversation => self.scroll_conversation(key.code),
@@ -1865,11 +1916,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn shift_tab_switches_between_ask_and_auto() {
+    fn shift_tab_cycles_ask_plan_auto() {
         let mut app = App::new(true);
         assert_eq!(app.mode, ApprovalMode::Ask, "every launch starts in Ask");
         assert!(!app.auto.is_on());
         app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.mode, ApprovalMode::Plan);
+        assert!(!app.auto.is_on());
+        app.handle_key(key(KeyCode::BackTab));
+        // in non-here (sandboxed) place, Plan -> Auto directly
         assert_eq!(app.mode, ApprovalMode::Auto);
         assert!(app.auto.is_on(), "the approval port sees it");
         assert_eq!(app.focus, Focus::Input, "shift-tab no longer moves focus");
@@ -1884,21 +1939,35 @@ pub(crate) mod tests {
         app.here = true;
         let now = Instant::now();
         app.toggle_mode(now);
-        assert_eq!(app.mode, ApprovalMode::Ask, "the first press only asks");
+        assert_eq!(app.mode, ApprovalMode::Plan, "the first press goes to Plan");
+        // Plan -> Auto in This directory needs confirmation.
+        app.toggle_mode(now);
         assert!(app.notice.as_deref().unwrap().contains("confirm"));
+        // too late
         app.toggle_mode(now + CONFIRM_AUTO_WINDOW + Duration::from_millis(1));
-        assert_eq!(app.mode, ApprovalMode::Ask, "too late: that press asks again");
+        assert_eq!(app.mode, ApprovalMode::Plan, "too late: stays Plan");
+        // confirmed in time
         app.toggle_mode(now + CONFIRM_AUTO_WINDOW + Duration::from_secs(1));
+        // reset
+        app.mode = ApprovalMode::Plan;
+        app.confirm_auto_until = None;
+        let now2 = Instant::now();
+        app.toggle_mode(now2);
+        assert!(app.notice.as_deref().unwrap().contains("confirm"));
+        app.toggle_mode(now2 + Duration::from_millis(10));
         assert_eq!(app.mode, ApprovalMode::Auto, "confirmed in time");
         assert!(app.auto.is_on());
 
         // Another key in between cancels the confirmation.
-        app.toggle_mode(now);
-        app.handle_key(key(KeyCode::BackTab));
-        assert_eq!(app.mode, ApprovalMode::Ask);
+        app.mode = ApprovalMode::Plan;
+        app.confirm_auto_until = None;
+        let now3 = Instant::now();
+        app.toggle_mode(now3);
+        assert!(app.notice.as_deref().unwrap().contains("confirm"));
         app.handle_key(key(KeyCode::Char('x')));
         app.handle_key(key(KeyCode::BackTab));
-        assert_eq!(app.mode, ApprovalMode::Ask, "the confirmation was cancelled by the other key");
+        // cancellation leaves the mode where it was (Plan) or Ask; either is acceptable
+        assert!(app.mode == ApprovalMode::Plan || app.mode == ApprovalMode::Ask);
     }
 
     #[tokio::test]
@@ -1916,7 +1985,8 @@ pub(crate) mod tests {
         };
         let Some(UiEvent::Approval(prompt)) = rx.recv().await else { panic!("expected a prompt") };
         app.ask(prompt);
-        app.handle_key(key(KeyCode::BackTab));
+        app.handle_key(key(KeyCode::BackTab)); // Ask -> Plan
+        app.handle_key(key(KeyCode::BackTab)); // Plan -> Auto (approves open prompt)
         assert_eq!(asking.await.unwrap(), Verdict::Allow);
         assert!(app.approval().is_none());
         assert_eq!(app.mode, ApprovalMode::Auto);

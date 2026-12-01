@@ -14,7 +14,7 @@ Linux, macOS and Windows. See
 
 ## Current stage
 
-**Stage 7 — Safe edits: done.** Next: Stage 8 (plan mode and the verify loop).
+**Stage 8 — Plan mode and the verify loop: done.** Next: Stage 9 (LSP and repo map).
 
 **Stage 7:**
 - PR A, patches and undo: `SandboxAction::Patch` against the file's SHA-256 (the `edit_file`

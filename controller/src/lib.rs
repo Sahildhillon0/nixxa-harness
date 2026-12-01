@@ -36,10 +36,11 @@ use futures::StreamExt;
 use tokio::sync::{mpsc, watch};
 
 use nixxa_contracts::{
-    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalPort, Brain, BrainEvent, CheckpointId, Content,
-    Context, Event, EventSink, Intent, JobId, Knowledge, KnowledgeAction, Limits, Message, NewSession, Observation,
-    Outcome, Primer, ProjectPolicy, RedactionSource, Role, Sandbox, SandboxAction, SandboxError, SandboxEvent,
-    SessionId, SessionInfo, Store, StoreError, Timestamp, TurnId, Verdict, WorkspaceDiff, WorkspaceInfo,
+    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalMode, ApprovalPort, Asking, Brain, BrainEvent,
+    CheckpointId, Content, Context, Event, EventSink, Intent, JobId, Knowledge, KnowledgeAction, Limits, Message,
+    NewSession, Observation, Outcome, Plan, PlanStep, PlanVerdict, Primer, ProjectPolicy, RedactionSource, Role,
+    Sandbox, SandboxAction, SandboxError, SandboxEvent, SessionId, SessionInfo, Store, StoreError, Timestamp, TurnId,
+    Verdict, WorkspaceDiff, WorkspaceInfo,
 };
 
 use scrub::Scrubber;
@@ -125,6 +126,10 @@ pub enum Command {
     /// The user accepted a new project policy (#5, D-079): it replaces the one in force, and
     /// the agent is told what changed. Between turns only, like [`Command::Note`].
     Policy(Box<ProjectPolicy>),
+    /// The approval mode changed (shift-tab).
+    Mode(nixxa_contracts::ApprovalMode),
+    /// The checks to run in the verify loop (PR B).
+    Checks(Vec<String>),
 }
 
 /// Tunables for the agent loop.
@@ -150,6 +155,8 @@ pub struct ControllerConfig {
     /// The project policy in force (#5): the user's and the project's rules, layered by the
     /// harness. Enforced at the gate; its prose goes into the instructions, scrubbed.
     pub policy: ProjectPolicy,
+    /// The checks to run in the verify loop (PR B), as command lines.
+    pub checks: Vec<String>,
 }
 
 impl ControllerConfig {
@@ -170,6 +177,7 @@ impl ControllerConfig {
             wake_delay: DEFAULT_WAKE_DELAY,
             scrubber,
             policy: ProjectPolicy::default(),
+            checks: Vec::new(),
         }
     }
 }
@@ -202,6 +210,8 @@ enum Opening {
     User(UserMessage),
     /// Jobs the agent was waiting on ended; these woke it.
     Wake(Vec<JobId>),
+    /// A fix turn after failed checks.
+    Fix(Vec<String>),
 }
 
 /// What the idle loop hands back.
@@ -260,6 +270,14 @@ pub struct Controller {
     newest: Option<CheckpointId>,
     /// The policy's section of the instructions, its prose scrubbed (#5).
     project_rules: String,
+    /// A plan the brain just proposed and not yet approved (plan mode).
+    pending_plan: Option<nixxa_contracts::Plan>,
+    /// The current approval mode.
+    mode: ApprovalMode,
+    /// Whether files changed during the current turn.
+    files_changed: bool,
+    /// Iterations left in the current verify loop.
+    check_iterations: u32,
 }
 
 impl Controller {
@@ -288,6 +306,10 @@ impl Controller {
             notes: Vec::new(),
             newest: None,
             project_rules: String::new(),
+            pending_plan: None,
+            mode: ApprovalMode::Ask,
+            files_changed: false,
+            check_iterations: 5,
         }
     }
 
@@ -364,6 +386,9 @@ impl Controller {
                     }
                     self.emit(Event::Message { turn: turn.clone(), message: message.clone() });
                 }
+                Content::Plan { .. } => {
+                    self.emit(Event::Message { turn: turn.clone(), message: message.clone() });
+                }
                 Content::Action { request } => {
                     unanswered.push(request.clone());
                     self.emit(Event::ActionProposed { turn: turn.clone(), request: request.clone() });
@@ -412,6 +437,7 @@ impl Controller {
         let content = match message.content {
             Content::Text { text } => Content::Text { text: clean(&text) },
             Content::Summary { text } => Content::Summary { text: clean(&text) },
+            Content::Plan { summary, steps } => Content::Plan { summary: clean(&summary), steps: steps.clone() },
             Content::Action { request } => {
                 Content::Action { request: self.checked(scrub_strings(&request, &mut clean))? }
             }
@@ -509,34 +535,48 @@ impl Controller {
         let mut shutting_down = false;
         // Turns started for ended jobs since the user last wrote.
         let mut wakes = 0u32;
+        let mut fix_failures: Option<Vec<String>> = None;
         while !shutting_down {
-            let next = match queued.pop_front() {
-                Some(command) => Next::Command(command),
-                None => self.idle(&mut commands, &mut sandbox, wakes).await,
-            };
-            let opening = match next {
-                Next::Command(Command::UserMessage(message)) => {
-                    jobs::lock(&self.jobs).user_spoke();
-                    wakes = 0;
-                    Opening::User(message)
-                }
-                Next::Command(Command::Note(text)) => {
-                    self.note(text).await;
-                    continue;
-                }
-                Next::Command(Command::Undo { to, seen }) => {
-                    self.undo(to, seen).await;
-                    continue;
-                }
-                Next::Command(Command::Policy(policy)) => {
-                    self.set_policy(*policy).await;
-                    continue;
-                }
-                Next::Command(Command::Interrupt) => continue,
-                Next::Command(Command::Shutdown) => break,
-                Next::Wake => {
-                    wakes += 1;
-                    Opening::Wake(jobs::lock(&self.jobs).waking())
+            let opening = if let Some(failures) = fix_failures.take() {
+                Opening::Fix(failures)
+            } else {
+                let next = match queued.pop_front() {
+                    Some(command) => Next::Command(command),
+                    None => self.idle(&mut commands, &mut sandbox, wakes).await,
+                };
+                match next {
+                    Next::Command(Command::UserMessage(message)) => {
+                        jobs::lock(&self.jobs).user_spoke();
+                        wakes = 0;
+                        self.check_iterations = 5;
+                        Opening::User(message)
+                    }
+                    Next::Command(Command::Note(text)) => {
+                        self.note(text).await;
+                        continue;
+                    }
+                    Next::Command(Command::Undo { to, seen }) => {
+                        self.undo(to, seen).await;
+                        continue;
+                    }
+                    Next::Command(Command::Policy(policy)) => {
+                        self.set_policy(*policy).await;
+                        continue;
+                    }
+                    Next::Command(Command::Mode(mode)) => {
+                        self.mode = mode;
+                        continue;
+                    }
+                    Next::Command(Command::Checks(checks)) => {
+                        self.config.checks = checks;
+                        continue;
+                    }
+                    Next::Command(Command::Interrupt) => continue,
+                    Next::Command(Command::Shutdown) => break,
+                    Next::Wake => {
+                        wakes += 1;
+                        Opening::Wake(jobs::lock(&self.jobs).waking())
+                    }
                 }
             };
             if self.session.is_none() {
@@ -559,7 +599,9 @@ impl Controller {
                                 command @ (Command::UserMessage(_)
                                 | Command::Note(_)
                                 | Command::Undo { .. }
-                                | Command::Policy(_)),
+                                | Command::Policy(_)
+                                | Command::Mode(_)
+                                | Command::Checks(_)),
                             ) => {
                                 queued.push_back(command)
                             }
@@ -576,7 +618,28 @@ impl Controller {
                     }
                 }
             }
-            self.emit(Event::TurnDone { turn });
+            self.emit(Event::TurnDone { turn: turn.clone() });
+            // Verify loop: run checks after a turn that changed files.
+            if self.files_changed && !self.config.checks.is_empty() && self.session.is_some() {
+                self.files_changed = false;
+                let failures = self.run_checks_once(&turn).await;
+                if let Some(failures) = failures {
+                    if self.check_iterations == 0 {
+                        let message = Message::text(
+                            Role::System,
+                            format!("Checks still failing; loop ended: {}", failures.join("; ")),
+                            self.now(),
+                        );
+                        self.record_message(&turn, message, true).await;
+                        // report finished? emit PlanStopped-like? Use CheckResult already emitted.
+                    } else {
+                        self.check_iterations -= 1;
+                        fix_failures = Some(failures);
+                    }
+                } else {
+                    self.check_iterations = 5;
+                }
+            }
         }
         if let Some(session) = self.session.take() {
             self.emit(Event::SessionEnded { session: session.id });
@@ -713,6 +776,255 @@ impl Controller {
         self.note(text).await;
     }
 
+    /// Runs an approved plan: validates, asks approval, runs steps in order.
+    async fn run_plan(&mut self, turn: &TurnId, plan: Plan) -> Flow {
+        // Budget check: a plan longer than the budget is refused before approval.
+        let budget = self.max_steps() as usize;
+        if plan.steps.len() > budget {
+            let reason = format!("the plan has {} steps, more than the budget of {}", plan.steps.len(), budget);
+            let message = Message::text(Role::System, format!("Plan refused: {reason}."), self.now());
+            self.record_message(turn, message, true).await;
+            self.emit(Event::PlanStopped { why: reason });
+            return Flow::Continue;
+        }
+
+        // Validate each patch step now: gate, protected paths, hash. Commands through gate.
+        let mut reasons: Vec<String> = Vec::new();
+        for step in &plan.steps {
+            match step {
+                PlanStep::Patch { path, edits, expected_hash, .. } => {
+                    let action = SandboxAction::Patch {
+                        path: path.clone(),
+                        edits: edits.clone(),
+                        expected_hash: expected_hash.clone(),
+                    };
+                    let request = ActionRequest {
+                        id: ActionId::new(format!("plan-{}", step.id())),
+                        action: Action::Sandbox { action },
+                        reason: None,
+                    };
+                    let (verdict, _) = policy::gate(&request, &self.config.policy, &self.config.workspace.root);
+                    if let Verdict::Deny(r) = verdict {
+                        reasons.push(format!("step `{}`: {r}", step.id()));
+                    }
+                    // Hash check: read the file.
+                    let read_req = ActionRequest {
+                        id: ActionId::new(format!("plan-read-{}", step.id())),
+                        action: Action::Sandbox { action: SandboxAction::ReadFile { path: path.clone() } },
+                        reason: None,
+                    };
+                    if let Ok(obs) =
+                        self.sandbox.execute(read_req.id.clone(), SandboxAction::ReadFile { path: path.clone() }).await
+                    {
+                        if let Outcome::File { hash, .. } = obs.outcome {
+                            if hash != *expected_hash {
+                                reasons.push(format!("step `{}`: stale hash (file is now {})", step.id(), hash));
+                            }
+                        }
+                    }
+                }
+                PlanStep::Exec { command, .. } => {
+                    let action = SandboxAction::Exec {
+                        command: command.clone(),
+                        cwd: None,
+                        timeout_ms: None,
+                        background: false,
+                    };
+                    let request = ActionRequest {
+                        id: ActionId::new(format!("plan-{}", step.id())),
+                        action: Action::Sandbox { action },
+                        reason: None,
+                    };
+                    let (verdict, _) = policy::gate(&request, &self.config.policy, &self.config.workspace.root);
+                    if let Verdict::Deny(r) = verdict {
+                        reasons.push(format!("step `{}`: {r}", step.id()));
+                    }
+                }
+            }
+        }
+        if !reasons.is_empty() {
+            let text = format!("Plan invalid, not shown: {}", reasons.join("; "));
+            let message = Message::text(Role::System, text.clone(), self.now());
+            self.record_message(turn, message, true).await;
+            self.emit(Event::PlanStopped { why: text });
+            return Flow::Continue;
+        }
+
+        // Approval.
+        let verdict = match cancellable(&self.cancel, self.approvals.ask_plan(&plan)).await {
+            Some(v) => v,
+            None => {
+                let observation = Message::text(Role::System, INTERRUPTED, self.now());
+                self.record_message(turn, observation, true).await;
+                return Flow::Cancelled;
+            }
+        };
+        let approved = match verdict {
+            PlanVerdict::Approved(p) => p,
+            PlanVerdict::Rejected => {
+                let message = Message::text(Role::System, "Plan rejected.", self.now());
+                self.record_message(turn, message, true).await;
+                self.emit(Event::PlanStopped { why: "rejected".into() });
+                return Flow::Continue;
+            }
+            PlanVerdict::Feedback(text) => {
+                let message = Message::text(Role::System, format!("Plan feedback: {text}"), self.now());
+                self.record_message(turn, message, true).await;
+                self.emit(Event::PlanStopped { why: "feedback".into() });
+                return Flow::Continue;
+            }
+        };
+
+        // Removed steps.
+        let original_ids: Vec<String> = plan.steps.iter().map(|s| s.id().to_string()).collect();
+        let approved_ids: Vec<String> = approved.steps.iter().map(|s| s.id().to_string()).collect();
+        let removed: Vec<String> = original_ids.iter().filter(|id| !approved_ids.contains(id)).cloned().collect();
+        if !removed.is_empty() {
+            let message = Message::text(Role::System, format!("Removed steps: {}", removed.join(", ")), self.now());
+            self.record_message(turn, message, true).await;
+        }
+
+        // Checkpoint before first step.
+        let cancel = self.cancel.clone();
+        if cancellable(&cancel, self.checkpoint(turn, None)).await.is_none() {
+            let message = Message::text(Role::System, INTERRUPTED, self.now());
+            self.record_message(turn, message, true).await;
+            return Flow::Cancelled;
+        }
+
+        // Run steps in order.
+        for step in &approved.steps {
+            if *self.cancel.borrow() {
+                // check cancel
+                let message = Message::text(Role::System, INTERRUPTED, self.now());
+                self.record_message(turn, message, true).await;
+                self.emit(Event::PlanStopped { why: "interrupted".into() });
+                return Flow::Cancelled;
+            }
+            let step_id = step.id().to_string();
+            self.emit(Event::PlanStepStarted { turn: turn.clone(), step: step_id.clone() });
+            match step {
+                PlanStep::Patch { path, edits, expected_hash, .. } => {
+                    let action = SandboxAction::Patch {
+                        path: path.clone(),
+                        edits: edits.clone(),
+                        expected_hash: expected_hash.clone(),
+                    };
+                    let id = ActionId::new(format!("plan-{}", step_id));
+                    match cancellable(&self.cancel, self.sandbox.execute(id.clone(), action)).await {
+                        None => {
+                            let message = Message::text(Role::System, INTERRUPTED, self.now());
+                            self.record_message(turn, message, true).await;
+                            self.emit(Event::PlanStopped { why: "interrupted".into() });
+                            return Flow::Cancelled;
+                        }
+                        Some(Ok(obs)) => {
+                            let ok = matches!(obs.outcome, Outcome::Patched { .. });
+                            self.emit(Event::ActionFinished { turn: turn.clone(), observation: obs.clone() });
+                            self.emit(Event::PlanStepFinished { turn: turn.clone(), step: step_id.clone() });
+                            if !ok {
+                                let why = "patch failed or stale hash".to_string();
+                                let message = Message::text(Role::System, format!("Plan stopped: {why}."), self.now());
+                                self.record_message(turn, message, true).await;
+                                self.emit(Event::PlanStopped { why });
+                                return Flow::Continue;
+                            }
+                        }
+                        Some(Err(err)) => {
+                            let why = err.to_string();
+                            self.emit(Event::Error { turn: Some(turn.clone()), message: why.clone() });
+                            self.emit(Event::PlanStopped { why: why.clone() });
+                            return Flow::Finish;
+                        }
+                    }
+                }
+                PlanStep::Exec { command, cwd, timeout_ms, expect_failure, .. } => {
+                    let action = SandboxAction::Exec {
+                        command: command.clone(),
+                        cwd: cwd.clone(),
+                        timeout_ms: *timeout_ms,
+                        background: false,
+                    };
+                    let id = ActionId::new(format!("plan-{}", step_id));
+                    match cancellable(&self.cancel, self.sandbox.execute(id.clone(), action)).await {
+                        None => {
+                            let message = Message::text(Role::System, INTERRUPTED, self.now());
+                            self.record_message(turn, message, true).await;
+                            self.emit(Event::PlanStopped { why: "interrupted".into() });
+                            return Flow::Cancelled;
+                        }
+                        Some(Ok(obs)) => {
+                            let failed = match &obs.outcome {
+                                Outcome::Failed { .. } => true,
+                                Outcome::Denied { .. } => true,
+                                Outcome::Exec { exit_code, .. } => exit_code.is_none_or(|c| c != 0),
+                                _ => false,
+                            };
+                            self.emit(Event::ActionFinished { turn: turn.clone(), observation: obs.clone() });
+                            self.emit(Event::PlanStepFinished { turn: turn.clone(), step: step_id.clone() });
+                            if failed && !expect_failure {
+                                let why = "command failed".to_string();
+                                let message = Message::text(Role::System, format!("Plan stopped: {why}."), self.now());
+                                self.record_message(turn, message, true).await;
+                                self.emit(Event::PlanStopped { why });
+                                return Flow::Continue;
+                            }
+                        }
+                        Some(Err(err)) => {
+                            let why = err.to_string();
+                            self.emit(Event::Error { turn: Some(turn.clone()), message: why.clone() });
+                            self.emit(Event::PlanStopped { why: why.clone() });
+                            return Flow::Finish;
+                        }
+                    }
+                }
+            }
+        }
+        let message = Message::text(Role::System, "Plan finished.", self.now());
+        self.record_message(turn, message, true).await;
+        Flow::Continue
+    }
+
+    /// Runs the configured checks once. Returns the failures, if any.
+    async fn run_checks_once(&mut self, turn: &TurnId) -> Option<Vec<String>> {
+        let mut failures = Vec::new();
+        for cmd in self.config.checks.clone() {
+            let id = ActionId::new(format!("check-{}", cmd));
+            match self
+                .sandbox
+                .execute(
+                    id.clone(),
+                    SandboxAction::Exec { command: cmd.clone(), cwd: None, timeout_ms: None, background: false },
+                )
+                .await
+            {
+                Ok(obs) => {
+                    let (exit_code, output) = match &obs.outcome {
+                        Outcome::Exec { exit_code, stdout, stderr } => (*exit_code, format!("{stdout}\n{stderr}")),
+                        Outcome::Failed { message } => (None, message.clone()),
+                        _ => (None, String::new()),
+                    };
+                    let failed = (exit_code != Some(0)) || matches!(obs.outcome, Outcome::Failed { .. });
+                    self.emit(Event::CheckResult {
+                        turn: Some(turn.clone()),
+                        check: cmd.clone(),
+                        command: cmd.clone(),
+                        exit_code,
+                        duration_ms: obs.duration_ms,
+                        output: output.clone(),
+                    });
+                    if failed {
+                        failures.push(format!("{cmd}: {}", output.trim()));
+                    }
+                }
+                Err(err) => {
+                    failures.push(format!("{cmd}: {err}"));
+                }
+            }
+        }
+        if failures.is_empty() { None } else { Some(failures) }
+    }
+
     /// Gives the agent the notices it hasn't been told about, at a step.
     async fn give_notes(&mut self, turn: &TurnId) {
         if self.notes.is_empty() {
@@ -738,6 +1050,7 @@ impl Controller {
     /// system message saying so (recorded, so a resumed session reads naturally); the job notes
     /// follow at its first step.
     async fn run_turn(&mut self, opening: Opening, turn: &TurnId) {
+        self.files_changed = false;
         match opening {
             Opening::User(message) => {
                 self.emit(Event::TurnStarted { turn: turn.clone() });
@@ -747,6 +1060,12 @@ impl Controller {
                 self.emit(Event::WakeUp { turn: turn.clone(), jobs });
                 self.emit(Event::TurnStarted { turn: turn.clone() });
                 let message = Message::text(Role::System, WAKE, self.now());
+                self.record_message(turn, message, true).await;
+            }
+            Opening::Fix(failures) => {
+                self.emit(Event::TurnStarted { turn: turn.clone() });
+                let text = format!("Checks failed:\n{}", failures.join("\n"));
+                let message = Message::text(Role::System, text, self.now());
                 self.record_message(turn, message, true).await;
             }
         }
@@ -834,6 +1153,18 @@ impl Controller {
                             self.store_message(turn, &message).await;
                             done = true;
                         }
+                        Intent::Plan { summary, steps } => {
+                            let content = Content::Plan { summary: summary.clone(), steps: steps.clone() };
+                            let message = Message { role: Role::Agent, content, at: self.now() };
+                            self.record_message(turn, message, true).await;
+                            self.emit(Event::PlanProposed {
+                                turn: turn.clone(),
+                                summary: summary.clone(),
+                                steps: steps.clone(),
+                            });
+                            self.pending_plan = Some(Plan { summary, steps });
+                            done = true;
+                        }
                     }
                 }
                 Err(err) => {
@@ -849,6 +1180,9 @@ impl Controller {
                 message: "the brain ended its step without an intent".into(),
             });
             return Flow::Finish;
+        }
+        if let Some(plan) = self.pending_plan.take() {
+            return self.run_plan(turn, plan).await;
         }
         while let Some(request) = pending.pop_front() {
             match self.act(turn, request).await {
@@ -888,6 +1222,34 @@ impl Controller {
     /// history never holds a proposal without its result.
     async fn act(&mut self, turn: &TurnId, request: ActionRequest) -> Flow {
         let (verdict, asking) = policy::gate(&request, &self.config.policy, &self.config.workspace.root);
+        // Plan mode investigation: reads run freely; anything that changes state is refused and
+        // must go into the plan. The policy's own denials stand.
+        let (verdict, asking) = if self.mode == ApprovalMode::Plan {
+            match verdict {
+                Verdict::Ask(_) => {
+                    let read_only =
+                        matches!(
+                            &request.action,
+                            Action::Sandbox { action }
+                                if matches!(
+                                    action,
+                                    SandboxAction::ReadFile { .. }
+                                        | SandboxAction::ListDir { .. }
+                                        | SandboxAction::JobStatus { .. }
+                                        | SandboxAction::JobOutput { .. }
+                                )
+                        ) || matches!(&request.action, Action::Knowledge { action: KnowledgeAction::Call { .. } });
+                    if read_only {
+                        (Verdict::Allow, Asking::ByMode)
+                    } else {
+                        (Verdict::Deny("refused in plan mode: put it in the plan instead".into()), Asking::ByMode)
+                    }
+                }
+                other => (other, asking),
+            }
+        } else {
+            (verdict, asking)
+        };
         let verdict = match verdict {
             Verdict::Ask(reason) => {
                 self.emit(Event::ApprovalNeeded {
@@ -914,6 +1276,7 @@ impl Controller {
         if verdict == Verdict::Allow {
             if let Action::Sandbox { action } = &request.action {
                 if action.changes_files() {
+                    self.files_changed = true;
                     let cancel = self.cancel.clone();
                     match cancellable(&cancel, self.checkpoint(turn, Some(&request))).await {
                         Some(taken) => checkpoint = taken,
@@ -1149,6 +1512,9 @@ impl Controller {
         let content = match &message.content {
             Content::Text { text } => Content::Text { text: scrubber.scrub(text).text },
             Content::Summary { text } => Content::Summary { text: scrubber.scrub(text).text },
+            Content::Plan { summary, steps } => {
+                Content::Plan { summary: scrubber.scrub(summary).text, steps: steps.clone() }
+            }
             Content::Action { request } => Content::Action { request: self.request_for_record(request)? },
             Content::Observation { observation } => {
                 let observation = scrub_strings(observation, |text| scrubber.scrub(text).text);

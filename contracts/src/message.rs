@@ -53,6 +53,13 @@ pub enum Content {
         /// The summary.
         text: String,
     },
+    /// A plan the agent proposed (plan mode).
+    Plan {
+        /// Short summary.
+        summary: String,
+        /// Ordered steps.
+        steps: Vec<crate::PlanStep>,
+    },
 }
 
 /// One conversation entry.

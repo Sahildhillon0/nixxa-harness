@@ -60,7 +60,7 @@ pub(crate) fn messages(system: &str, conversation: &[Message], trimmed: bool) ->
                 turns.push(Turn::Tool { id: observation.action_id.as_str().to_string(), content });
             }
             // Never part of the model's message (D-029).
-            (_, Content::Reasoning { .. } | Content::Summary { .. }) => {}
+            (_, Content::Reasoning { .. } | Content::Summary { .. } | Content::Plan { .. }) => {}
         }
     }
     let mut out = vec![json!({ "role": "system", "content": system })];

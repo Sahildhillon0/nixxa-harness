@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::{ActionRequest, Event, Verdict};
+use crate::{ActionRequest, Event, Plan, PlanVerdict, Verdict};
 
 /// Whether the approval mode may answer for the human.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -24,6 +24,9 @@ pub enum Asking {
 pub trait ApprovalPort: Send + Sync {
     /// Shows the request and the policy's reason, and waits for a decision.
     async fn ask(&self, request: &ActionRequest, reason: &str, asking: Asking) -> Verdict;
+
+    /// Shows a plan and waits for approval, removal, editing, rejection or feedback.
+    async fn ask_plan(&self, plan: &Plan) -> PlanVerdict;
 }
 
 /// Receives events from the controller. Must not block; buffer or drop instead.

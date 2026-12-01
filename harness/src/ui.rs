@@ -110,6 +110,9 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     if prompt_over.area() > 0 {
         draw_approval(frame, app, theme, prompt_over);
     }
+    if app.pending_plan.is_some() {
+        draw_plan(frame, app, theme, body);
+    }
     draw_setup(frame, app, theme, body);
     draw_sessions(frame, app, theme, body);
     draw_network(frame, app, theme, body);
@@ -575,6 +578,8 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
         }
     } else if app.focus == Focus::Terminal && app.terminal.share.is_some() {
         "↑/↓ first line · shift-↑/↓ last line · a all · enter put in the message · esc cancel".to_string()
+    } else if app.pending_plan.is_some() {
+        "a approve · r reject · f send feedback · shift-tab mode".to_string()
     } else if app.approval().is_some() {
         match &app.notice {
             Some(notice) if app.confirming_auto(std::time::Instant::now()) => safe::line(notice),
@@ -593,8 +598,12 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
             "enter send · tab focus · shift-tab ask/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
         )
     };
+    let mode = match app.mode {
+        ApprovalMode::Auto => "mode: AUTO ".to_string(),
+        ApprovalMode::Plan => "mode: PLAN ".to_string(),
+        _ => "mode: ask ".to_string(),
+    };
     let auto = app.mode == ApprovalMode::Auto;
-    let mode = if auto { "mode: AUTO ".to_string() } else { "mode: ask ".to_string() };
     let urgent = app.place.is_some()
         || app.setup.is_some()
         || app.sessions.is_some()
@@ -1168,6 +1177,30 @@ fn state_line(state: &SetupState, idle: &str, checking: &str, theme: Theme) -> L
     }
 }
 
+fn draw_plan(frame: &mut Frame, app: &mut App, _theme: Theme, over: Rect) {
+    let Some(pending) = &app.pending_plan else { return };
+    let plan = &pending.plan;
+    let area = over;
+    let block = Block::default().title("Plan").borders(Borders::ALL);
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::styled(safe::line(&plan.summary), Style::default().add_modifier(Modifier::BOLD)));
+    lines.push(Line::raw(""));
+    for step in &plan.steps {
+        match step {
+            nixxa_contracts::PlanStep::Patch { id, path, .. } => {
+                lines.push(Line::raw(format!("{}: patch {}", id, safe::line(path))));
+            }
+            nixxa_contracts::PlanStep::Exec { id, command, .. } => {
+                lines.push(Line::raw(format!("{}: {}", id, safe::line(command))));
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 fn draw_approval(frame: &mut Frame, app: &mut App, theme: Theme, over: Rect) {
     let Some(prompt) = app.approval() else { return };
     let (kind, target) = describe(&prompt.request);
@@ -1392,6 +1425,7 @@ pub(crate) mod tests {
     fn the_status_line_shows_the_approval_mode() {
         let mut app = App::new(false);
         assert!(screen(&mut app, 120, 24).lines().last().unwrap().contains("mode: ask"));
+        app.handle_key(key(KeyCode::BackTab));
         app.handle_key(key(KeyCode::BackTab));
         assert!(screen(&mut app, 120, 24).lines().last().unwrap().contains("mode: AUTO"));
     }

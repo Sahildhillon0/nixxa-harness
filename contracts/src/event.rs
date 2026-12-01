@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccountRef, ActionId, ActionRequest, ApprovalMode, BrainInfo, CheckpointId, JobId, Message, Observation,
+    AccountRef, ActionId, ActionRequest, ApprovalMode, BrainInfo, CheckpointId, JobId, Message, Observation, PlanStep,
     RedactionSource, SandboxCapabilities, SessionId, SourceInfo, TurnId, Usage, WorkspaceDiff,
 };
 
@@ -168,6 +168,49 @@ pub enum Event {
         /// The user chose to send this one, in their own message, as it is: the agent got the
         /// value; the session's record still holds the placeholder.
         sent: bool,
+    },
+    /// A plan was proposed (plan mode).
+    PlanProposed {
+        /// The turn.
+        turn: TurnId,
+        /// Short summary.
+        summary: String,
+        /// Ordered steps.
+        steps: Vec<PlanStep>,
+    },
+    /// A plan step started running.
+    PlanStepStarted {
+        /// The turn.
+        turn: TurnId,
+        /// The step id.
+        step: String,
+    },
+    /// A plan step finished running.
+    PlanStepFinished {
+        /// The turn.
+        turn: TurnId,
+        /// The step id.
+        step: String,
+    },
+    /// A plan run stopped.
+    PlanStopped {
+        /// Why.
+        why: String,
+    },
+    /// A check from the verify loop ran.
+    CheckResult {
+        /// The turn, if any.
+        turn: Option<TurnId>,
+        /// The check's name.
+        check: String,
+        /// The command run.
+        command: String,
+        /// Exit code.
+        exit_code: Option<i32>,
+        /// Duration in ms.
+        duration_ms: u64,
+        /// Trimmed output.
+        output: String,
     },
     /// A turn finished.
     TurnDone {

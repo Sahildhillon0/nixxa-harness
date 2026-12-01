@@ -6,6 +6,7 @@
 
 mod app;
 mod browser;
+mod checks;
 #[cfg(target_os = "linux")]
 mod copy;
 mod logging;

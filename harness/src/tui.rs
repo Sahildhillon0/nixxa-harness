@@ -132,8 +132,10 @@ fn start_session(
     scrubber: Arc<Scrubber>,
 ) -> Session {
     let (commands, rx) = mpsc::channel(32);
+    let root = workspace.root.clone();
     let mut controller = wiring::controller(brain.clone(), account.clone(), workspace, workplace, store, ui, scrubber);
     let ui_tx = ui.tx.clone();
+    let commands_for_checks = commands.clone();
     let task = tokio::spawn(async move {
         let started = match &resume {
             Some(id) => {
@@ -145,6 +147,7 @@ fn start_session(
             let _ = ui_tx.send(UiEvent::Controller(nixxa_contracts::Event::Error { turn: None, message }));
             return;
         }
+        let _ = commands_for_checks.send(Command::Checks(crate::checks::detect(&root))).await;
         controller.run(rx).await;
     });
     Session { commands, task, brain, account }
@@ -810,6 +813,7 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
             }
         }
         UiEvent::Approval(prompt) => app.ask(prompt),
+        UiEvent::PlanApproval(prompt) => app.ask_plan(prompt),
         UiEvent::AutoApproved(id) => app.auto_approved(&id),
         UiEvent::AccountSaved(result) => app.account_saved(&result),
         UiEvent::ModelsListed(result) => app.models_listed(result),

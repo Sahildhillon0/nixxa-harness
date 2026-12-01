@@ -441,7 +441,8 @@ pub(crate) mod tests {
                 | UiEvent::SignedIn(_)
                 | UiEvent::SessionsListed(_)
                 | UiEvent::UndoDiff { .. }
-                | UiEvent::SessionsFound { .. } => panic!("no setup or session list in this test"),
+                | UiEvent::SessionsFound { .. }
+                | UiEvent::PlanApproval(_) => panic!("no setup or session list in this test"),
             }
         }
     }

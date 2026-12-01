@@ -89,6 +89,11 @@ pub(crate) fn build(context: &Context) -> (Vec<Value>, ToolMap) {
             },
         );
     }
+    // Plan mode: propose one plan for approval as a whole. Only offered when there are other tools,
+    // so an empty context stays tool-less.
+    if !definitions.is_empty() {
+        definitions.push(propose_plan_definition());
+    }
     (definitions, map)
 }
 
@@ -314,6 +319,47 @@ fn sandbox_action(
     })
 }
 
+/// Tool definition for proposing a plan (plan mode).
+pub(crate) fn propose_plan_definition() -> Value {
+    json!({
+        "name": "propose_plan",
+        "description": "Propose a plan to be approved as a whole: ordered edits (as diffs) and commands. \
+                        Investigate read-only first (read files, list dirs, check job status/output, read \
+                        knowledge). Each patch step carries the file's hash from read_file; each exec step \
+                        the command. Say what each step expects. Only propose a plan you have checked.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "summary": { "type": "string", "description": "Short summary of the plan." },
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["patch", "exec"] },
+                            "id": { "type": "string", "description": "Stable id for this step." },
+                            "path": { "type": "string" },
+                            "edits": { "type": "array", "items": { "type": "object", "properties": { "search": { "type": "string" }, "replace": { "type": "string" } }, "required": ["search", "replace"], "additionalProperties": false } },
+                            "expected_hash": { "type": "string" },
+                            "command": { "type": "string" },
+                            "cwd": { "type": "string" },
+                            "timeout_ms": { "type": "integer" },
+                            "expect": { "type": "string" },
+                            "checks": { "type": "array", "items": { "type": "string" } },
+                            "expect_failure": { "type": "boolean" }
+                        },
+                        "required": ["kind", "id"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["summary", "steps"],
+            "additionalProperties": false
+        }
+    })
+}
+
 /// Checks a knowledge tool's input against the top level of its JSON Schema: required keys,
 /// no extra keys when `additionalProperties` is false, and each property's declared type.
 fn check_against_schema(name: &str, input: &Map<String, Value>, schema: &Value) -> Result<(), BrainError> {
@@ -450,7 +496,7 @@ mod tests {
     fn only_tools_in_the_context_are_offered() {
         let (definitions, _) = build(&context(vec![SandboxActionKind::Exec, SandboxActionKind::ReadFile], vec![]));
         let names: Vec<_> = definitions.iter().map(|d| d["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["exec", "read_file"]);
+        assert_eq!(names, vec!["exec", "read_file", "propose_plan"]);
         assert!(build(&context(vec![], vec![])).0.is_empty());
     }
 

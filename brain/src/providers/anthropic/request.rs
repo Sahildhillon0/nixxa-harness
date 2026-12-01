@@ -59,6 +59,7 @@ fn block_for(message: &Message, keep_reasoning: bool) -> Option<(&'static str, V
         // Never part of the model's message (D-029); the controller doesn't send it, and if it
         // ever did, sending it would edit the history.
         (_, Content::Summary { .. }) => return None,
+        (_, Content::Plan { .. }) => return None,
     })
 }
 
