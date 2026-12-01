@@ -205,3 +205,32 @@ async fn a_restore_leaves_protected_paths_as_they_are() {
     assert!(undone.changes.iter().all(|c| !c.path.starts_with("migrations")), "{undone:?}");
     assert!(undone.not_covered.iter().any(|n| n.contains("migrations/** (protected")), "{undone:?}");
 }
+
+#[tokio::test]
+async fn a_path_that_became_a_link_is_left_unmounted_and_the_sandbox_still_starts() {
+    // Between the rules and a later start of the daemon, a directory above a protected path is
+    // swapped for a link to a host directory (a command racing the walk, a checkout, an undo).
+    let scratch = Scratch::new("protect-swapped");
+    let ws = tree(&scratch);
+    let outside = std::env::temp_dir().join(format!("nixxa-protect-outside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("host.txt"), "host\n").unwrap();
+    let Some(sb) = protected(&ws, &["db/migrations/**"]).await else { return };
+    std::fs::rename(ws.join("db"), ws.join("db.real")).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("db")).unwrap();
+    // The daemon starts with the paths kept when the rules were given (bubblewrap refuses a mount onto a link, and would follow one in its
+    // source), and nothing of the host directory is reachable or changed.
+    let out = sh_out(&sb, "cat db/host.txt; touch db/new.txt; echo started").await;
+    assert!(out.contains("started"), "{out}");
+    assert!(!out.contains("host\n"), "the host directory was mounted: {out}");
+    assert!(!outside.join("new.txt").exists());
+    // Swapped back and the rules given again, the protection is mounted.
+    std::fs::remove_file(ws.join("db")).unwrap();
+    std::fs::rename(ws.join("db.real"), ws.join("db")).unwrap();
+    let protection = sb.protect(vec!["db/migrations/**".into()]).await.unwrap();
+    assert_eq!(protection.kept, ["db/migrations"]);
+    sh(&sb, "touch db/migrations/002.sql; mv db gone-db").await;
+    unchanged(&ws);
+    let _ = std::fs::remove_dir_all(&outside);
+}

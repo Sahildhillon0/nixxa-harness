@@ -80,6 +80,23 @@ fn resolved(root: &Path, path: &str) -> Option<String> {
     Some(real.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
 }
 
+/// Whether the workspace-relative `rel` exists under `root` with no symbolic link on the way to
+/// it, itself included. A mount is only made over such a path: bubblewrap would follow a link in
+/// the source, and refuses to start at all when the destination is one, so a path that has
+/// become a link since the rules were given (a command racing the walk, a checkout, an undo)
+/// is left to the file-action checks instead of stopping every later start.
+pub(crate) fn linkless(root: &Path, rel: &str) -> bool {
+    let mut path = root.to_path_buf();
+    for part in rel.split('/') {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// What a set of rules covers in a workspace, worked out by walking it.
 #[derive(Debug, Default)]
 pub(crate) struct Plan {

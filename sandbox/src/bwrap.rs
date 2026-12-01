@@ -422,11 +422,28 @@ impl Inner {
 
     /// The mounts that keep protected paths (#5): each directory above one bound over itself,
     /// shallowest first, so it can't be renamed or removed; then each path read-only. `-try`,
-    /// because a path removed on the host since the rules were given has nothing to keep.
+    /// because a path removed on the host since the rules were given has nothing to keep. A path
+    /// that now goes through a symbolic link is left out (and logged): no sandbox process runs
+    /// while the daemon starts, so what is checked here is what bubblewrap mounts.
     fn protected_mounts(&self) -> Vec<String> {
         let protected = self.protected.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept: Vec<&(String, PathBuf)> = protected
+            .1
+            .iter()
+            .filter(|(rel, _)| {
+                let linkless = crate::protect::linkless(&self.workspace, rel);
+                if !linkless {
+                    tracing::warn!(
+                        target: "nixxa_sandbox",
+                        "a protected path is missing or goes through a symbolic link now, so it isn't mounted \
+                         read-only: {rel}"
+                    );
+                }
+                linkless
+            })
+            .collect();
         let mut pinned: Vec<String> = Vec::new();
-        for (rel, _) in &protected.1 {
+        for (rel, _) in &kept {
             let parts: Vec<&str> = rel.split('/').collect();
             for depth in 1..parts.len() {
                 let above = parts[..depth].join("/");
@@ -440,7 +457,7 @@ impl Inner {
             let host = host_str(&self.workspace.join(&above));
             args.extend(["--bind-try".into(), host, format!("/workspace/{above}")]);
         }
-        for (rel, host) in &protected.1 {
+        for (rel, host) in kept {
             args.extend(["--ro-bind-try".into(), host_str(host), format!("/workspace/{rel}")]);
         }
         args
@@ -946,6 +963,11 @@ impl Sandbox for BwrapSandbox {
     /// Works out the read-only mounts, then restarts a running daemon so they apply: its jobs
     /// and the user's terminal end with it (D-080).
     async fn protect(&self, rules: Vec<String>) -> Result<Protection, SandboxError> {
+        // The running daemon goes first: none of its commands may change the workspace while it
+        // is walked (a directory swapped for a link between the walk and the restart).
+        if let Some(conn) = self.inner.current().await {
+            self.inner.discard(&conn).await;
+        }
         let root = self.inner.workspace.clone();
         let walked = rules.clone();
         let plan =
@@ -957,6 +979,7 @@ impl Sandbox for BwrapSandbox {
             checkpoints.set_protected(rules.clone());
         }
         *self.inner.protected.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (rules, plan.kept);
+        // One started meanwhile (an action, the terminal) has the old mounts.
         if let Some(conn) = self.inner.current().await {
             self.inner.discard(&conn).await;
         }
