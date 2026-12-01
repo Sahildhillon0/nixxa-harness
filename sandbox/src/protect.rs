@@ -85,6 +85,7 @@ fn resolved(root: &Path, path: &str) -> Option<String> {
 /// the source, and refuses to start at all when the destination is one, so a path that has
 /// become a link since the rules were given (a command racing the walk, a checkout, an undo)
 /// is left to the file-action checks instead of stopping every later start.
+#[cfg(target_os = "linux")]
 pub(crate) fn linkless(root: &Path, rel: &str) -> bool {
     let mut path = root.to_path_buf();
     for part in rel.split('/') {
