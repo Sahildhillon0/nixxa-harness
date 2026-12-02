@@ -508,11 +508,18 @@ recorded in the DESIGN.md decision log before it is built.
 ### Storage
 - **Secrets:** OS keychain via one cross-platform layer — Secret Service (Linux), Keychain
   (macOS), Credential Manager (Windows). Entry name `nixxa/<provider>/<account>`.
+  A sign-in token's refresh token is `nixxa/<provider>/<account>/refresh`.
 - **Headless Linux without a Secret Service:** fall back to an encrypted file in the data dir
-  (passphrase asked once per session), or env-var accounts. Never a plain-text file.
-- **Metadata** (provider, label, method, default, hint): a JSON registry in the keychain entry
-  `nixxa/_registry`, no secrets, so accounts need no file and only the harness reads config
-  (D-022).
+  (`accounts.enc`, AES-256-GCM under a PBKDF2 key; passphrase asked once per session, never
+  stored), only once the user has agreed, or env-var accounts. Never a plain-text file (D-090).
+- **Metadata** (provider, label, method, default, hint, a token's expiry, per-account settings):
+  JSON in keychain entries, no secrets, so accounts need no file and only the harness reads
+  config (D-022): an index `nixxa/_registry` and one shard per provider,
+  `nixxa/_registry/<provider>`, each within Windows' 2,560-byte limit on every OS (D-088).
+- **Two instances:** every change runs under an OS advisory lock on
+  `<data dir>/nixxa/accounts.lock` (D-088).
+- **Renewal and revocation:** `get` renews an expiring token once per account through the
+  provider's `TokenIssuer`; `remove` revokes and says what happened (`Revocation`, D-089).
 - **Sign-in methods** live in `accounts/src/methods/`: a provider-neutral PKCE helper and a
   loopback callback listener (127.0.0.1 only, one request, timeout, cancellable), plus one
   concrete flow per provider (`OpenRouterSignIn`). The harness drives them and opens the browser;
@@ -1144,6 +1151,14 @@ Every stage ends with something that runs and a checklist that must be true befo
   single session, restart, and everything is still there — on Linux, macOS and Windows — with
   a test proving no secret appears in logs, the db, or the model's context. A local model runs
   with its profile's real context size.
+- **Four PRs, each merged before the next:**
+  - **PR A, the accounts core (D-088 to D-097):** many accounts per provider, `rename`, a
+    registry sharded per provider within Windows' entry limit and migrated from Stage 3, an OS
+    lock against two instances, renewing (once per account) and revoking sign-in tokens, the
+    encrypted-file fallback with its setup step. Subscription sign-in was checked per provider:
+    nothing Nixxa can build now. In review.
+  - PR B, the providers (Gemini first); PR C, the accounts screen, switching, per-account cost
+    and local-model profiles; PR D, the cloud routes.
 
 ### Stage 10 — Code intelligence
 - **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and
