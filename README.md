@@ -35,8 +35,13 @@ Replace one, and the rest never notice.
 > finishes, the agent is told, and if it was waiting it carries on by itself; if you're away, a
 > desktop notification and the bell say so.
 >
-> **Stage 8 — Plan mode and the verify loop: done.** The agent investigates read-only, proposes
-> a plan approved once, and runs the project's checks. Next: Stage 9 (LSP and repo map).
+> **Stage 8 — Plan mode and the verify loop: in review.** `shift-tab` now cycles Ask → **Plan**
+> → Auto. In Plan the agent only reads, then proposes the whole change as one **plan**: each edit
+> as its diff, each command as its text. You approve it once, take steps out, edit a command, or
+> say what should change; the approved steps run without further prompts, and a step whose file
+> changed meanwhile stops the run. After a turn that changed files, the project's **checks**
+> (`cargo test`, `npm test`… or the ones in `AGENTS.md`) run, once you've confirmed them for the
+> project, and failures go back to the agent to fix, within a budget.
 >
 > **Stage 7 — Safe edits: done.** The agent edits files with **patches** against the
 > version it read: an edit made on a stale read fails instead of overwriting newer changes. Before every
@@ -142,7 +147,7 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 5 | Real memory | SQLite store, session resume, transcript search | done |
 | 6 | Working in the sandbox | **Network allowlist** through a logging host-side proxy (crates.io, npm, PyPI…, or open), the **`ctrl+t` terminal**, background jobs and notifications | **done** |
 | 7 | Safe edits | **Patch** action and **undo** (checkpoints), **secret redaction**, the **`AGENTS.md`** project policy | **done** |
-| 8 | Plan mode & verify loop | Approve a whole **plan** (dry run) instead of each step; the **test/lint loop** within a budget | planned |
+| 8 | Plan mode & verify loop | Approve a whole **plan** (dry run) instead of each step; the **test/lint loop** within a budget | **in review** |
 | 9 | Code intelligence | **LSP diagnostics**, a **repo map**, **CodeGraph** + **Context7** | planned |
 | 10 | Knowledge — personal | MCP client, **Obsidian vault** + **claude-mem**, cross-OS discovery, session write-back | planned |
 | 11 | Extensibility | User-added **MCP servers**, **skills**, **slash commands** | planned |
