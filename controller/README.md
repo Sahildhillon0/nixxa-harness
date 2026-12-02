@@ -137,7 +137,25 @@ user's terminal, other sessions' jobs).
   refused or asked, the prose labelled and scrubbed, an accepted change, the step budget, a broken
   policy); break-to-fail for the gate check, path normalisation and the broken policy.
 
-Not yet: plan mode and the test loop (Stage 8), token/time/cost budgets and LOCKED (Stage 14), retries, session write-back (Stage 10).
+## Stage 8: plan mode and the verify loop (D-082 to D-085)
+
+- **The mode** (`Command::Mode`, from the running turn's next step): while planning,
+  `build_context` offers only the reads in `plan::READ_ONLY`, the knowledge tools that change
+  nothing, and `Context.planning`; `mode_rule` lets reads through without asking and refuses the
+  rest (`plan::PLAN_IT`). No wake-up starts a planning turn.
+- **A plan** (`run_plan`): `plan_problems` (shape, gate, readable files with the agent's hashes)
+  before `ask_plan`; `plan::approved_changes` and the gate again after it; one checkpoint; each
+  step proposed and run with `run_action(.., approved)`, ids `plan<N>-<step>`; `plan::stops` ends
+  the run. Actions beside a plan are closed with `BESIDE_A_PLAN`; after a plan, `mode_rule` asks
+  with `Asking::Always`.
+- **The checks** (`after_turn`, `run_checks`, `src/checks.rs`): only `ControllerConfig.checks`
+  (what the user confirmed); run when the turn's start checkpoint diff shows a change; each
+  through the gate; output scrubbed and `checks::cut`; `CheckBudget` (5 fix turns, 15 minutes,
+  500,000 tokens) and `Spend`; a fix turn counts as a wake-up; a waiting user message cancels it
+  (`fix_cancelled`).
+- **Tests:** `tests/plan.rs`, `tests/checks.rs` (with the Stage 8 exit test), `tests/common`.
+
+Not yet: token/time/cost budgets and LOCKED (Stage 14), retries, session write-back (Stage 10).
 
 Tests: `cargo test -p nixxa-controller`. The fakes live in `tests/controller.rs` because the
 controller may depend only on `contracts`.

@@ -326,7 +326,6 @@ impl Knowledge for FakeKnowledge {
 #[derive(Default)]
 struct ScriptedApprovals {
     decisions: Mutex<VecDeque<Verdict>>,
-    plan_decisions: Mutex<VecDeque<nixxa_contracts::PlanVerdict>>,
     hang: bool,
     asked: Mutex<Vec<String>>,
     /// When set, each answer waits for a [`ScriptedApprovals::release`].
@@ -383,11 +382,9 @@ impl ApprovalPort for ScriptedApprovals {
 
     async fn ask_plan(&self, plan: &nixxa_contracts::Plan) -> nixxa_contracts::PlanVerdict {
         self.asked.lock().unwrap().push("plan".to_string());
-        self.plan_decisions.lock().unwrap().pop_front().unwrap_or(nixxa_contracts::PlanVerdict::Approved(plan.clone()))
+        nixxa_contracts::PlanVerdict::Approved(plan.clone())
     }
 }
-
-// ApprovalPort trait impl needs ask_plan; add to the impl block above? The impl block ends here. Need move.
 
 /// Collects every event.
 #[derive(Default)]
