@@ -11,7 +11,25 @@ const USER: &str = "nixxa";
 
 /// Why a store operation failed. Never carries a secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StoreError(pub(crate) String);
+pub(crate) struct StoreError(pub(crate) String, pub(crate) Reach);
+
+impl StoreError {
+    /// A failure that says nothing about whether the keychain is there.
+    pub(crate) fn other(why: impl Into<String>) -> Self {
+        Self(why.into(), Reach::Other)
+    }
+}
+
+/// What a keychain failure says about the keychain (D-090).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// There is no keychain service to use: the encrypted file may be offered.
+    Missing,
+    /// The keychain is there but locked, or refused access: the user unlocks or allows it.
+    Refused,
+    /// Anything else.
+    Other,
+}
 
 /// A flat map of entry names to secret strings.
 pub(crate) trait SecretStore: Send + Sync {
@@ -56,21 +74,37 @@ impl SecretStore for OsKeychain {
     }
 }
 
-/// Words for a keychain error. Built by hand, because some variants carry the raw bytes of an
-/// entry (which could be a secret).
+/// Words for a keychain error, and what it says about the keychain. Built by hand, because some
+/// variants carry the raw bytes of an entry (which could be a secret).
+///
+/// `keyring` folds each OS's errors into two kinds, differently per OS:
+/// * Linux (Secret Service): `NoStorageAccess` is a locked collection, a dismissed unlock prompt
+///   or no result; `PlatformFailure` is everything else, chiefly no D-Bus session or no service.
+/// * macOS: `NoStorageAccess` is no keychain (`errSecNoSuchKeychain`, `errSecNotAvailable`,
+///   `errSecInvalidKeychain`, `errSecReadOnly`); a denied or cancelled access is `PlatformFailure`.
+/// * Windows: `NoStorageAccess` is no logon session to keep credentials in; the rest is
+///   `PlatformFailure`.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn describe(err: keyring::Error) -> StoreError {
-    let message = match err {
-        keyring::Error::NoStorageAccess(cause) => format!("the OS keychain is not available ({cause})"),
-        keyring::Error::PlatformFailure(cause) => format!("the OS keychain failed ({cause})"),
-        keyring::Error::NoEntry => "no such keychain entry".to_string(),
-        keyring::Error::BadEncoding(_) => "a keychain entry is not valid UTF-8".to_string(),
-        keyring::Error::TooLong(attribute, limit) => format!("keychain {attribute} is longer than {limit}"),
-        keyring::Error::Invalid(attribute, reason) => format!("keychain {attribute} is invalid: {reason}"),
-        keyring::Error::Ambiguous(_) => "several keychain entries match".to_string(),
-        _ => "the OS keychain failed".to_string(),
-    };
-    StoreError(message)
+    // Which kind means what, on this OS.
+    let (no_access, failure) =
+        if cfg!(target_os = "linux") { (Reach::Refused, Reach::Missing) } else { (Reach::Missing, Reach::Refused) };
+    match err {
+        keyring::Error::NoStorageAccess(cause) => {
+            StoreError(format!("the OS keychain can't be accessed ({cause})"), no_access)
+        }
+        keyring::Error::PlatformFailure(cause) => StoreError(format!("the OS keychain failed ({cause})"), failure),
+        keyring::Error::NoEntry => StoreError::other("no such keychain entry"),
+        keyring::Error::BadEncoding(_) => StoreError::other("a keychain entry is not valid UTF-8"),
+        keyring::Error::TooLong(attribute, limit) => {
+            StoreError::other(format!("keychain {attribute} is longer than {limit}"))
+        }
+        keyring::Error::Invalid(attribute, reason) => {
+            StoreError::other(format!("keychain {attribute} is invalid: {reason}"))
+        }
+        keyring::Error::Ambiguous(_) => StoreError::other("several keychain entries match"),
+        _ => StoreError::other("the OS keychain failed"),
+    }
 }
 
 /// No native keychain backend is built for this OS: every operation fails clearly instead of
@@ -92,7 +126,7 @@ impl SecretStore for OsKeychain {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn unsupported() -> StoreError {
-    StoreError("there is no OS keychain backend for this platform".into())
+    StoreError("there is no OS keychain backend for this platform".into(), Reach::Missing)
 }
 
 /// An in-memory store: for tests and offline demos. Nothing outlives the process.
@@ -101,13 +135,18 @@ pub(crate) struct MemoryStore {
     entries: Mutex<HashMap<String, String>>,
     /// When set, every operation fails with this message (simulates a locked or missing
     /// keychain).
-    broken: Mutex<Option<String>>,
+    broken: Mutex<Option<(String, Reach)>>,
 }
 
 impl MemoryStore {
     #[cfg(test)]
     pub(crate) fn break_with(&self, message: &str) {
-        *self.broken.lock().unwrap() = Some(message.to_string());
+        self.break_as(message, Reach::Missing);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn break_as(&self, message: &str, reach: Reach) {
+        *self.broken.lock().unwrap() = Some((message.to_string(), reach));
     }
 
     #[cfg(test)]
@@ -124,7 +163,7 @@ impl MemoryStore {
 
     fn check(&self) -> Result<(), StoreError> {
         match self.broken.lock().unwrap().as_ref() {
-            Some(message) => Err(StoreError(message.clone())),
+            Some((message, reach)) => Err(StoreError(message.clone(), *reach)),
             None => Ok(()),
         }
     }

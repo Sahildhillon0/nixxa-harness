@@ -20,6 +20,16 @@ pub struct Renewed {
     pub refresh: Option<Secret>,
 }
 
+/// Which token a revocation is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    /// The access token the brain sends.
+    Access,
+    /// The long-lived refresh token; revoking it also ends the access tokens issued from it
+    /// (RFC 7009), so it goes first.
+    Refresh,
+}
+
 /// Renews and revokes one provider's sign-in tokens.
 #[async_trait]
 pub trait TokenIssuer: Send + Sync {
@@ -30,6 +40,7 @@ pub trait TokenIssuer: Send + Sync {
     /// contains a token.
     async fn renew(&self, refresh: &Secret) -> Result<Renewed, String>;
 
-    /// Revokes a token at the provider. `Err` says why, in words, never containing it.
-    async fn revoke(&self, token: &Secret) -> Result<(), String>;
+    /// Revokes a token at the provider; `kind` says which one it is (RFC 7009's
+    /// `token_type_hint`). `Err` says why, in words, never containing it.
+    async fn revoke(&self, token: &Secret, kind: TokenKind) -> Result<(), String>;
 }

@@ -24,10 +24,10 @@ use nixxa_contracts::{
     SecretFingerprints, Timestamp,
 };
 
-use crate::issuer::TokenIssuer;
+use crate::issuer::{TokenIssuer, TokenKind};
 use encrypted::{EncryptedFile, OpenError};
 use registry::{Registry, Stored};
-use store::{MemoryStore, OsKeychain, SecretStore, StoreError};
+use store::{MemoryStore, OsKeychain, Reach, SecretStore, StoreError};
 
 #[cfg(test)]
 use registry::INDEX as REGISTRY;
@@ -81,8 +81,11 @@ impl fmt::Debug for KeychainConfig {
 pub enum StorageStatus {
     /// The keychain (or the encrypted file in use) and the registry can be read.
     Ready,
-    /// The OS keychain can't be reached: why. The encrypted file is the fallback (D-090).
+    /// There is no OS keychain service: why. The encrypted file is the fallback (D-090).
     NoKeychain(String),
+    /// The keychain is there but locked, or refused access: why. The user unlocks or allows it;
+    /// a new store is never offered next to a keychain that may hold the accounts (D-090).
+    Locked(String),
     /// The keychain works but the account registry can't be read: why. Nothing is offered in
     /// its place; it is never overwritten.
     Unreadable(String),
@@ -118,6 +121,11 @@ impl fmt::Debug for KeychainCredentials {
         let env: Vec<String> = self.inner.env.iter().map(|(account, _)| account.to_string()).collect();
         f.debug_struct("KeychainCredentials").field("env_accounts", &env).finish_non_exhaustive()
     }
+}
+
+/// The accounts locks, held by a thread of the blocking pool until this is dropped.
+struct Hold {
+    _release: std::sync::mpsc::Sender<()>,
 }
 
 /// A stored credential with what `get` never hands out.
@@ -195,12 +203,13 @@ impl KeychainCredentials {
         self.blocking(|inner| inner.load().map(|_| ())).await
     }
 
-    /// Whether the accounts can be kept, and if not, whether it is the keychain itself that is
-    /// missing (so the encrypted file may be offered) or the registry that can't be read.
+    /// Whether the accounts can be kept, and if not, whether the keychain service is missing (so
+    /// the encrypted file may be offered), locked or refused, or the registry can't be read.
     pub async fn storage_status(&self) -> StorageStatus {
         self.blocking(|inner| {
             Ok(match inner.store().get(registry::INDEX) {
-                Err(StoreError(why)) => StorageStatus::NoKeychain(why),
+                Err(StoreError(why, Reach::Missing)) => StorageStatus::NoKeychain(why),
+                Err(StoreError(why, _)) => StorageStatus::Locked(why),
                 Ok(_) => match inner.load() {
                     Ok(_) => StorageStatus::Ready,
                     Err(err) => StorageStatus::Unreadable(err.to_string()),
@@ -233,13 +242,63 @@ impl KeychainCredentials {
             } else {
                 EncryptedFile::open(&path, &passphrase)
             };
-            let file = file.map_err(|err| match err {
-                OpenError::WrongPassphrase => CredentialsError::Invalid(err.to_string()),
-                other => CredentialsError::Storage(other.to_string()),
-            })?;
+            let file = file.map_err(open_error)?;
             *inner.store.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(file);
             *inner.encrypted.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
             Ok(())
+        })
+        .await
+    }
+
+    /// Moves the accounts of the encrypted file at `path` into the keychain, for when the keychain
+    /// works again (D-090), then deletes the file. An account the keychain already has keeps the
+    /// keychain's credential and the file's isn't moved (both are listed in [`Imported`]); a
+    /// setting the keychain has keeps its value. A wrong passphrase or a damaged file changes
+    /// nothing, and the file is deleted only once everything is in the keychain.
+    pub async fn import_encrypted_file(&self, path: &Path, passphrase: Secret) -> Result<Imported, CredentialsError> {
+        if self.encrypted_file().is_some() {
+            return Err(CredentialsError::Unsupported(
+                "the accounts are in an encrypted file, not the keychain".into(),
+            ));
+        }
+        let path = path.to_path_buf();
+        self.blocking(move |inner| {
+            let file = EncryptedFile::open(&path, &passphrase).map_err(open_error)?;
+            let from = Registry::load(&file)?;
+            let mut into = inner.load()?;
+            let store = inner.store();
+            let mut report = Imported::default();
+            for (provider, accounts) in &from.providers {
+                for stored in accounts {
+                    let account = AccountRef::new(provider.clone(), stored.label.clone());
+                    if into.find(&account).is_some() {
+                        report.kept.push(account);
+                        continue;
+                    }
+                    // The secrets first: a registry entry must never point at a missing secret.
+                    for name in [entry_name(&account), refresh_name(&account)] {
+                        if let Some(value) = file.get(&name).map_err(storage)? {
+                            store.set(&name, &value).map_err(storage)?;
+                        }
+                    }
+                    let list = into.providers.entry(provider.clone()).or_default();
+                    let mut moved = stored.clone();
+                    moved.is_default = list.is_empty() || (stored.is_default && !list.iter().any(|a| a.is_default));
+                    list.push(moved);
+                    report.moved.push(account);
+                }
+            }
+            for (key, value) in &from.settings {
+                into.settings.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            into.save(&*store)?;
+            std::fs::remove_file(&path).map_err(|err| {
+                CredentialsError::Storage(format!(
+                    "the accounts were moved into the keychain, but {} couldn't be deleted: {err}",
+                    path.display()
+                ))
+            })?;
+            Ok(report)
         })
         .await
     }
@@ -262,19 +321,70 @@ impl KeychainCredentials {
         .map_err(|_| CredentialsError::Storage("the keychain task stopped unexpectedly".into()))?
     }
 
-    /// Renews `account`'s token if it is about to expire; one renewal for every caller.
+    /// Runs `f` on the blocking pool without taking the locks, for code that holds them through
+    /// a [`Hold`].
+    async fn unlocked<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Inner) -> Result<T, CredentialsError> + Send + 'static,
+    ) -> Result<T, CredentialsError> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || f(&inner))
+            .await
+            .map_err(|_| CredentialsError::Storage("the keychain task stopped unexpectedly".into()))?
+    }
+
+    /// Takes the same locks as [`Self::blocking`] (this process's, then the lock file's) and keeps
+    /// them until the [`Hold`] is dropped, across awaits: a thread of the blocking pool holds
+    /// them, so the order is the same as everywhere else and nothing can deadlock on it.
+    async fn hold(&self) -> Result<Hold, CredentialsError> {
+        let inner = self.inner.clone();
+        let (ready, acquired) = tokio::sync::oneshot::channel::<Result<(), CredentialsError>>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let ready = Mutex::new(Some(ready));
+            let tell = |result: Result<(), CredentialsError>| {
+                if let Some(ready) = ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                    let _ = ready.send(result);
+                }
+            };
+            let _guard = inner.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let wait = || {
+                tell(Ok(()));
+                // Until the `Hold` is dropped, which drops the sender.
+                let _ = released.recv();
+                Ok(())
+            };
+            let result = match inner.lock_file.clone() {
+                Some(path) => lock::exclusive(&path, wait),
+                None => wait(),
+            };
+            if let Err(err) = result {
+                tell(Err(err));
+            }
+        });
+        acquired.await.map_err(|_| CredentialsError::Storage("the keychain task stopped unexpectedly".into()))??;
+        Ok(Hold { _release: release })
+    }
+
+    /// Renews `account`'s token if it is about to expire; one renewal for every caller, in this
+    /// process and in every other Nixxa sharing the lock file (D-089).
     async fn renewed(&self, account: &AccountRef) -> Result<Credential, CredentialsError> {
         let held = self.held(account).await?;
         if !needs_renewal(&held.credential) {
             return Ok(held.credential);
         }
+        // Callers in this process queue here, so only one of them waits for the lock file.
         let gate = {
             let mut renewing = self.inner.renewing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             renewing.entry(account.clone()).or_default().clone()
         };
         let _turn = gate.lock().await;
-        // Whoever held the gate before may have renewed it already.
-        let held = self.held(account).await?;
+        // The check, the renewal and the write all happen under the accounts lock: another
+        // instance that renewed while this one waited has stored its token, and it is used as it
+        // is; a refresh token is never used twice (a reuse revokes the family at some providers).
+        let _hold = self.hold().await?;
+        let target = account.clone();
+        let held = self.unlocked(move |inner| inner.held(&target)).await?;
         if !needs_renewal(&held.credential) {
             return Ok(held.credential);
         }
@@ -295,7 +405,7 @@ impl KeychainCredentials {
         let fresh = Credential::BearerToken { token: token.clone(), expires_at, refresh: None };
         let stored = Credential::BearerToken { token, expires_at, refresh: Some(refresh) };
         let target = account.clone();
-        self.blocking(move |inner| inner.replace_token(&target, &stored)).await?;
+        self.unlocked(move |inner| inner.replace_token(&target, &stored)).await?;
         Ok(fresh)
     }
 
@@ -481,7 +591,7 @@ impl Inner {
     }
 
     /// The account's method and token, for revoking it before it's removed.
-    fn for_removal(&self, account: &AccountRef) -> Result<(AuthMethod, Option<Secret>), CredentialsError> {
+    fn for_removal(&self, account: &AccountRef) -> Result<(AuthMethod, Option<Held>), CredentialsError> {
         if self.is_env(account) {
             return Err(CredentialsError::Unsupported(format!(
                 "`{account}` comes from an environment variable and cannot be removed"
@@ -489,11 +599,12 @@ impl Inner {
         }
         let registry = self.load()?;
         let stored = registry.find(account).ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
-        let token = match stored.method {
-            AuthMethod::SignIn => self.store().get(&entry_name(account)).map_err(storage)?.map(Secret::new),
+        let method = stored.method;
+        let held = match method {
+            AuthMethod::SignIn => Some(self.held(account)?),
             _ => None,
         };
-        Ok((stored.method, token))
+        Ok((method, held))
     }
 
     fn remove(&self, account: &AccountRef) -> Result<(), CredentialsError> {
@@ -617,14 +728,15 @@ impl Credentials for KeychainCredentials {
 
     async fn remove(&self, account: &AccountRef) -> Result<Revocation, CredentialsError> {
         let target = account.clone();
-        let (method, token) = self.blocking(move |inner| inner.for_removal(&target)).await?;
-        // Revoke while the token is still held; the account goes either way.
-        let revocation = match (method, token) {
-            (AuthMethod::SignIn, Some(token)) => self.revoke(account, &token).await,
+        let (method, held) = self.blocking(move |inner| inner.for_removal(&target)).await?;
+        // Revoke while the tokens are still held; the account goes either way.
+        let revocation = match (method, held) {
+            (AuthMethod::SignIn, Some(held)) => self.revoke(account, &held).await,
             _ => Revocation::NotApplicable,
         };
         let target = account.clone();
         self.blocking(move |inner| inner.remove(&target)).await?;
+        self.inner.renewing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(account);
         Ok(revocation)
     }
 
@@ -665,27 +777,51 @@ impl Credentials for KeychainCredentials {
 
 impl KeychainCredentials {
     /// Revokes a sign-in token through its provider's issuer, or says what to do instead.
-    async fn revoke(&self, account: &AccountRef, token: &Secret) -> Revocation {
+    /// Revokes a sign-in's refresh token (which ends the access tokens issued from it, RFC 7009)
+    /// and then its access token, through its provider's issuer; or says what to do instead.
+    async fn revoke(&self, account: &AccountRef, held: &Held) -> Revocation {
         let issuer = self.inner.issuers.iter().find(|issuer| issuer.provider() == account.provider).cloned();
-        match issuer {
-            Some(issuer) => match issuer.revoke(token).await {
-                Ok(()) => Revocation::Revoked,
-                Err(why) => Revocation::Failed {
-                    why: format!("{why}; the token may still work, so revoke it in {}'s settings", account.provider),
-                },
-            },
-            None if account.provider.as_str() == crate::methods::openrouter::PROVIDER => Revocation::Unsupported {
-                what_to_do: format!(
-                    "OpenRouter keys can only be revoked with a management key: delete it at {}",
-                    crate::methods::openrouter::KEYS_PAGE
-                ),
-            },
-            None => Revocation::Unsupported {
-                what_to_do: format!(
-                    "Nixxa can't revoke {} sign-ins: revoke it in its account settings",
+        let Some(issuer) = issuer else {
+            return if account.provider.as_str() == crate::methods::openrouter::PROVIDER {
+                Revocation::Unsupported {
+                    what_to_do: format!(
+                        "OpenRouter keys can only be revoked with a management key: delete it at {}",
+                        crate::methods::openrouter::KEYS_PAGE
+                    ),
+                }
+            } else {
+                Revocation::Unsupported {
+                    what_to_do: format!(
+                        "Nixxa can't revoke {} sign-ins: revoke it in its account settings",
+                        account.provider
+                    ),
+                }
+            };
+        };
+        let mut tokens = Vec::new();
+        if let Some(refresh) = &held.refresh {
+            tokens.push((refresh, TokenKind::Refresh));
+        }
+        if let Credential::BearerToken { token, .. } = &held.credential {
+            tokens.push((token, TokenKind::Access));
+        }
+        let mut failed = Vec::new();
+        for (token, kind) in tokens {
+            if let Err(why) = issuer.revoke(token, kind).await {
+                let which = if kind == TokenKind::Refresh { "refresh token" } else { "access token" };
+                failed.push(format!("the {which}: {why}"));
+            }
+        }
+        if failed.is_empty() {
+            Revocation::Revoked
+        } else {
+            Revocation::Failed {
+                why: format!(
+                    "couldn't revoke {}; it may still work, so revoke it in {}'s settings",
+                    failed.join("; "),
                     account.provider
                 ),
-            },
+            }
         }
     }
 }
@@ -766,8 +902,25 @@ fn check_base_url(url: &str) -> Result<(), CredentialsError> {
     Ok(())
 }
 
+fn open_error(err: OpenError) -> CredentialsError {
+    match err {
+        OpenError::WrongPassphrase => CredentialsError::Invalid(err.to_string()),
+        other => CredentialsError::Storage(other.to_string()),
+    }
+}
+
 fn storage(err: StoreError) -> CredentialsError {
     CredentialsError::Storage(err.0)
+}
+
+/// What an import of the encrypted file into the keychain did (D-090).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Imported {
+    /// Accounts moved into the keychain.
+    pub moved: Vec<AccountRef>,
+    /// Accounts the keychain already had under the same name: the keychain's are kept, and the
+    /// file's are not moved.
+    pub kept: Vec<AccountRef>,
 }
 
 #[cfg(test)]

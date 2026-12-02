@@ -240,14 +240,19 @@ fn derive(passphrase: &Secret, salt: &[u8], iterations: u32) -> Result<(LessSafe
 
 impl SecretStore for EncryptedFile {
     fn get(&self, name: &str) -> Result<Option<String>, StoreError> {
-        Ok(self.read_map().map_err(|err| StoreError(err.to_string()))?.get(name).cloned())
+        let mut map = self.read_map().map_err(|err| StoreError::other(err.to_string()))?;
+        let value = map.remove(name);
+        for other in map.values_mut() {
+            other.zeroize();
+        }
+        Ok(value)
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), StoreError> {
         let _guard = self.write.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut map = self.read_map().map_err(|err| StoreError(err.to_string()))?;
+        let mut map = self.read_map().map_err(|err| StoreError::other(err.to_string()))?;
         map.insert(name.to_string(), value.to_string());
-        let written = self.write_map(&map).map_err(|err| StoreError(err.to_string()));
+        let written = self.write_map(&map).map_err(|err| StoreError::other(err.to_string()));
         for value in map.values_mut() {
             value.zeroize();
         }
@@ -256,11 +261,11 @@ impl SecretStore for EncryptedFile {
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
         let _guard = self.write.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut map = self.read_map().map_err(|err| StoreError(err.to_string()))?;
+        let mut map = self.read_map().map_err(|err| StoreError::other(err.to_string()))?;
         if map.remove(name).is_none() {
             return Ok(());
         }
-        let written = self.write_map(&map).map_err(|err| StoreError(err.to_string()));
+        let written = self.write_map(&map).map_err(|err| StoreError::other(err.to_string()));
         for value in map.values_mut() {
             value.zeroize();
         }

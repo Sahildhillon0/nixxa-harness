@@ -11,5 +11,5 @@ mod keychain;
 pub mod memory;
 pub mod methods;
 
-pub use issuer::{Renewed, TokenIssuer};
-pub use keychain::{ENV_ACCOUNT, EnvKey, KeychainConfig, KeychainCredentials, StorageStatus};
+pub use issuer::{Renewed, TokenIssuer, TokenKind};
+pub use keychain::{ENV_ACCOUNT, EnvKey, Imported, KeychainConfig, KeychainCredentials, StorageStatus};

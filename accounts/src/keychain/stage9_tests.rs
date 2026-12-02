@@ -13,9 +13,10 @@ use nixxa_contracts::{
 };
 
 use super::registry::{ENTRY_LIMIT, units};
+use super::store::Reach;
 use super::store::{MemoryStore, SecretStore, StoreError};
-use super::{KeychainConfig, KeychainCredentials, REGISTRY, StorageStatus, now_ms};
-use crate::issuer::{Renewed, TokenIssuer};
+use super::{Imported, KeychainConfig, KeychainCredentials, REGISTRY, StorageStatus, now_ms};
+use crate::issuer::{Renewed, TokenIssuer, TokenKind};
 
 fn acct(provider: &str, label: &str) -> AccountRef {
     AccountRef::new(provider, label)
@@ -189,16 +190,22 @@ async fn removing_takes_the_accounts_settings_and_the_active_account_with_it() {
     assert_eq!(credentials.setting("model.gemini:work").await.unwrap(), None, "a new account starts clean");
 }
 
-/// Renews tokens for `test`, slowly, counting; fails when told to.
+/// Renews tokens for `test`, slowly, counting; fails when told to; records what it revokes.
 struct Issuer {
     renewals: AtomicUsize,
     revocations: AtomicUsize,
+    revoked: std::sync::Mutex<Vec<(String, TokenKind)>>,
     fail: Option<&'static str>,
 }
 
 impl Issuer {
     fn new(fail: Option<&'static str>) -> Arc<Self> {
-        Arc::new(Self { renewals: AtomicUsize::new(0), revocations: AtomicUsize::new(0), fail })
+        Arc::new(Self {
+            renewals: AtomicUsize::new(0),
+            revocations: AtomicUsize::new(0),
+            revoked: std::sync::Mutex::new(Vec::new()),
+            fail,
+        })
     }
 }
 
@@ -220,8 +227,9 @@ impl TokenIssuer for Issuer {
             refresh: Some(Secret::new("ref-test-0001")),
         })
     }
-    async fn revoke(&self, _token: &Secret) -> Result<(), String> {
+    async fn revoke(&self, token: &Secret, kind: TokenKind) -> Result<(), String> {
         self.revocations.fetch_add(1, Ordering::SeqCst);
+        self.revoked.lock().unwrap().push((token.expose().to_string(), kind));
         match self.fail {
             Some(why) => Err(why.to_string()),
             None => Ok(()),
@@ -314,7 +322,11 @@ async fn removing_a_signed_in_account_revokes_its_token_or_says_what_to_do() {
         KeychainCredentials::in_memory(KeychainConfig { issuers: vec![issuer.clone()], ..KeychainConfig::default() });
     credentials.add(acct("test", "me"), expiring(600)).await.unwrap();
     assert_eq!(credentials.remove(&acct("test", "me")).await.unwrap(), Revocation::Revoked);
-    assert_eq!(issuer.revocations.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *issuer.revoked.lock().unwrap(),
+        [("ref-test-0001".to_string(), TokenKind::Refresh), ("tok-old-0000-abcd".to_string(), TokenKind::Access)],
+        "the long-lived refresh token is revoked, first; then the access token"
+    );
 
     let failing = Issuer::new(Some("the provider is down"));
     let credentials =
@@ -368,4 +380,113 @@ async fn without_a_keychain_the_encrypted_file_keeps_the_accounts_once_unlocked(
     next.use_encrypted_file(&file, Secret::new("a long passphrase"), false).await.unwrap();
     assert_eq!(next.list(None).await.unwrap().len(), 2);
     assert_eq!(next.get(&acct("gemini", "home")).await.unwrap(), key("AIza-gemini-0002-wxyz"));
+}
+
+/// Renews by rotating the refresh token, as many providers do: each refresh token works once.
+struct Rotating {
+    used: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl TokenIssuer for Rotating {
+    fn provider(&self) -> ProviderId {
+        ProviderId::new("test")
+    }
+    async fn renew(&self, refresh: &Secret) -> Result<Renewed, String> {
+        let n = {
+            let mut used = self.used.lock().unwrap();
+            used.push(refresh.expose().to_string());
+            used.len()
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(Renewed {
+            token: Secret::new(format!("tok-rotated-{n}-abcd")),
+            expires_at: Some(Timestamp(now_ms() + 3_600_000)),
+            refresh: Some(Secret::new(format!("ref-rotated-{n}-abcd"))),
+        })
+    }
+    async fn revoke(&self, _token: &Secret, _kind: TokenKind) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn two_instances_needing_a_renewal_at_once_use_the_refresh_token_once() {
+    let store: Arc<dyn SecretStore> = Arc::new(MemoryStore::default());
+    let lock = scratch("renew-two").join("accounts.lock");
+    let issuer = Arc::new(Rotating { used: std::sync::Mutex::new(Vec::new()) });
+    let config = || KeychainConfig {
+        lock_file: Some(lock.clone()),
+        issuers: vec![issuer.clone() as Arc<dyn TokenIssuer>],
+        ..KeychainConfig::default()
+    };
+    let (one, two) = (Arc::new(over(&store, config())), Arc::new(over(&store, config())));
+    let first = Credential::BearerToken {
+        token: Secret::new("tok-first-0000-abcd"),
+        expires_at: Some(Timestamp(now_ms() + 5_000)),
+        refresh: Some(Secret::new("ref-first-0001")),
+    };
+    one.add(acct("test", "me"), first).await.unwrap();
+    let calls: Vec<_> = [one.clone(), two.clone(), one.clone(), two.clone()]
+        .into_iter()
+        .map(|credentials| tokio::spawn(async move { credentials.get(&acct("test", "me")).await }))
+        .collect();
+    let mut tokens = Vec::new();
+    for call in calls {
+        let Credential::BearerToken { token, .. } = call.await.unwrap().unwrap() else { panic!() };
+        tokens.push(token.expose().to_string());
+    }
+    assert_eq!(*issuer.used.lock().unwrap(), ["ref-first-0001"], "one renewal across both instances");
+    assert!(tokens.iter().all(|t| t == "tok-rotated-1-abcd"), "{tokens:?}");
+    let next = over(&store, config());
+    let Credential::BearerToken { token, .. } = next.get(&acct("test", "me")).await.unwrap() else { panic!() };
+    assert_eq!(token.expose(), "tok-rotated-1-abcd", "the rotated tokens are what's stored");
+}
+
+#[tokio::test]
+async fn a_locked_or_refused_keychain_is_not_offered_the_encrypted_file() {
+    let memory = Arc::new(MemoryStore::default());
+    memory.break_as("the OS keychain can't be accessed (the collection is locked)", Reach::Refused);
+    let store: Arc<dyn SecretStore> = memory.clone();
+    let StorageStatus::Locked(why) = over(&store, KeychainConfig::default()).storage_status().await else { panic!() };
+    assert!(why.contains("locked"), "{why}");
+    memory.break_as("the OS keychain failed (no secret service provider or dbus session found)", Reach::Missing);
+    assert!(matches!(over(&store, KeychainConfig::default()).storage_status().await, StorageStatus::NoKeychain(_)));
+}
+
+#[tokio::test]
+async fn the_encrypted_files_accounts_move_into_a_keychain_that_came_back() {
+    let dir = scratch("import");
+    let file = dir.join("accounts.enc");
+    // A day without a keychain: two accounts in the file.
+    let missing = Arc::new(MemoryStore::default());
+    missing.break_with("no Secret Service");
+    let missing: Arc<dyn SecretStore> = missing;
+    let then = over(&missing, KeychainConfig::default());
+    then.use_encrypted_file(&file, Secret::new("a long passphrase"), true).await.unwrap();
+    then.add(acct("gemini", "work"), key("AIza-from-file-0001")).await.unwrap();
+    then.add(acct("gemini", "home"), key("AIza-from-file-0002")).await.unwrap();
+    then.set_setting("model.gemini:work", Some("gemini-2.5-pro")).await.unwrap();
+    then.set_setting("active_account", Some("gemini:work")).await.unwrap();
+
+    // The keychain is back, and already holds `gemini:home`.
+    let memory = Arc::new(MemoryStore::default());
+    let keychain: Arc<dyn SecretStore> = memory.clone();
+    let now = over(&keychain, KeychainConfig::default());
+    now.add(acct("gemini", "home"), key("AIza-in-keychain-0003")).await.unwrap();
+    let raw = std::fs::read(&file).unwrap();
+    let err = now.import_encrypted_file(&file, Secret::new("wrong")).await.unwrap_err();
+    assert!(err.to_string().contains("passphrase is wrong"), "{err}");
+    assert_eq!(std::fs::read(&file).unwrap(), raw, "a failed import leaves the file");
+    assert_eq!(now.list(None).await.unwrap().len(), 1, "and changes nothing");
+
+    let report = now.import_encrypted_file(&file, Secret::new("a long passphrase")).await.unwrap();
+    assert_eq!(report, Imported { moved: vec![acct("gemini", "work")], kept: vec![acct("gemini", "home")] });
+    assert!(!file.exists(), "moved, so the file goes");
+    assert_eq!(now.get(&acct("gemini", "work")).await.unwrap(), key("AIza-from-file-0001"));
+    assert_eq!(now.get(&acct("gemini", "home")).await.unwrap(), key("AIza-in-keychain-0003"), "the keychain's is kept");
+    assert_eq!(now.setting("model.gemini:work").await.unwrap().as_deref(), Some("gemini-2.5-pro"));
+    assert_eq!(now.setting("active_account").await.unwrap().as_deref(), Some("gemini:work"));
+    let defaults = now.list(None).await.unwrap().into_iter().filter(|a| a.is_default).count();
+    assert_eq!(defaults, 1, "still one default for the provider");
 }
