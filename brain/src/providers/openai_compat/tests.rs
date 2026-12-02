@@ -95,8 +95,11 @@ impl Credentials for OneAccount {
     async fn add(&self, _account: AccountRef, _credential: Credential) -> Result<AccountInfo, CredentialsError> {
         Err(CredentialsError::Unsupported("test".into()))
     }
-    async fn remove(&self, _account: &AccountRef) -> Result<(), CredentialsError> {
-        Ok(())
+    async fn remove(&self, _account: &AccountRef) -> Result<nixxa_contracts::Revocation, CredentialsError> {
+        Ok(nixxa_contracts::Revocation::NotApplicable)
+    }
+    async fn rename(&self, _account: &AccountRef, _label: &str) -> Result<AccountInfo, CredentialsError> {
+        Err(CredentialsError::Unsupported("test".into()))
     }
     async fn set_default(&self, _account: &AccountRef) -> Result<(), CredentialsError> {
         Ok(())
@@ -519,7 +522,7 @@ const OPENROUTER_TOKEN: &str = "sk-or-v1-signed-in-test-key-81aa";
 
 fn openrouter_brain(fixtures: &Arc<Fixtures>) -> OpenAiCompatBrain {
     let account = AccountRef::new("openrouter", "default");
-    let token = Credential::BearerToken { token: Secret::new(OPENROUTER_TOKEN), expires_at: None };
+    let token = Credential::BearerToken { token: Secret::new(OPENROUTER_TOKEN), expires_at: None, refresh: None };
     OpenAiCompatBrain::with_transport(
         Arc::new(OneAccount(account, token)),
         OpenAiCompatConfig::openrouter("vendor/tool-model"),

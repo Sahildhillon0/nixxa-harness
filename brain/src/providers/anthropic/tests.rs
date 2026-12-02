@@ -116,8 +116,11 @@ impl Credentials for OneKey {
         Err(CredentialsError::Unsupported("test".into()))
     }
 
-    async fn remove(&self, _account: &AccountRef) -> Result<(), CredentialsError> {
-        Ok(())
+    async fn remove(&self, _account: &AccountRef) -> Result<nixxa_contracts::Revocation, CredentialsError> {
+        Ok(nixxa_contracts::Revocation::NotApplicable)
+    }
+    async fn rename(&self, _account: &AccountRef, _label: &str) -> Result<AccountInfo, CredentialsError> {
+        Err(CredentialsError::Unsupported("test".into()))
     }
 
     async fn set_default(&self, _account: &AccountRef) -> Result<(), CredentialsError> {
