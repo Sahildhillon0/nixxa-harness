@@ -304,7 +304,8 @@ removes what was created since; an older checkpoint restores after a newer one; 
 
 ### Contract changes made in Stage 8
 - **Plan mode (#2):** `ApprovalMode::Plan`; `Context.planning` (serde default), which tells the
-  brain to offer `propose_plan` (only then); `Intent::Plan { plan }` and `Content::Plan { plan }`
+  brain to offer `propose_plan` (only then); `Intent::Plan { plan }` and `Content::Plan { plan }`,
+  `Intent::InvalidPlan { why }` (a plan the brain couldn't read, sent back to the agent)
   (sent back as the agent's own words); `Plan { summary, steps }`, `PlanStep::Patch { id, path,
   edits, expected_hash, expect }` and `PlanStep::Exec { id, command, cwd, timeout_ms, expect,
   expect_failure }` with `PlanStep::action()`; `ApprovalPort::ask_plan(&Plan)` → `PlanVerdict::
