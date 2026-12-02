@@ -352,32 +352,49 @@ fn propose_plan_definition() -> Value {
                 "steps": {
                     "type": "array",
                     "minItems": 1,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "kind": { "type": "string", "enum": ["patch", "exec"] },
-                            "id": { "type": "string", "description": "Short and unique in the plan: s1, s2…" },
-                            "path": { "type": "string", "description": "patch: the file, workspace-relative." },
-                            "edits": {
-                                "type": "array",
-                                "description": "patch: search/replace pairs, applied in order.",
-                                "items": {
-                                    "type": "object",
-                                    "properties": { "search": { "type": "string" }, "replace": { "type": "string" } },
-                                    "required": ["search", "replace"],
-                                    "additionalProperties": false
-                                }
+                    // One schema per kind, each with the keys it needs required: with one flat
+                    // object, models were seen to leave a patch's edits and hash out.
+                    "items": { "anyOf": [
+                        {
+                            "type": "object",
+                            "description": "Edit a file you have read.",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["patch"] },
+                                "id": { "type": "string", "description": "Short and unique in the plan: s1, s2…" },
+                                "path": { "type": "string", "description": "The file, workspace-relative." },
+                                "hash": { "type": "string", "description": "The file's hash from read_file." },
+                                "edits": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "description": "Search/replace pairs, applied in order; each search matches once.",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": { "search": { "type": "string" }, "replace": { "type": "string" } },
+                                        "required": ["search", "replace"],
+                                        "additionalProperties": false
+                                    }
+                                },
+                                "expect": { "type": "string", "description": "What the edit does." }
                             },
-                            "hash": { "type": "string", "description": "patch: the file's hash from read_file." },
-                            "command": { "type": "string", "description": "exec: the command line." },
-                            "cwd": { "type": "string", "description": "exec: directory, workspace-relative." },
-                            "timeout_ms": { "type": "integer", "minimum": 1 },
-                            "expect": { "type": "string", "description": "What the step should do or show." },
-                            "expect_failure": { "type": "boolean", "description": "exec: a non-zero exit is expected." }
+                            "required": ["kind", "id", "path", "hash", "edits"],
+                            "additionalProperties": false
                         },
-                        "required": ["kind", "id"],
-                        "additionalProperties": false
-                    }
+                        {
+                            "type": "object",
+                            "description": "Run one foreground command.",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["exec"] },
+                                "id": { "type": "string", "description": "Short and unique in the plan: s1, s2…" },
+                                "command": { "type": "string" },
+                                "cwd": { "type": "string", "description": "Directory, workspace-relative." },
+                                "timeout_ms": { "type": "integer", "minimum": 1 },
+                                "expect": { "type": "string", "description": "What it should show." },
+                                "expect_failure": { "type": "boolean", "description": "A non-zero exit is expected." }
+                            },
+                            "required": ["kind", "id", "command"],
+                            "additionalProperties": false
+                        }
+                    ] }
                 }
             },
             "required": ["summary", "steps"],
@@ -389,13 +406,19 @@ fn propose_plan_definition() -> Value {
 /// The intent for a tool call: an action, or a plan.
 pub(crate) fn to_intent(map: &ToolMap, name: &str, id: String, input: Value) -> Result<Intent, BrainError> {
     if matches!(map.by_name.get(name), Some(Target::Plan)) {
-        return to_plan(input).map(|plan| Intent::Plan { plan });
+        // A plan the model can fix: it gets the reason back instead of losing the turn.
+        return Ok(match to_plan(input) {
+            Ok(plan) => Intent::Plan { plan },
+            Err(BrainError::Provider(why)) => Intent::InvalidPlan { why },
+            Err(err) => Intent::InvalidPlan { why: err.to_string() },
+        });
     }
     let action = to_action(map, name, input)?;
     Ok(Intent::Act { request: ActionRequest { id: ActionId::new(id), action, reason: None } })
 }
 
-/// A `propose_plan` call's input, checked strictly: only the keys each kind takes, the ones it
+/// A `propose_plan` call's input, checked strictly: only the keys the schema lists (a step is
+/// one flat object, so models fill keys of the other kind; those are ignored), the ones a kind
 /// needs present and of the right type. Duplicate ids and the like are the controller's to
 /// check, and to tell the agent about.
 fn to_plan(input: Value) -> Result<Plan, BrainError> {
@@ -411,13 +434,19 @@ fn to_plan(input: Value) -> Result<Plan, BrainError> {
     for (n, step) in raw.iter().enumerate() {
         let at = |why: String| bad(format!("step {}: {why}", n + 1));
         let Value::Object(step) = step else { return Err(at("not an object".into())) };
+        only(step, STEP_KEYS).map_err(at)?;
         let id = required_str(step, "id").map_err(at)?;
         let expect = optional_str(step, "expect").map_err(at)?;
         match required_str(step, "kind").map_err(at)?.as_str() {
             "patch" => {
-                only(step, &["kind", "id", "path", "edits", "hash", "expect"]).map_err(at)?;
-                let Some(Value::Array(raw_edits)) = step.get("edits") else {
-                    return Err(at("`edits` must be an array".into()));
+                let raw_edits = match step.get("edits") {
+                    Some(Value::Array(edits)) => edits,
+                    other => {
+                        return Err(at(format!(
+                            "`edits` must be an array of {{search, replace}}, not {}",
+                            kind_of(other)
+                        )));
+                    }
                 };
                 let mut edits = Vec::with_capacity(raw_edits.len());
                 for edit in raw_edits {
@@ -439,7 +468,6 @@ fn to_plan(input: Value) -> Result<Plan, BrainError> {
                 steps.push(PlanStep::Patch { id, path, edits, expected_hash, expect });
             }
             "exec" => {
-                only(step, &["kind", "id", "command", "cwd", "timeout_ms", "expect", "expect_failure"]).map_err(at)?;
                 let timeout_ms = match step.get("timeout_ms") {
                     None | Some(Value::Null) => None,
                     Some(value) => {
@@ -465,6 +493,23 @@ fn to_plan(input: Value) -> Result<Plan, BrainError> {
     }
     Ok(Plan { summary, steps })
 }
+
+/// What a JSON value is, for an error.
+fn kind_of(value: Option<&Value>) -> &'static str {
+    match value {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::Bool(_)) => "a boolean",
+        Some(Value::Number(_)) => "a number",
+        Some(Value::String(_)) => "a string",
+        Some(Value::Array(_)) => "an array",
+        Some(Value::Object(_)) => "an object",
+    }
+}
+
+/// Every key a plan step may have, of either kind.
+const STEP_KEYS: &[&str] =
+    &["kind", "id", "path", "edits", "hash", "command", "cwd", "timeout_ms", "expect", "expect_failure"];
 
 fn only(object: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
     match object.keys().find(|key| !allowed.contains(&key.as_str())) {
@@ -643,12 +688,22 @@ mod tests {
         }] });
         let Intent::Plan { plan } = to_intent(&map, PROPOSE_PLAN, "t1".into(), patch).unwrap() else { panic!() };
         assert!(matches!(&plan.steps[0], PlanStep::Patch { edits, .. } if edits[0].replace.is_empty()), "deleting");
+        // Seen live: a model fills the other kind's keys of the flat step object. Ignored.
+        let filled = json!({ "summary": "s", "steps": [{
+            "kind": "patch", "id": "s1", "path": "a.rs", "hash": "ab", "timeout_ms": 1000, "command": "",
+            "edits": [{ "search": "x", "replace": "y" }]
+        }] });
+        assert!(to_intent(&map, PROPOSE_PLAN, "t1".into(), filled).is_ok());
         for (bad, why) in [
             (json!({ "summary": "s", "steps": [] }), "at least one step"),
             (json!({ "summary": "s", "steps": [{ "kind": "exec", "id": "s1" }] }), "`command` is missing"),
             (
                 json!({ "summary": "s", "steps": [{ "kind": "exec", "id": "s1", "command": "ls", "background": true }] }),
                 "unexpected key `background`",
+            ),
+            (
+                json!({ "summary": "s", "steps": [{ "kind": "exec", "id": "s1", "command": "ls" }], "extra": 1 }),
+                "unexpected key `extra`",
             ),
             (
                 json!({ "summary": "s", "steps": [{ "kind": "patch", "id": "s1", "path": "a", "edits": [{ "search": "x", "replace": "y" }] }] }),
@@ -668,7 +723,10 @@ mod tests {
                 "true or false",
             ),
         ] {
-            let err = to_intent(&map, PROPOSE_PLAN, "t1".into(), bad.clone()).unwrap_err().to_string();
+            // Back to the agent to fix, never a lost turn.
+            let Ok(Intent::InvalidPlan { why: err }) = to_intent(&map, PROPOSE_PLAN, "t1".into(), bad.clone()) else {
+                panic!("{bad}")
+            };
             assert!(err.contains(why), "{bad}: {err}");
         }
     }
