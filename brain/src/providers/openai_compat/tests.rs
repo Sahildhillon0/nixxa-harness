@@ -16,7 +16,8 @@ use nixxa_contracts::{
     SandboxAction, SandboxActionKind, Secret, SessionId, SourceId, Timestamp, ToolSpec, Usage,
 };
 
-use super::{ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig, is_loopback};
+use super::{ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig};
+use crate::providers::common::transport::is_loopback;
 use crate::providers::common::transport::{Method, Request, Response, Transport};
 
 const KEY: &str = "sk-test-openai-compat-key-5555";

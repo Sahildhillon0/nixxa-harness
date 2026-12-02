@@ -31,7 +31,7 @@ use nixxa_contracts::{
 
 use self::stream::Decoder;
 use crate::providers::common::sse::SseParser;
-use crate::providers::common::transport::{Http, Method, Request, Response, Transport, header};
+use crate::providers::common::transport::{Http, Method, Request, Response, Transport, header, is_loopback};
 use crate::providers::common::{history, scrub, tools, trim};
 
 /// Local models can take minutes to read a long prompt before the first token on a CPU.
@@ -303,18 +303,6 @@ impl OpenAiCompatBrain {
     ) -> Self {
         Self::with_transport(credentials, config, Arc::new(replay.clone()))
     }
-}
-
-/// Whether a URL's host is this machine.
-fn is_loopback(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or_default()
-    } else {
-        authority.rsplit_once(':').map_or(authority, |(host, _)| host)
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
 }
 
 /// Reads the model list: `{"data": [{"id": …}, …]}`, with tool support and price when present.
