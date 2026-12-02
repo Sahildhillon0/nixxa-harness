@@ -13,13 +13,14 @@ workspace = true
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }
+fd-lock = { workspace = true }
 nixxa-contracts = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["net", "time", "io-util"] }
+tokio = { workspace = true, features = ["net", "time", "io-util", "sync"] }
 zeroize = { workspace = true }
 
 # The OS keychain, one native backend per OS. Linux uses the pure-Rust Secret Service client

@@ -35,7 +35,11 @@ Replace one, and the rest never notice.
 > finishes, the agent is told, and if it was waiting it carries on by itself; if you're away, a
 > desktop notification and the bell say so.
 >
-> **Stage 8 — Plan mode and the verify loop: in review.** `shift-tab` now cycles Ask → **Plan**
+> **Stage 9 — Accounts, providers and local-model profiles: in progress.** Many accounts per
+> provider, more providers (Gemini first), switching accounts in a session, per-account cost and
+> local-model profiles arrive over four pull requests.
+>
+> **Stage 8 — Plan mode and the verify loop: done.** `shift-tab` now cycles Ask → **Plan**
 > → Auto. In Plan the agent only reads, then proposes the whole change as one **plan**: each edit
 > as its diff, each command as its text. You approve it once, take steps out, edit a command, or
 > say what should change; the approved steps run without further prompts, and a step whose file
@@ -148,7 +152,7 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 6 | Working in the sandbox | **Network allowlist** through a logging host-side proxy (crates.io, npm, PyPI…, or open), the **`ctrl+t` terminal**, background jobs and notifications | **done** |
 | 7 | Safe edits | **Patch** action and **undo** (checkpoints), **secret redaction**, the **`AGENTS.md`** project policy | **done** |
 | 8 | Plan mode & verify loop | Approve a whole **plan** (dry run) instead of each step; the **test/lint loop** within a budget | **in review** |
-| 9 | Accounts & providers | All major providers, multiple accounts per provider, cloud accounts, sign-in where permitted, account switcher, per-account usage, **local-model profiles** | planned |
+| 9 | Accounts & providers | All major providers, multiple accounts per provider, cloud accounts, sign-in where permitted, account switcher, per-account usage, **local-model profiles** | **in progress** |
 | 10 | Code intelligence | **LSP diagnostics**, a **repo map**, **CodeGraph** + **Context7** | planned |
 | 11 | Knowledge — personal | MCP client, **Obsidian vault** + **claude-mem**, cross-OS discovery, session write-back | planned |
 | 12 | Extensibility | User-added **MCP servers**, **skills**, **slash commands** | planned |

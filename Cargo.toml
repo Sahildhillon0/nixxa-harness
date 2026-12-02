@@ -30,6 +30,8 @@ nixxa-sandbox = { path = "sandbox" }
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
+# The OS advisory file lock that serialises account changes across Nixxa instances (D-088).
+fd-lock = "4.0.4"
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures = "0.3"
 futures-core = "0.3"

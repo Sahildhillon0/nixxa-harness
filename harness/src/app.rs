@@ -173,6 +173,20 @@ pub(crate) enum Effect {
     Quit,
     /// Check this key with the provider, then store it.
     SaveKey(Secret),
+    /// Keep the accounts in the encrypted file: open it with this passphrase, or create it
+    /// (D-090).
+    UseVault {
+        passphrase: Secret,
+        create: bool,
+    },
+    /// Go on without a place to keep accounts this session.
+    SkipVault,
+    /// Move the encrypted file's accounts into the keychain, which works again (D-090).
+    ImportVault {
+        passphrase: Secret,
+    },
+    /// Use the keychain and leave the encrypted file alone, as the user chose.
+    KeepKeychain,
     /// Ask the local server at this URL for its models.
     ListModels(String),
     /// Check the local server offers this model, then store the account.

@@ -194,7 +194,7 @@ internal is `pub(crate)`.
 | `Sandbox` | `sandbox` | execute(action) → observation; capabilities(); health(); reset(); set_network(policy); subscribe() → `SandboxEvent`s (job finished, network request); open_terminal(size) → `OpenTerminal` (the user's `ctrl+t` shell); checkpoint() → `CheckpointId`; restore(id) → what it undid; diff(from, to or now) → `WorkspaceDiff` |
 | `Terminal` | `sandbox` | write(input); resize(size); close(). Dropping it closes the terminal |
 | `Store` | `db` | create/load session; append message; append action record; list sessions (each with its first user message); search transcripts |
-| `Credentials` | `accounts` | list(provider) → accounts; get(account_ref) → `Credential` (refreshed if needed); add / remove / validate / sign_in(provider, method); fingerprints() → `SecretFingerprints` of every secret held |
+| `Credentials` | `accounts` | list(provider) → accounts; get(account_ref) → `Credential` (renewed if needed, never expired, never its refresh token); add / rename / remove (→ `Revocation`) / set_default / validate / sign_in(provider, method); fingerprints() → `SecretFingerprints` of every secret held |
 | `Knowledge` | `knowledge` | sources() → status of each; tools() → tool specs of ready sources; primer(workspace) → `Primer`; call(id, source, tool, args) → observation; record(id, source, entry) → observation |
 | `ApprovalPort` | `harness` | ask the human about an action (`Asking::Always`: even in Auto) → `Verdict` |
 | `EventSink` | `harness` | receive `Event`s from the controller |
@@ -316,6 +316,17 @@ removes what was created since; an older checkpoint restores after a newer one; 
 - **The verify loop (#7):** `Event::CheckRun { turn, command, exit_code, duration_ms, output }`,
   `Event::ChecksEnded { turn, outcome: ChecksOutcome::Green | Fixing | StillFailing }`,
   `RedactionSource::CheckOutput { command }` (D-085, D-086).
+
+### Contract changes made in Stage 9
+- **Accounts (PR A):** `Credentials::rename(account, label)` (keeps the credential, method and
+  default; a taken label is `Invalid`); `Credentials::remove` returns a `Revocation`
+  (`NotApplicable` for keys the user made, `Revoked`, `Unsupported { what_to_do }`, `Failed {
+  why }`; the account is removed either way); `Credential::BearerToken` gains `refresh:
+  Option<Secret>`, given to `add` by a sign-in flow and never handed out by `get`;
+  `CredentialsError::RefreshFailed { account, why }` (and `Expired` now says to sign in again).
+  `get` never hands out an expired token and never answers with another account. The suite
+  checks rename, revocation, that `get` strips the refresh token and refuses an expired one, and
+  that both tokens are fingerprinted, with three buggy fakes it catches.
 
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
@@ -497,11 +508,18 @@ recorded in the DESIGN.md decision log before it is built.
 ### Storage
 - **Secrets:** OS keychain via one cross-platform layer — Secret Service (Linux), Keychain
   (macOS), Credential Manager (Windows). Entry name `nixxa/<provider>/<account>`.
+  A sign-in token's refresh token is `nixxa/<provider>/<account>/refresh`.
 - **Headless Linux without a Secret Service:** fall back to an encrypted file in the data dir
-  (passphrase asked once per session), or env-var accounts. Never a plain-text file.
-- **Metadata** (provider, label, method, default, hint): a JSON registry in the keychain entry
-  `nixxa/_registry`, no secrets, so accounts need no file and only the harness reads config
-  (D-022).
+  (`accounts.enc`, AES-256-GCM under a PBKDF2 key; passphrase asked once per session, never
+  stored), only once the user has agreed, or env-var accounts. Never a plain-text file (D-090).
+- **Metadata** (provider, label, method, default, hint, a token's expiry, per-account settings):
+  JSON in keychain entries, no secrets, so accounts need no file and only the harness reads
+  config (D-022): an index `nixxa/_registry` and one shard per provider,
+  `nixxa/_registry/<provider>`, each within Windows' 2,560-byte limit on every OS (D-088).
+- **Two instances:** every change runs under an OS advisory lock on
+  `<data dir>/nixxa/accounts.lock` (D-088).
+- **Renewal and revocation:** `get` renews an expiring token once per account through the
+  provider's `TokenIssuer`; `remove` revokes and says what happened (`Revocation`, D-089).
 - **Sign-in methods** live in `accounts/src/methods/`: a provider-neutral PKCE helper and a
   loopback callback listener (127.0.0.1 only, one request, timeout, cancellable), plus one
   concrete flow per provider (`OpenRouterSignIn`). The harness drives them and opens the browser;
@@ -1107,19 +1125,19 @@ Every stage ends with something that runs and a checklist that must be true befo
     active; and the live run did it with a local model.
 - **Stage 7 is done.**
 
-### Stage 8 — Plan mode and the verify loop
+### Stage 8 — Plan mode and the verify loop *(done)*
 - **Plan mode (#2)** and the Ask → Plan → Auto cycle.
 - **The test/lint loop (#7)** with a budget.
 - **Exit:** in Plan, the agent investigates read-only, proposes edits and commands as one plan,
   which is approved once and executed. The checks then run, and failures are fixed within the
   budget. It ends green, or says why not.
-- **PR #31 (D-083 to D-087):** plan mode and the verify loop, in review. The exit criterion is
+- **PR #31 (D-083 to D-087):** plan mode and the verify loop, merged. The exit criterion is
   `controller/tests/checks.rs` `stage_eight_plan_approved_once_then_checks_fixed_within_the_budget_end_green`:
   in Plan the agent reads, one plan is approved and runs, the checks fail, the fix turn plans and
   is approved, and the checks end green; `tests/plan.rs` covers each plan rule and
   `tests/checks.rs` each loop rule, with break-to-fail for every one.
 
-### Stage 9 — Accounts, providers and local-model profiles
+### Stage 9 — Accounts, providers and local-model profiles *(in progress)*
 - Provider adapters: Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, any
   OpenAI-compatible endpoint, local (Ollama / LM Studio), and cloud routes (Bedrock, Vertex
   AI, Azure / Microsoft Foundry).
@@ -1133,6 +1151,14 @@ Every stage ends with something that runs and a checklist that must be true befo
   single session, restart, and everything is still there — on Linux, macOS and Windows — with
   a test proving no secret appears in logs, the db, or the model's context. A local model runs
   with its profile's real context size.
+- **Four PRs, each merged before the next:**
+  - **PR A, the accounts core (D-088 to D-097):** many accounts per provider, `rename`, a
+    registry sharded per provider within Windows' entry limit and migrated from Stage 3, an OS
+    lock against two instances, renewing (once per account) and revoking sign-in tokens, the
+    encrypted-file fallback with its setup step. Subscription sign-in was checked per provider:
+    nothing Nixxa can build now. In review.
+  - PR B, the providers (Gemini first); PR C, the accounts screen, switching, per-account cost
+    and local-model profiles; PR D, the cloud routes.
 
 ### Stage 10 — Code intelligence
 - **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and

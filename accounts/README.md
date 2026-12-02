@@ -9,7 +9,7 @@ accounts per provider), and hands out a valid credential on request.
 | **Does not own** | Calling model APIs (brain), choosing a session's account (controller/harness), UI (harness) |
 | **Contract** | Implements `Credentials` |
 | **Depends on** | `contracts` only |
-| **Comes alive** | In-memory fake in Stage 2; API keys + keychain in Stage 3; all methods, multi-account and switching in Stage 9 |
+| **Comes alive** | In-memory fake in Stage 2; API keys + keychain in Stage 3; many accounts, renewal, revocation and the encrypted file in Stage 9 |
 
 | Method | Examples |
 |---|---|
@@ -22,42 +22,61 @@ accounts per provider), and hands out a valid credential on request.
 Never hands a credential to the sandbox; never lets one reach logs, the db, the vault,
 claude-mem or the model's context. See [ARCHITECTURE.md § 6](../ARCHITECTURE.md#6-accounts-and-credentials).
 
-## Stage 3 status
+## Status (Stage 9, PR A)
 
 `KeychainCredentials` implements `Credentials`:
 
-- **Storage:** API keys in the OS keychain (Secret Service on Linux, Keychain on macOS,
-  Credential Manager on Windows) as `nixxa/<provider>/<account>`. The non-secret account list
-  lives in the keychain entry `nixxa/_registry` as JSON (D-022). No file is written.
+- **Storage:** secrets in the OS keychain (Secret Service on Linux, Keychain on macOS,
+  Credential Manager on Windows) as `nixxa/<provider>/<account>`, and a sign-in token's refresh
+  token as `nixxa/<provider>/<account>/refresh`. No plain-text file is written.
+- **Registry (D-088):** the non-secret account list lives in keychain entries: the index
+  `nixxa/_registry` (providers, and settings that belong to no account) and one shard per
+  provider, `nixxa/_registry/<provider>` (its accounts, compactly, each with its own settings).
+  Every entry fits 1,280 UTF-16 units on every OS (Windows' 2,560 bytes), so a provider holds a
+  dozen to two dozen accounts; past that, adding one is refused and nothing changes. A Stage 3
+  registry is read as it is and rewritten sharded on the first change.
+- **Many accounts:** any number per provider within that limit; add, `rename` (keeps the secrets,
+  settings, default and `active_account`), remove, set default. Labels are plain lower-case,
+  because Windows matches entry names case-insensitively.
+- **Two instances (D-088):** with `KeychainConfig::lock_file`, every change runs under an OS
+  advisory lock on that file (`fd-lock`), so two Nixxa processes can't lose each other's updates;
+  the OS drops the lock when a process dies.
+- **Tokens (D-089):** `get` renews a token with less than a minute left through the provider's
+  `TokenIssuer` (`KeychainConfig::issuers`), once for every caller waiting on it, in this process
+  and in others sharing the lock file (the renewal runs under it), and never hands
+  out an expired token or a refresh token; a failure is `RefreshFailed { account, why }` and never
+  falls back to another account. `remove` revokes a sign-in's refresh token, then its access token
+  (`TokenKind`), through the issuer and returns a `Revocation`: `Revoked`, `Failed` (removed anyway), `Unsupported` (OpenRouter: delete it at
+  openrouter.ai/settings/keys) or `NotApplicable` for keys the user made.
+- **Without a keychain (D-090):** `storage_status()` tells a missing keychain service
+  (`NoKeychain`) from a locked or refusing one (`Locked`) and an unreadable registry.
+  `import_encrypted_file` moves a file's accounts into a keychain that works again, then deletes
+  the file. With the user's agreement, `use_encrypted_file(path, passphrase,
+  create)` keeps everything in an AES-256-GCM file keyed by PBKDF2-HMAC-SHA256 (both from
+  `ring`): new nonce per write, written to a new 0600 file and renamed into place, plain text only
+  in memory. A wrong passphrase, a truncated, changed or foreign file each fail with their own
+  message and leave the file alone; creating never replaces a file.
 - **Env accounts:** the harness passes keys it read from the environment
   (`KeychainConfig::env_keys`). Each one becomes a read-only `<provider>:env` account
-  (`AuthMethod::Env`). It can't be added over or removed, is never stored, and is the
+  (`AuthMethod::Env`). It can't be added over, renamed or removed, is never stored, and is the
   provider's default unless a stored account is.
-- **Unavailable keychain:** `CredentialsError::Storage` with a clear message. Env accounts keep
-  working. The encrypted-file fallback is Stage 9.
-- **Stage 3 scope:** API keys and local servers (`Credential::Local { base_url }`). A local server
-  has no secret: its base URL (plain `http(s)://`, no credentials in it) is the registry hint,
-  and no keychain secret entry is written. Other credential kinds return `Unsupported` until their
-  methods land.
-- **Checks:** keys are checked locally (non-empty, no spaces or control characters). Provider
-  and label must be plain lower-case (`a-z 0-9 - _ .`), because they become entry names and
-  Windows Credential Manager matches names case-insensitively.
-- **Settings:** `setting` / `set_setting` keep small non-secret values next to the account list
-  (e.g. which account to start with, a local account's model), so the harness needs no settings
-  file (D-035). Never put a secret there.
+- **Kinds:** API keys, sign-in tokens (with expiry and refresh), local servers
+  (`Credential::Local { base_url }`, at most 512 characters, kept as the registry hint with no
+  secret entry). Cloud profiles arrive with their routes (PR D).
+- **Checks:** keys are checked locally (non-empty, no spaces or control characters).
+- **Settings:** `setting` / `set_setting` keep small non-secret values next to the accounts
+  (`active_account`; an account's `model.<provider>:<label>`, kept with that account) (D-035).
+  Never put a secret there.
 - **Sign-in (`methods/`):** `OpenRouterSignIn` runs OpenRouter's OAuth PKCE flow
-  (`start() -> (auth_url, Pending)`, then `Pending::finish().await -> Credential`). It uses a
+  (`start() -> (auth_url, Pending)`, then `Pending::finish().await -> Credential`), with a
   provider-neutral PKCE helper (S256, `ring`) and a loopback listener: 127.0.0.1 only (and
   `[::1]` on the same port), one request on `/callback`, 404 for anything else, a 5-minute
-  timeout, cancelled by dropping. Accounts opens no browser and draws nothing. The resulting key
-  is a `Credential::BearerToken` (no expiry) stored under `openrouter` with method `SignIn`, like
-  an API key. OpenRouter keys can only be revoked with a management key, so removing the account
-  deletes the keychain entry and the user revokes the key in OpenRouter's settings.
-- **Fingerprints (Stage 7, D-075):** `fingerprints()` gives the controller's scrubber salted
-  fingerprints of every API key and token held, environment ones included (`src/fingerprint.rs`,
-  a fresh salt from `ring` per call), never the secrets; a base URL or a cloud profile name isn't
-  a secret and isn't included.
-- **Threading:** keychain calls run on tokio's blocking pool, so use it inside a tokio runtime.
+  timeout, cancelled by dropping. Accounts opens no browser and draws nothing. Other providers'
+  subscription sign-ins were checked and aren't permitted or need an approval Nixxa doesn't have
+  (D-091 to D-097).
+- **Fingerprints (D-075):** `fingerprints()` gives the scrubber salted fingerprints of every key,
+  token and refresh token held, environment ones included, never the secrets.
+- **Threading:** storage calls run on tokio's blocking pool, so use it inside a tokio runtime.
 - **In memory:** `KeychainCredentials::in_memory` behaves the same but keeps everything in
   memory, for tests and offline demos.
 

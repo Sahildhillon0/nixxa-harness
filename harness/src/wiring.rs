@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nixxa_accounts::{EnvKey, KeychainConfig, KeychainCredentials};
+use nixxa_accounts::{EnvKey, KeychainConfig, KeychainCredentials, StorageStatus};
 use nixxa_brain::fake::ScriptedBrain;
 use nixxa_brain::{AnthropicBrain, AnthropicConfig, ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig};
 use nixxa_contracts::{
@@ -145,15 +145,51 @@ impl Models {
             .iter()
             .map(|secret| EnvKey { provider: ProviderId::new(ANTHROPIC), secret: secret.clone() })
             .collect();
-        let credentials = Arc::new(KeychainCredentials::new(KeychainConfig { env_keys }));
+        let accounts =
+            KeychainConfig { env_keys, lock_file: crate::paths::accounts_lock(), ..KeychainConfig::default() };
+        let credentials = Arc::new(KeychainCredentials::new(accounts));
         let anthropic = AnthropicBrain::new(credentials.clone(), config(settings))
             .map_err(|err| format!("could not set up the Anthropic client: {err}"))?;
         Ok(Self { anthropic: Arc::new(anthropic), credentials, local: Arc::new(OpenAiCompatBrain::new) })
     }
 
-    /// Why the keychain can't be used, if it can't.
-    pub(crate) async fn storage_problem(&self) -> Option<String> {
-        self.credentials.check_storage().await.err().map(|err| err.to_string())
+    /// Whether accounts can be kept, and if not, why.
+    pub(crate) async fn storage(&self) -> StorageStatus {
+        self.credentials.storage_status().await
+    }
+
+    /// Moves the encrypted file's accounts into the keychain, which works again (D-090). What
+    /// happened, or why not, in words.
+    pub(crate) async fn import_vault(&self, passphrase: Secret) -> Result<String, String> {
+        let path = crate::paths::accounts_file().ok_or("there is no data directory")?;
+        let report = self.credentials.import_encrypted_file(&path, passphrase).await.map_err(|err| match err {
+            CredentialsError::Invalid(why) | CredentialsError::Storage(why) => why,
+            other => other.to_string(),
+        })?;
+        tracing::info!(moved = report.moved.len(), kept = report.kept.len(), "encrypted file moved into the keychain");
+        let names = |list: &[AccountRef]| list.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        let mut note = format!("Moved {} into the keychain and deleted {}.", names(&report.moved), path.display());
+        if report.moved.is_empty() {
+            note = format!("Nothing to move; deleted {}.", path.display());
+        }
+        if !report.kept.is_empty() {
+            note.push_str(&format!(
+                " The keychain already had {}, so its own were kept and the file's weren't moved.",
+                names(&report.kept)
+            ));
+        }
+        Ok(note)
+    }
+
+    /// Keeps the accounts in the encrypted file from now on (D-090). Errors in words.
+    pub(crate) async fn use_vault(&self, passphrase: Secret, create: bool) -> Result<PathBuf, String> {
+        let path = crate::paths::accounts_file().ok_or("there is no data directory to keep the file in")?;
+        self.credentials.use_encrypted_file(&path, passphrase, create).await.map_err(|err| match err {
+            CredentialsError::Invalid(why) | CredentialsError::Storage(why) => why,
+            other => other.to_string(),
+        })?;
+        tracing::info!(file = %path.display(), created = create, "accounts kept in the encrypted file");
+        Ok(path)
     }
 
     /// The account to start a session with: the one last set up, else the Anthropic default
@@ -210,7 +246,7 @@ impl Models {
     async fn openrouter_probe(&self, key: &Secret, model: &str) -> Result<(OpenAiCompatBrain, AccountRef), String> {
         let account = AccountRef::new(OPENROUTER, SETUP_LABEL);
         let scratch = Arc::new(KeychainCredentials::in_memory(KeychainConfig::default()));
-        let token = Credential::BearerToken { token: key.clone(), expires_at: None };
+        let token = Credential::BearerToken { token: key.clone(), expires_at: None, refresh: None };
         scratch.add(account.clone(), token).await.map_err(|err| err.to_string())?;
         let brain = (self.local)(scratch, OpenAiCompatConfig::openrouter(model))
             .map_err(|err| format!("could not set up the OpenRouter client: {err}"))?;
@@ -231,7 +267,7 @@ impl Models {
             tracing::warn!("OpenRouter key or model check failed");
             return Err(local_words(&err));
         }
-        let token = Credential::BearerToken { token: key, expires_at: None };
+        let token = Credential::BearerToken { token: key, expires_at: None, refresh: None };
         let info = self.credentials.add(account.clone(), token).await.map_err(|err| match err {
             CredentialsError::Storage(message) => {
                 format!("Signed in, but the OS keychain couldn't store the key ({message}).")
@@ -442,6 +478,7 @@ pub(crate) mod tests {
                     app.handle_key(key(KeyCode::Char('y')));
                 }
                 UiEvent::AccountSaved(_)
+                | UiEvent::VaultOpened(_)
                 | UiEvent::PolicyRead { .. }
                 | UiEvent::Protected { .. }
                 | UiEvent::NetworkSet(_)
@@ -1293,7 +1330,7 @@ pub(crate) mod tests {
         assert_eq!(models.start_account().await, Some(account.clone()));
         assert_eq!(
             models.credentials.get(&account).await.unwrap(),
-            Credential::BearerToken { token: Secret::new(OPENROUTER_KEY), expires_at: None }
+            Credential::BearerToken { token: Secret::new(OPENROUTER_KEY), expires_at: None, refresh: None }
         );
         let brain = models.brain_for(&account).await.unwrap();
         assert_eq!(brain.describe().model, "vendor/tool-model");

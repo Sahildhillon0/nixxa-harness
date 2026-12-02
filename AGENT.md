@@ -14,13 +14,24 @@ Linux, macOS and Windows. See
 
 ## Current stage
 
-**Stage 8 — Plan mode and the verify loop: in review (PR #31).** Stage 7 is done.
+**Stage 9 — Accounts, providers and local-model profiles: in progress.** Four PRs, each merged
+before the next: A, the accounts core (many accounts per provider, the encrypted-file fallback,
+renewing and revoking tokens); B, the providers (Gemini first, then OpenAI, Mistral, Groq and any
+OpenAI-compatible server); C, the accounts screen, switching, per-account cost and local-model
+profiles; D, the cloud routes (Bedrock, Vertex AI, Azure).
+- PR A, the accounts core (in review): `Credentials::rename`, `remove` → `Revocation`, refresh
+  tokens kept out of `get`; the registry sharded per provider within Windows' limit, migrated
+  from Stage 3, locked across instances (D-088); renewing and revoking tokens through a
+  `TokenIssuer` (D-089); the encrypted-file fallback and its setup step (D-090); subscription
+  sign-in checked per provider, none built (D-091 to D-097).
+
+**Stage 8 — Plan mode and the verify loop: done (PR #31).** Stage 7 is done.
 
 **Stage 8:** plan mode, where the agent only reads until it proposes one plan, checked before it
 is shown, approved once (whole, with steps removed or commands edited) and run as ordinary
 actions (D-083, D-084); the project's checks, run only once the user confirms them, after a turn
 that changed files, with fix turns within a budget shared with wake-ups (D-085, D-086); the plan
-view and the loop in the harness (D-087). Next: Stage 9 (accounts and providers).
+view and the loop in the harness (D-087).
 
 **Stage 7:**
 - PR A, patches and undo: `SandboxAction::Patch` against the file's SHA-256 (the `edit_file`

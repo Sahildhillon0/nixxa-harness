@@ -92,9 +92,19 @@ pub enum CredentialsError {
     /// No such account.
     #[error("account not found: {0}")]
     NotFound(AccountRef),
-    /// The credential has expired and could not be refreshed.
-    #[error("credential expired: {0}")]
+    /// The credential has expired and nothing can renew it: sign in again.
+    #[error("the sign-in for {0} has expired; sign in again")]
     Expired(AccountRef),
+    /// Renewing the account's token failed. Never falls back to another account.
+    #[error(
+        "couldn't renew the sign-in for {account} ({why}); sign in again, or try once more if the network was down"
+    )]
+    RefreshFailed {
+        /// Which account.
+        account: AccountRef,
+        /// Why, in words. Never contains a token.
+        why: String,
+    },
     /// The credential is malformed or rejected.
     #[error("invalid credential: {0}")]
     Invalid(String),
