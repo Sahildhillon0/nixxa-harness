@@ -187,3 +187,26 @@ impl SecretStore for MemoryStore {
         Ok(())
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+mod tests {
+    use super::*;
+
+    fn cause() -> Box<dyn std::error::Error + Send + Sync> {
+        "test".into()
+    }
+
+    /// Which `keyring` error means no keychain (the encrypted file may be offered) and which a
+    /// locked or refusing one, on the OS this runs on (D-090).
+    #[test]
+    fn keychain_errors_say_whether_the_keychain_is_missing_or_refusing_on_this_os() {
+        let no_access = describe(keyring::Error::NoStorageAccess(cause())).1;
+        let failure = describe(keyring::Error::PlatformFailure(cause())).1;
+        if cfg!(target_os = "linux") {
+            assert_eq!((no_access, failure), (Reach::Refused, Reach::Missing), "Secret Service: locked vs no service");
+        } else {
+            assert_eq!((no_access, failure), (Reach::Missing, Reach::Refused), "no keychain vs denied");
+        }
+        assert_eq!(describe(keyring::Error::NoEntry).1, Reach::Other);
+    }
+}
