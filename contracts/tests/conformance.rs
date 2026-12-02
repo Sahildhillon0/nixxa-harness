@@ -1022,10 +1022,23 @@ impl Credentials for MemCredentials {
     }
     async fn get(&self, account: &AccountRef) -> Result<Credential, CredentialsError> {
         let all = self.accounts.lock().unwrap();
-        all.iter()
+        let credential = all
+            .iter()
             .find(|(i, _)| &i.account == account)
             .map(|(_, c)| c.clone())
-            .ok_or_else(|| CredentialsError::NotFound(account.clone()))
+            .ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
+        match credential {
+            Credential::BearerToken { token, expires_at, refresh } => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+                let expired = expires_at.is_some_and(|at| u128::from(at.0) <= now);
+                if expired && self.bug != Some(CredBug::HandsOutExpired) {
+                    return Err(CredentialsError::Expired(account.clone()));
+                }
+                let refresh = if self.bug == Some(CredBug::LeaksRefresh) { refresh } else { None };
+                Ok(Credential::BearerToken { token, expires_at, refresh })
+            }
+            other => Ok(other),
+        }
     }
     async fn default_account(&self, provider: &ProviderId) -> Result<Option<AccountRef>, CredentialsError> {
         let all = self.accounts.lock().unwrap();
@@ -1043,14 +1056,28 @@ impl Credentials for MemCredentials {
         all.push((info.clone(), credential));
         Ok(info)
     }
-    async fn remove(&self, account: &AccountRef) -> Result<(), CredentialsError> {
+    async fn remove(&self, account: &AccountRef) -> Result<Revocation, CredentialsError> {
         let mut all = self.accounts.lock().unwrap();
         let n = all
             .iter()
             .position(|(i, _)| &i.account == account)
             .ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
         all.remove(n);
-        Ok(())
+        Ok(Revocation::NotApplicable)
+    }
+    async fn rename(&self, account: &AccountRef, label: &str) -> Result<AccountInfo, CredentialsError> {
+        let mut all = self.accounts.lock().unwrap();
+        let renamed = AccountRef::new(account.provider.clone(), label);
+        if all.iter().any(|(i, _)| i.account == renamed) && self.bug != Some(CredBug::RenameOverwrites) {
+            return Err(CredentialsError::Invalid(format!("`{renamed}` exists")));
+        }
+        all.retain(|(i, _)| i.account != renamed);
+        let (info, _) = all
+            .iter_mut()
+            .find(|(i, _)| &i.account == account)
+            .ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
+        info.account = renamed;
+        Ok(info.clone())
     }
     async fn set_default(&self, account: &AccountRef) -> Result<(), CredentialsError> {
         let mut all = self.accounts.lock().unwrap();
@@ -1074,6 +1101,9 @@ impl Credentials for MemCredentials {
             if let Credential::ApiKey(secret) | Credential::BearerToken { token: secret, .. } = credential {
                 prints.add(&format!("{}-key", info.account.provider), secret);
             }
+            if let Credential::BearerToken { refresh: Some(refresh), .. } = credential {
+                prints.add(&format!("{}-refresh", info.account.provider), refresh);
+            }
         }
         Ok(prints)
     }
@@ -1082,6 +1112,9 @@ impl Credentials for MemCredentials {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CredBug {
     FirstOnly,
+    HandsOutExpired,
+    LeaksRefresh,
+    RenameOverwrites,
 }
 
 #[test]
@@ -1093,6 +1126,24 @@ fn credentials_reference_passes() {
 #[should_panic(expected = "every key must be fingerprinted")]
 fn credentials_suite_catches_missing_fingerprints() {
     block_on(conformance::credentials::run(|| MemCredentials { bug: Some(CredBug::FirstOnly), ..Default::default() }));
+}
+
+#[test]
+#[should_panic(expected = "an expired token must not be handed out")]
+fn credentials_suite_catches_an_expired_token_handed_out() {
+    block_on(conformance::credentials::run(|| MemCredentials { bug: Some(CredBug::HandsOutExpired), ..Default::default() }));
+}
+
+#[test]
+#[should_panic(expected = "never hand out the refresh token")]
+fn credentials_suite_catches_a_leaked_refresh_token() {
+    block_on(conformance::credentials::run(|| MemCredentials { bug: Some(CredBug::LeaksRefresh), ..Default::default() }));
+}
+
+#[test]
+#[should_panic(expected = "the label is taken")]
+fn credentials_suite_catches_a_rename_over_another_account() {
+    block_on(conformance::credentials::run(|| MemCredentials { bug: Some(CredBug::RenameOverwrites), ..Default::default() }));
 }
 
 // ---------- Brain ----------

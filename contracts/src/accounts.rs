@@ -112,6 +112,10 @@ pub enum Credential {
         token: Secret,
         /// Expiry, if known.
         expires_at: Option<Timestamp>,
+        /// The refresh token that renews it, from the sign-in flow that issued it. Given to
+        /// [`Credentials::add`]; [`Credentials::get`] never hands it out (`None` there), so only
+        /// `accounts` ever holds it.
+        refresh: Option<Secret>,
     },
     /// A reference to a cloud profile; Nixxa never copies the cloud's credentials.
     CloudProfile {
@@ -146,6 +150,27 @@ impl Credential {
     }
 }
 
+/// What [`Credentials::remove`] did about the account's token at the provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "revocation", rename_all = "snake_case")]
+pub enum Revocation {
+    /// Nothing Nixxa issued: an API key the user made, a local server, a cloud profile. The
+    /// key stays valid at the provider; the user manages it there.
+    NotApplicable,
+    /// The provider revoked the token.
+    Revoked,
+    /// The provider doesn't let Nixxa revoke it: what the user should do instead.
+    Unsupported {
+        /// In words, e.g. where to revoke it by hand.
+        what_to_do: String,
+    },
+    /// Revoking failed; the account was removed from Nixxa anyway.
+    Failed {
+        /// Why, and what the user should do. Never contains the token.
+        why: String,
+    },
+}
+
 /// An account, as listed. Contains no secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountInfo {
@@ -163,6 +188,11 @@ pub struct AccountInfo {
 ///
 /// Contract:
 /// * [`Credentials::add`] on an existing account replaces its credential (key rotation);
+/// * [`Credentials::get`] never hands out an expired token: it renews it first, or fails with
+///   [`CredentialsError::Expired`] or [`CredentialsError::RefreshFailed`] naming the account;
+///   it never answers with another account's credential instead; and it never hands out a
+///   refresh token;
+/// * [`Credentials::rename`] keeps the credential, method and default flag, under the new label;
 /// * at most one default per provider; [`Credentials::set_default`] moves it;
 /// * the first account added for a provider becomes its default;
 /// * unknown accounts return [`CredentialsError::NotFound`];
@@ -183,8 +213,13 @@ pub trait Credentials: Send + Sync {
     /// Adds or replaces an account.
     async fn add(&self, account: AccountRef, credential: Credential) -> Result<AccountInfo, CredentialsError>;
 
-    /// Removes an account (and revokes sign-in tokens where supported).
-    async fn remove(&self, account: &AccountRef) -> Result<(), CredentialsError>;
+    /// Removes an account, revoking its sign-in token first where the provider allows it, and
+    /// says what happened to the token. The account is removed even when revoking fails.
+    async fn remove(&self, account: &AccountRef) -> Result<Revocation, CredentialsError>;
+
+    /// Gives an account a new label within its provider. Refused for a label already taken
+    /// ([`CredentialsError::Invalid`]).
+    async fn rename(&self, account: &AccountRef, label: &str) -> Result<AccountInfo, CredentialsError>;
 
     /// Makes an account its provider's default.
     async fn set_default(&self, account: &AccountRef) -> Result<(), CredentialsError>;

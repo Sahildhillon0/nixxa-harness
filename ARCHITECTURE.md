@@ -194,7 +194,7 @@ internal is `pub(crate)`.
 | `Sandbox` | `sandbox` | execute(action) → observation; capabilities(); health(); reset(); set_network(policy); subscribe() → `SandboxEvent`s (job finished, network request); open_terminal(size) → `OpenTerminal` (the user's `ctrl+t` shell); checkpoint() → `CheckpointId`; restore(id) → what it undid; diff(from, to or now) → `WorkspaceDiff` |
 | `Terminal` | `sandbox` | write(input); resize(size); close(). Dropping it closes the terminal |
 | `Store` | `db` | create/load session; append message; append action record; list sessions (each with its first user message); search transcripts |
-| `Credentials` | `accounts` | list(provider) → accounts; get(account_ref) → `Credential` (refreshed if needed); add / remove / validate / sign_in(provider, method); fingerprints() → `SecretFingerprints` of every secret held |
+| `Credentials` | `accounts` | list(provider) → accounts; get(account_ref) → `Credential` (renewed if needed, never expired, never its refresh token); add / rename / remove (→ `Revocation`) / set_default / validate / sign_in(provider, method); fingerprints() → `SecretFingerprints` of every secret held |
 | `Knowledge` | `knowledge` | sources() → status of each; tools() → tool specs of ready sources; primer(workspace) → `Primer`; call(id, source, tool, args) → observation; record(id, source, entry) → observation |
 | `ApprovalPort` | `harness` | ask the human about an action (`Asking::Always`: even in Auto) → `Verdict` |
 | `EventSink` | `harness` | receive `Event`s from the controller |
@@ -316,6 +316,17 @@ removes what was created since; an older checkpoint restores after a newer one; 
 - **The verify loop (#7):** `Event::CheckRun { turn, command, exit_code, duration_ms, output }`,
   `Event::ChecksEnded { turn, outcome: ChecksOutcome::Green | Fixing | StillFailing }`,
   `RedactionSource::CheckOutput { command }` (D-085, D-086).
+
+### Contract changes made in Stage 9
+- **Accounts (PR A):** `Credentials::rename(account, label)` (keeps the credential, method and
+  default; a taken label is `Invalid`); `Credentials::remove` returns a `Revocation`
+  (`NotApplicable` for keys the user made, `Revoked`, `Unsupported { what_to_do }`, `Failed {
+  why }`; the account is removed either way); `Credential::BearerToken` gains `refresh:
+  Option<Secret>`, given to `add` by a sign-in flow and never handed out by `get`;
+  `CredentialsError::RefreshFailed { account, why }` (and `Expired` now says to sign in again).
+  `get` never hands out an expired token and never answers with another account. The suite
+  checks rename, revocation, that `get` strips the refresh token and refuses an expired one, and
+  that both tokens are fingerprinted, with three buggy fakes it catches.
 
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
