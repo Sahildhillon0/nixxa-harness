@@ -7,7 +7,7 @@
 //! OpenAI-compatible endpoints (`http://localhost:1234/v1`) and Ollama's OpenAI compatibility
 //! (`http://localhost:11434/v1`: streaming, tools and `stream_options.include_usage`).
 
-mod errors;
+pub(crate) mod errors;
 mod request;
 mod stream;
 
