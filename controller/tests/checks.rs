@@ -9,7 +9,7 @@ use common::*;
 use nixxa_contracts::{
     ApprovalMode, ChecksOutcome, Content, Event, Outcome, ProjectPolicy, Rule, RuleOrigin, RuleSource, SandboxAction,
 };
-use nixxa_controller::{CheckBudget, ControllerConfig};
+use nixxa_controller::{CheckBudget, ControllerConfig, StillConfirmed};
 use tokio::time::Duration;
 
 fn checks(commands: &[&str]) -> Box<dyn FnOnce(&mut ControllerConfig)> {
@@ -323,4 +323,53 @@ async fn stage_eight_plan_approved_once_then_checks_fixed_within_the_budget_end_
     let patched = rig.sandbox.ran().iter().filter(|a| matches!(a, SandboxAction::Patch { .. })).count();
     assert_eq!(patched, 2);
     assert!(rig.brain.contexts.lock().unwrap().iter().all(|c| c.planning), "the fix turn planned too");
+}
+
+/// What the agent's turn did to the scripts behind the checks is found only after the turn, by
+/// the harness: the controller asks whether the confirmation still holds right before the checks
+/// run. Here it doesn't (the agent rewrote `scripts.test` in the turn): nothing runs, the user is
+/// told, and the checks stay off for later turns until confirmed again.
+#[tokio::test]
+async fn checks_whose_confirmation_no_longer_holds_never_run() {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = asked.clone();
+    let rig = Rig::start(Setup {
+        steps: vec![vec![act("w1", write("package.json", "{}"))], vec![], vec![act("w2", write("a.js", "x"))], vec![]],
+        configure: Box::new(move |config| {
+            config.checks = vec!["npm test".into()];
+            config.checks_still_confirmed = Some(StillConfirmed(std::sync::Arc::new(move |commands: &[String]| {
+                seen.lock().unwrap().push(commands.to_vec());
+                false
+            })));
+        }),
+        ..Setup::default()
+    })
+    .await;
+    rig.turn("change the scripts", 1).await;
+    rig.sink
+        .wait("the refusal", |events| {
+            events.iter().any(|e| matches!(e, Event::Error { message, .. } if message.contains("Confirm them again")))
+        })
+        .await;
+    rig.turn("again", 2).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(rig.sink.count(|e| matches!(e, Event::CheckRun { .. })), 0, "{:#?}", rig.sink.all());
+    assert_eq!(rig.sandbox.execs(), Vec::<String>::new(), "npm test never ran");
+    assert_eq!(*asked.lock().unwrap(), [vec!["npm test".to_string()]], "asked once; off after that");
+}
+
+#[tokio::test]
+async fn checks_whose_confirmation_still_holds_run() {
+    let rig = Rig::start(Setup {
+        steps: vec![vec![act("w1", write("a.rs", "x"))]],
+        configure: Box::new(|config| {
+            config.checks = vec!["cargo test".into()];
+            config.checks_still_confirmed = Some(StillConfirmed(std::sync::Arc::new(|_: &[String]| true)));
+        }),
+        ..Setup::default()
+    })
+    .await;
+    rig.say("edit").await;
+    until_ended(&rig, 1).await;
+    assert_eq!(outcomes(&rig), [ChecksOutcome::Green]);
 }

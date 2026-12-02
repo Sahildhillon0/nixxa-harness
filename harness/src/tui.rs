@@ -797,7 +797,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
 
 /// The project's checks for `workplace` (from the policy in force, or detected where the agent
 /// works), and whether the user confirmed them for this launch directory (D-085).
-fn find_checks(workplace: &Workplace, workspace: &WorkspaceInfo) -> (Option<crate::checks::Checks>, bool) {
+pub(crate) fn find_checks(workplace: &Workplace, workspace: &WorkspaceInfo) -> (Option<crate::checks::Checks>, bool) {
     let found = crate::checks::find(&workplace.policy(), workplace.policy_root(workspace).as_deref());
     let confirmed = found.as_ref().is_some_and(|checks| crate::checks::Confirmed::user().has(&workspace.root, checks));
     (found, confirmed)

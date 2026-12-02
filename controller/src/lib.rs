@@ -144,6 +144,21 @@ pub enum Command {
     Checks(Vec<String>),
 }
 
+/// Whether the user's confirmation still covers these checks, as the project's files say now
+/// (D-085). Given by the harness, which keeps the confirmations.
+#[derive(Clone)]
+pub struct StillConfirmed(pub Arc<ConfirmationCheck>);
+
+/// The check behind [`StillConfirmed`]: given the commands about to run, whether they are
+/// still confirmed.
+pub type ConfirmationCheck = dyn Fn(&[String]) -> bool + Send + Sync;
+
+impl std::fmt::Debug for StillConfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StillConfirmed")
+    }
+}
+
 /// Tunables for the agent loop.
 #[derive(Debug, Clone)]
 pub struct ControllerConfig {
@@ -169,6 +184,11 @@ pub struct ControllerConfig {
     pub policy: ProjectPolicy,
     /// The project's checks the user confirmed (D-085); none until they do.
     pub checks: Vec<String>,
+    /// Asked right before the checks run: whether the user's confirmation still covers them.
+    /// The commands can stay the same while what they run changes (the agent rewrote the
+    /// `package.json` script behind `npm test` in the turn that just ended), and the harness
+    /// only finds that out after the turn, too late. `None`: no such check (tests, `--fake`).
+    pub checks_still_confirmed: Option<StillConfirmed>,
     /// How much a loop of checks and fix turns may take (D-086).
     pub check_budget: CheckBudget,
 }
@@ -193,6 +213,7 @@ impl ControllerConfig {
             policy: ProjectPolicy::default(),
             checks: Vec::new(),
             check_budget: CheckBudget::default(),
+            checks_still_confirmed: None,
         }
     }
 }
@@ -680,6 +701,22 @@ impl Controller {
                 self.spend = checks::Spend::default();
             }
             return None;
+        }
+        if let Some(still) = &self.config.checks_still_confirmed {
+            if !(still.0)(&self.config.checks) {
+                // Off until the user confirms them again; the harness finds the change after
+                // this turn and asks.
+                self.config.checks.clear();
+                self.spend = checks::Spend::default();
+                self.failing.clear();
+                self.emit(Event::Error {
+                    turn: Some(turn.clone()),
+                    message: "The checks didn't run: they, or the scripts they run, changed since you confirmed them. \
+                              Confirm them again in ctrl+p."
+                        .into(),
+                });
+                return None;
+            }
         }
         let now = std::time::Instant::now();
         self.spend.started.get_or_insert(now);

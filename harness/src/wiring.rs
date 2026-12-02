@@ -17,7 +17,7 @@ use nixxa_contracts::{
     SessionId, Store, StoreError, WorkspaceInfo,
 };
 use nixxa_controller::scrub::Scrubber;
-use nixxa_controller::{Controller, ControllerConfig};
+use nixxa_controller::{Controller, ControllerConfig, StillConfirmed};
 use nixxa_db::SqliteStore;
 use nixxa_db::memory::MemoryStore;
 use nixxa_knowledge::fake::FakeKnowledge;
@@ -97,9 +97,18 @@ pub(crate) fn controller(
         Arc::new(TuiApprovals::new(ui.tx.clone(), ui.auto.clone())),
         Arc::new(ChannelSink::new(ui.tx.clone(), ui.generation.clone())),
         {
+            let (place, launch) = (workplace.clone(), workspace.clone());
             let mut config = ControllerConfig::new(workspace, account, workplace.instructions(), scrubber);
             config.policy = workplace.policy();
             config.checks = workplace.checks();
+            // Read again right before they run: an agent that rewrote the script behind
+            // `npm test` in this turn must not have it run as confirmed (D-085).
+            config.checks_still_confirmed = Some(StillConfirmed(Arc::new(move |commands: &[String]| {
+                match crate::tui::find_checks(&place, &launch) {
+                    (Some(found), true) => found.commands == commands,
+                    _ => false,
+                }
+            })));
             config
         },
     )
