@@ -625,7 +625,7 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
     } else {
         let key = if app.setup_available { " · ctrl-a model setup" } else { "" };
         format!(
-            "enter send · tab focus · shift-tab ask/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
+            "enter send · tab focus · shift-tab ask/plan/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
         )
     };
     let mode = match app.mode {

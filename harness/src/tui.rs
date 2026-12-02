@@ -227,7 +227,7 @@ fn end_session(session: Session) {
 /// Where the agent works, in words for the conversation once the start-up question is answered.
 fn place_note(workplace: &Workplace, workspace: &WorkspaceInfo) -> String {
     let root = workspace.root.display();
-    let modes = "Every action asks first; shift-tab switches between Ask and Auto.";
+    let modes = "Every action asks first; shift-tab switches between Ask, Plan and Auto.";
     match workplace.place {
         _ if workplace.is_fake() => {
             format!("Working in the demo's in-memory sandbox: nothing on this machine is read or changed. {modes}")
