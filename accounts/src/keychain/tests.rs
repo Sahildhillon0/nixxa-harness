@@ -21,7 +21,10 @@ fn api_key(key: &str) -> Credential {
 }
 
 fn env_config() -> KeychainConfig {
-    KeychainConfig { env_keys: vec![EnvKey { provider: ProviderId::new("anthropic"), secret: Secret::new(ENV_KEY) }] }
+    KeychainConfig {
+        env_keys: vec![EnvKey { provider: ProviderId::new("anthropic"), secret: Secret::new(ENV_KEY) }],
+        ..KeychainConfig::default()
+    }
 }
 
 fn over(store: &Arc<MemoryStore>, config: KeychainConfig) -> KeychainCredentials {
@@ -55,11 +58,13 @@ async fn secrets_and_registry_use_the_documented_entry_names() {
     let credentials = over(&store, KeychainConfig::default());
     credentials.add(anthropic("default"), api_key(KEY)).await.unwrap();
 
-    assert_eq!(store.names(), vec!["nixxa/_registry", "nixxa/anthropic/default"]);
+    assert_eq!(store.names(), vec!["nixxa/_registry", "nixxa/_registry/anthropic", "nixxa/anthropic/default"]);
     assert_eq!(store.raw("nixxa/anthropic/default").as_deref(), Some(KEY));
-    let registry = store.raw(REGISTRY).unwrap();
-    assert!(!registry.contains("very-secret"), "the registry must hold no secret: {registry}");
-    assert!(registry.contains("\"hint\":\"7f3a\""), "{registry}");
+    let index = store.raw(REGISTRY).unwrap();
+    assert_eq!(index, r#"{"version":2,"providers":["anthropic"]}"#);
+    let shard = store.raw("nixxa/_registry/anthropic").unwrap();
+    assert!(!shard.contains("very-secret"), "the registry must hold no secret: {shard}");
+    assert_eq!(shard, r#"{"version":2,"accounts":[{"l":"default","m":"api_key","d":true,"h":"7f3a"}]}"#);
 }
 
 #[tokio::test]
@@ -156,8 +161,10 @@ async fn settings_are_kept_with_the_accounts_and_survive_a_restart() {
     assert_eq!(relaunched.list(None).await.unwrap().len(), 1, "accounts are untouched");
     relaunched.set_setting("active_account", None).await.unwrap();
     assert_eq!(relaunched.setting("active_account").await.unwrap(), None);
-    let registry = store.raw(REGISTRY).unwrap();
-    assert!(!registry.contains("very-secret"), "{registry}");
+    for name in store.names().iter().filter(|name| name.starts_with(REGISTRY)) {
+        let registry = store.raw(name).unwrap();
+        assert!(!registry.contains("very-secret"), "{registry}");
+    }
 }
 
 #[tokio::test]
@@ -238,7 +245,7 @@ async fn names_that_differ_only_in_case_cannot_coexist() {
 }
 
 #[tokio::test]
-async fn only_api_keys_and_local_servers_are_stored_in_stage_3() {
+async fn cloud_profiles_wait_for_their_routes() {
     let credentials = KeychainCredentials::in_memory(KeychainConfig::default());
     let profile = Credential::CloudProfile { profile: "default".into() };
     let err = credentials.add(AccountRef::new("bedrock", "work"), profile).await.unwrap_err();
@@ -249,12 +256,16 @@ async fn only_api_keys_and_local_servers_are_stored_in_stage_3() {
 async fn a_sign_in_key_is_stored_like_a_key_and_comes_back_as_a_bearer_token() {
     let store = Arc::new(MemoryStore::default());
     let account = AccountRef::new("openrouter", "default");
-    let token = Credential::BearerToken { token: Secret::new("sk-or-v1-signed-in-key-4d2e"), expires_at: None };
+    let token =
+        Credential::BearerToken { token: Secret::new("sk-or-v1-signed-in-key-4d2e"), expires_at: None, refresh: None };
     let info = over(&store, KeychainConfig::default()).add(account.clone(), token.clone()).await.unwrap();
     assert_eq!(info.method, AuthMethod::SignIn);
     assert_eq!(info.hint.as_deref(), Some("4d2e"));
     assert_eq!(store.raw("nixxa/openrouter/default").as_deref(), Some("sk-or-v1-signed-in-key-4d2e"));
-    assert!(!store.raw(REGISTRY).unwrap().contains("signed-in-key"), "the registry holds no secret");
+    assert!(
+        !store.raw("nixxa/_registry/openrouter").unwrap().contains("signed-in-key"),
+        "the registry holds no secret"
+    );
 
     let relaunched = over(&store, KeychainConfig::default());
     assert_eq!(relaunched.get(&account).await.unwrap(), token);
@@ -262,17 +273,6 @@ async fn a_sign_in_key_is_stored_like_a_key_and_comes_back_as_a_bearer_token() {
     assert!(!format!("{:?}", relaunched.get(&account).await.unwrap()).contains("signed-in-key"));
     relaunched.remove(&account).await.unwrap();
     assert_eq!(store.names(), vec!["nixxa/_registry"], "removing deletes the keychain entry");
-}
-
-#[tokio::test]
-async fn expiring_tokens_wait_for_refresh_support() {
-    let credentials = KeychainCredentials::in_memory(KeychainConfig::default());
-    let expiring = Credential::BearerToken {
-        token: Secret::new("sk-or-v1-expiring-0000"),
-        expires_at: Some(nixxa_contracts::Timestamp(1)),
-    };
-    let err = credentials.add(AccountRef::new("openrouter", "default"), expiring).await.unwrap_err();
-    assert!(matches!(err, CredentialsError::Unsupported(_)), "{err:?}");
 }
 
 #[tokio::test]
@@ -284,7 +284,7 @@ async fn a_local_server_is_stored_without_a_secret_and_survives_a_restart() {
     assert_eq!(info.method, AuthMethod::Local);
     assert_eq!(info.hint.as_deref(), Some("http://localhost:1234/v1"));
     assert!(info.is_default);
-    assert_eq!(store.names(), vec!["nixxa/_registry"], "no secret entry for a local server");
+    assert_eq!(store.names(), vec!["nixxa/_registry", "nixxa/_registry/local"], "no secret entry for a local server");
 
     let relaunched = over(&store, KeychainConfig::default());
     assert_eq!(relaunched.get(&local).await.unwrap(), credential);
@@ -300,7 +300,7 @@ async fn replacing_a_key_with_a_local_server_deletes_the_key() {
     let account = AccountRef::new("local", "default");
     credentials.add(account.clone(), api_key(KEY)).await.unwrap();
     credentials.add(account.clone(), Credential::Local { base_url: "http://127.0.0.1:11434/v1".into() }).await.unwrap();
-    assert_eq!(store.names(), vec!["nixxa/_registry"], "the old key is gone");
+    assert_eq!(store.names(), vec!["nixxa/_registry", "nixxa/_registry/local"], "the old key is gone");
 }
 
 #[tokio::test]

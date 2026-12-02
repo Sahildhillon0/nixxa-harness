@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use nixxa_contracts::{
-    AccountInfo, AccountRef, Credential, Credentials, CredentialsError, ProviderId, SecretFingerprints,
+    AccountInfo, AccountRef, Credential, Credentials, CredentialsError, ProviderId, Revocation, SecretFingerprints,
 };
 
 /// An in-memory [`Credentials`] fake.
@@ -27,10 +27,22 @@ impl Credentials for MemoryCredentials {
 
     async fn get(&self, account: &AccountRef) -> Result<Credential, CredentialsError> {
         let all = self.accounts.lock().unwrap();
-        all.iter()
+        let credential = all
+            .iter()
             .find(|(info, _)| info.account == *account)
             .map(|(_, credential)| credential.clone())
-            .ok_or_else(|| CredentialsError::NotFound(account.clone()))
+            .ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
+        match credential {
+            // No renewing here: an expired token is refused, and the refresh token stays put.
+            Credential::BearerToken { token, expires_at, .. } => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                if expires_at.is_some_and(|at| u128::from(at.0) <= now.as_millis()) {
+                    return Err(CredentialsError::Expired(account.clone()));
+                }
+                Ok(Credential::BearerToken { token, expires_at, refresh: None })
+            }
+            other => Ok(other),
+        }
     }
 
     async fn default_account(&self, provider: &ProviderId) -> Result<Option<AccountRef>, CredentialsError> {
@@ -53,14 +65,33 @@ impl Credentials for MemoryCredentials {
         Ok(info)
     }
 
-    async fn remove(&self, account: &AccountRef) -> Result<(), CredentialsError> {
+    async fn remove(&self, account: &AccountRef) -> Result<Revocation, CredentialsError> {
         let mut all = self.accounts.lock().unwrap();
         let found = all
             .iter()
             .position(|(info, _)| info.account == *account)
             .ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
-        all.remove(found);
-        Ok(())
+        let (_, credential) = all.remove(found);
+        Ok(match credential {
+            Credential::BearerToken { .. } => {
+                Revocation::Unsupported { what_to_do: "the in-memory fake revokes nothing".into() }
+            }
+            _ => Revocation::NotApplicable,
+        })
+    }
+
+    async fn rename(&self, account: &AccountRef, label: &str) -> Result<AccountInfo, CredentialsError> {
+        let mut all = self.accounts.lock().unwrap();
+        let renamed = AccountRef::new(account.provider.clone(), label);
+        if all.iter().any(|(info, _)| info.account == renamed) {
+            return Err(CredentialsError::Invalid(format!("`{renamed}` already exists")));
+        }
+        let (info, _) = all
+            .iter_mut()
+            .find(|(info, _)| info.account == *account)
+            .ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
+        info.account = renamed;
+        Ok(info.clone())
     }
 
     async fn set_default(&self, account: &AccountRef) -> Result<(), CredentialsError> {

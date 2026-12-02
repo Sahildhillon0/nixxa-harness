@@ -133,7 +133,7 @@ impl Pending {
             return Err(SignInError::Exchange(format!("HTTP {status}: {}", printable(message))));
         }
         match value["key"].as_str().filter(|key| !key.is_empty()) {
-            Some(key) => Ok(Credential::BearerToken { token: Secret::new(key), expires_at: None }),
+            Some(key) => Ok(Credential::BearerToken { token: Secret::new(key), expires_at: None, refresh: None }),
             None => Err(SignInError::Exchange("the answer had no key".into())),
         }
     }
@@ -255,7 +255,7 @@ mod tests {
         let finish = tokio::spawn(pending.finish());
         browser_returns(&url, "the-code-42").await;
         let credential = finish.await.unwrap().unwrap();
-        assert_eq!(credential, Credential::BearerToken { token: Secret::new(KEY), expires_at: None });
+        assert_eq!(credential, Credential::BearerToken { token: Secret::new(KEY), expires_at: None, refresh: None });
 
         let body = seen.lock().unwrap().clone().expect("the exchange body");
         assert_eq!(body["code"], "the-code-42");

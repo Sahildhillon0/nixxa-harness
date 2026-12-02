@@ -1,33 +1,41 @@
-//! [`KeychainCredentials`]: API-key accounts kept in the OS keychain, plus read-only accounts
-//! from environment variables.
+//! [`KeychainCredentials`]: accounts kept in the OS keychain (or, when there is none and the
+//! user agrees, an encrypted file), plus read-only accounts from environment variables.
 //!
-//! Layout in the keychain (no file is ever written):
-//! * `nixxa/<provider>/<account>` holds one account's secret;
-//! * `nixxa/_registry` holds the non-secret account list as JSON (provider, label, method,
-//!   default, hint), so nothing besides the keychain is needed (D-022).
+//! Layout (no plain-text file is ever written):
+//! * `nixxa/<provider>/<account>` holds one account's secret, and
+//!   `nixxa/<provider>/<account>/refresh` its refresh token, if it has one;
+//! * `nixxa/_registry` and `nixxa/_registry/<provider>` hold the non-secret account list and
+//!   settings ([`registry`], D-022, D-088).
 
+mod encrypted;
+mod lock;
+mod registry;
 mod store;
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 
 use nixxa_contracts::{
-    AccountInfo, AccountRef, AuthMethod, Credential, Credentials, CredentialsError, ProviderId, Secret,
-    SecretFingerprints,
+    AccountInfo, AccountRef, AuthMethod, Credential, Credentials, CredentialsError, ProviderId, Revocation, Secret,
+    SecretFingerprints, Timestamp,
 };
 
+use crate::issuer::TokenIssuer;
+use encrypted::{EncryptedFile, OpenError};
+use registry::{Registry, Stored};
 use store::{MemoryStore, OsKeychain, SecretStore, StoreError};
 
-/// The keychain entry that holds the account registry.
-const REGISTRY: &str = "nixxa/_registry";
-/// The registry format written by this version.
-const REGISTRY_VERSION: u32 = 1;
+#[cfg(test)]
+use registry::INDEX as REGISTRY;
+
 /// The label every environment-variable account gets: `<provider>:env`.
 pub const ENV_ACCOUNT: &str = "env";
+/// A token is renewed when it has less than this left (milliseconds).
+const RENEW_MARGIN_MS: u64 = 60_000;
 
 /// An API key the harness read from an environment variable (e.g. `ANTHROPIC_API_KEY`).
 /// The accounts module never reads the environment itself (D-007).
@@ -45,42 +53,64 @@ impl fmt::Debug for EnvKey {
 }
 
 /// Settings for [`KeychainCredentials`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct KeychainConfig {
     /// Keys from environment variables, exposed as read-only `<provider>:env` accounts. They
     /// are never written to the keychain.
     pub env_keys: Vec<EnvKey>,
+    /// The file every change to the accounts is locked on, so two Nixxa instances can't lose
+    /// each other's changes (D-088). `None`: only this process is serialised.
+    pub lock_file: Option<PathBuf>,
+    /// What renews and revokes each provider's sign-in tokens (D-089).
+    pub issuers: Vec<Arc<dyn TokenIssuer>>,
 }
 
-/// The non-secret account list, as stored in [`REGISTRY`].
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Registry {
-    version: u32,
-    accounts: Vec<AccountInfo>,
-    /// Non-secret settings the harness keeps with the accounts (e.g. which account to start
-    /// with, a local account's model). Absent in registries written before it existed.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    settings: BTreeMap<String, String>,
+impl fmt::Debug for KeychainConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let issuers: Vec<ProviderId> = self.issuers.iter().map(|issuer| issuer.provider()).collect();
+        f.debug_struct("KeychainConfig")
+            .field("env_keys", &self.env_keys)
+            .field("lock_file", &self.lock_file)
+            .field("issuers", &issuers)
+            .finish()
+    }
 }
 
-/// API-key accounts in the OS keychain, plus read-only environment accounts.
+/// Where the accounts are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageStatus {
+    /// The keychain (or the encrypted file in use) and the registry can be read.
+    Ready,
+    /// The OS keychain can't be reached: why. The encrypted file is the fallback (D-090).
+    NoKeychain(String),
+    /// The keychain works but the account registry can't be read: why. Nothing is offered in
+    /// its place; it is never overwritten.
+    Unreadable(String),
+}
+
+/// Accounts in the OS keychain (or an encrypted file), plus read-only environment accounts.
 ///
-/// * Stage 3 stores API keys only; other credential kinds arrive with their sign-in methods
-///   (Stage 9) and are refused with [`CredentialsError::Unsupported`].
 /// * An environment account is its provider's default whenever no stored account is.
-/// * A keychain that cannot be reached (e.g. headless Linux without a Secret Service) gives
-///   [`CredentialsError::Storage`]; environment accounts keep working.
-/// * Blocking keychain calls run on tokio's blocking pool, so this must be used from inside a
+/// * A keychain that cannot be reached gives [`CredentialsError::Storage`]; environment accounts
+///   keep working, and [`KeychainCredentials::use_encrypted_file`] switches to the fallback.
+/// * Blocking storage calls run on tokio's blocking pool, so this must be used from inside a
 ///   tokio runtime.
 pub struct KeychainCredentials {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    store: Arc<dyn SecretStore>,
+    store: RwLock<Arc<dyn SecretStore>>,
+    /// Whether `store` is the encrypted file.
+    encrypted: RwLock<Option<PathBuf>>,
     env: Vec<(AccountRef, Secret)>,
-    /// Serialises read-modify-write of the registry.
+    /// Serialises read-modify-write within the process.
     lock: Mutex<()>,
+    /// Serialises it across processes.
+    lock_file: Option<PathBuf>,
+    issuers: Vec<Arc<dyn TokenIssuer>>,
+    /// One renewal at a time per account: later callers wait and use its result.
+    renewing: Mutex<HashMap<AccountRef, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl fmt::Debug for KeychainCredentials {
@@ -88,6 +118,12 @@ impl fmt::Debug for KeychainCredentials {
         let env: Vec<String> = self.inner.env.iter().map(|(account, _)| account.to_string()).collect();
         f.debug_struct("KeychainCredentials").field("env_accounts", &env).finish_non_exhaustive()
     }
+}
+
+/// A stored credential with what `get` never hands out.
+struct Held {
+    credential: Credential,
+    refresh: Option<Secret>,
 }
 
 impl KeychainCredentials {
@@ -110,14 +146,26 @@ impl KeychainCredentials {
                 env.push((account, key.secret));
             }
         }
-        Self { inner: Arc::new(Inner { store, env, lock: Mutex::new(()) }) }
+        Self {
+            inner: Arc::new(Inner {
+                store: RwLock::new(store),
+                encrypted: RwLock::new(None),
+                env,
+                lock: Mutex::new(()),
+                lock_file: config.lock_file,
+                issuers: config.issuers,
+                renewing: Mutex::new(HashMap::new()),
+            }),
+        }
     }
 
-    /// A non-secret setting kept with the accounts, e.g. `active_account`.
+    /// A non-secret setting kept with the accounts, e.g. `active_account`, or an account's
+    /// `model.<provider>:<label>` (kept with that account, so it follows a rename and goes with
+    /// a removal).
     pub async fn setting(&self, key: &str) -> Result<Option<String>, CredentialsError> {
         check_setting_key(key)?;
         let key = key.to_string();
-        self.blocking(move |inner| Ok(inner.load()?.settings.get(&key).cloned())).await
+        self.blocking(move |inner| Ok(inner.load()?.setting(&key))).await
     }
 
     /// Sets (or, with `None`, clears) a non-secret setting kept with the accounts. Never put a
@@ -134,10 +182,7 @@ impl KeychainCredentials {
         let (key, value) = (key.to_string(), value.map(str::to_string));
         self.blocking(move |inner| {
             let mut registry = inner.load()?;
-            match value {
-                Some(value) => registry.settings.insert(key, value),
-                None => registry.settings.remove(&key),
-            };
+            registry.set_setting(&key, value);
             inner.save(&registry)
         })
         .await
@@ -150,7 +195,57 @@ impl KeychainCredentials {
         self.blocking(|inner| inner.load().map(|_| ())).await
     }
 
-    /// Runs `f` on the blocking pool with the registry lock held.
+    /// Whether the accounts can be kept, and if not, whether it is the keychain itself that is
+    /// missing (so the encrypted file may be offered) or the registry that can't be read.
+    pub async fn storage_status(&self) -> StorageStatus {
+        self.blocking(|inner| {
+            Ok(match inner.store().get(registry::INDEX) {
+                Err(StoreError(why)) => StorageStatus::NoKeychain(why),
+                Ok(_) => match inner.load() {
+                    Ok(_) => StorageStatus::Ready,
+                    Err(err) => StorageStatus::Unreadable(err.to_string()),
+                },
+            })
+        })
+        .await
+        .unwrap_or_else(|err| StorageStatus::NoKeychain(err.to_string()))
+    }
+
+    /// The encrypted file in use, if the accounts are kept in one.
+    pub fn encrypted_file(&self) -> Option<PathBuf> {
+        self.inner.encrypted.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Keeps the accounts in the encrypted file at `path` from now on (D-090): opens it with
+    /// `passphrase`, or creates it when `create` (never over an existing file). Only for when the
+    /// OS keychain is unavailable and the user agreed. Nothing is switched, written or
+    /// overwritten when the file doesn't open.
+    pub async fn use_encrypted_file(
+        &self,
+        path: &Path,
+        passphrase: Secret,
+        create: bool,
+    ) -> Result<(), CredentialsError> {
+        let path = path.to_path_buf();
+        self.blocking(move |inner| {
+            let file = if create {
+                EncryptedFile::create(&path, &passphrase)
+            } else {
+                EncryptedFile::open(&path, &passphrase)
+            };
+            let file = file.map_err(|err| match err {
+                OpenError::WrongPassphrase => CredentialsError::Invalid(err.to_string()),
+                other => CredentialsError::Storage(other.to_string()),
+            })?;
+            *inner.store.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(file);
+            *inner.encrypted.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Runs `f` on the blocking pool with the registry locked, in this process and, with a lock
+    /// file, across processes.
     async fn blocking<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Inner) -> Result<T, CredentialsError> + Send + 'static,
@@ -158,14 +253,73 @@ impl KeychainCredentials {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = inner.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            f(&inner)
+            match inner.lock_file.clone() {
+                Some(path) => lock::exclusive(&path, || f(&inner)),
+                None => f(&inner),
+            }
         })
         .await
         .map_err(|_| CredentialsError::Storage("the keychain task stopped unexpectedly".into()))?
     }
+
+    /// Renews `account`'s token if it is about to expire; one renewal for every caller.
+    async fn renewed(&self, account: &AccountRef) -> Result<Credential, CredentialsError> {
+        let held = self.held(account).await?;
+        if !needs_renewal(&held.credential) {
+            return Ok(held.credential);
+        }
+        let gate = {
+            let mut renewing = self.inner.renewing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            renewing.entry(account.clone()).or_default().clone()
+        };
+        let _turn = gate.lock().await;
+        // Whoever held the gate before may have renewed it already.
+        let held = self.held(account).await?;
+        if !needs_renewal(&held.credential) {
+            return Ok(held.credential);
+        }
+        let Some(refresh) = held.refresh else { return Err(CredentialsError::Expired(account.clone())) };
+        let issuer =
+            self.inner.issuers.iter().find(|issuer| issuer.provider() == account.provider).cloned().ok_or_else(
+                || CredentialsError::RefreshFailed {
+                    account: account.clone(),
+                    why: format!("Nixxa can't renew {} sign-ins", account.provider),
+                },
+            )?;
+        let renewed = issuer
+            .renew(&refresh)
+            .await
+            .map_err(|why| CredentialsError::RefreshFailed { account: account.clone(), why })?;
+        let (token, expires_at) = (renewed.token, renewed.expires_at);
+        let refresh = renewed.refresh.unwrap_or(refresh);
+        let fresh = Credential::BearerToken { token: token.clone(), expires_at, refresh: None };
+        let stored = Credential::BearerToken { token, expires_at, refresh: Some(refresh) };
+        let target = account.clone();
+        self.blocking(move |inner| inner.replace_token(&target, &stored)).await?;
+        Ok(fresh)
+    }
+
+    async fn held(&self, account: &AccountRef) -> Result<Held, CredentialsError> {
+        let account = account.clone();
+        self.blocking(move |inner| inner.held(&account)).await
+    }
+}
+
+/// Milliseconds since the epoch, now.
+fn now_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn needs_renewal(credential: &Credential) -> bool {
+    matches!(credential, Credential::BearerToken { expires_at: Some(at), .. } if at.0 <= now_ms().saturating_add(RENEW_MARGIN_MS))
 }
 
 impl Inner {
+    fn store(&self) -> Arc<dyn SecretStore> {
+        self.store.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
     fn env_secret(&self, account: &AccountRef) -> Option<&Secret> {
         self.env.iter().find(|(env, _)| env == account).map(|(_, secret)| secret)
     }
@@ -175,41 +329,20 @@ impl Inner {
     }
 
     fn load(&self) -> Result<Registry, CredentialsError> {
-        let Some(json) = self.store.get(REGISTRY).map_err(storage)? else { return Ok(Registry::default()) };
-        let registry: Registry = serde_json::from_str(&json)
-            .map_err(|_| CredentialsError::Storage(format!("the account registry ({REGISTRY}) is unreadable")))?;
-        if registry.version > REGISTRY_VERSION {
-            return Err(CredentialsError::Storage(format!(
-                "the account registry was written by a newer Nixxa (format {})",
-                registry.version
-            )));
-        }
-        Ok(registry)
+        Registry::load(&*self.store())
     }
 
     fn save(&self, registry: &Registry) -> Result<(), CredentialsError> {
-        let registry = Registry {
-            version: REGISTRY_VERSION,
-            accounts: registry.accounts.clone(),
-            settings: registry.settings.clone(),
-        };
-        let json = serde_json::to_string(&registry)
-            .map_err(|_| CredentialsError::Storage("could not encode the account registry".into()))?;
-        self.store.set(REGISTRY, &json).map_err(storage)
+        registry.save(&*self.store())
     }
 
     /// Stored accounts plus environment accounts; an environment account is its provider's
     /// default when no stored account is.
     fn all(&self) -> Result<Vec<AccountInfo>, CredentialsError> {
-        let mut accounts = self.load()?.accounts;
+        let mut accounts = self.load()?.infos();
         for (account, secret) in &self.env {
             let has_default = accounts.iter().any(|a| a.account.provider == account.provider && a.is_default);
-            accounts.push(AccountInfo {
-                account: account.clone(),
-                method: AuthMethod::Env,
-                is_default: !has_default,
-                hint: Some(secret.hint()).filter(|hint| !hint.is_empty()),
-            });
+            accounts.push(env_info(account, secret, !has_default));
         }
         Ok(accounts)
     }
@@ -220,43 +353,45 @@ impl Inner {
         match self.all() {
             Ok(accounts) => Ok(accounts),
             Err(err) if self.env.is_empty() => Err(err),
-            Err(_) => Ok(self
-                .env
-                .iter()
-                .map(|(account, secret)| AccountInfo {
-                    account: account.clone(),
-                    method: AuthMethod::Env,
-                    is_default: true,
-                    hint: Some(secret.hint()).filter(|hint| !hint.is_empty()),
-                })
-                .collect()),
+            Err(_) => Ok(self.env.iter().map(|(account, secret)| env_info(account, secret, true)).collect()),
         }
     }
 
-    fn get(&self, account: &AccountRef) -> Result<Credential, CredentialsError> {
+    /// The stored credential, refresh token included.
+    fn held(&self, account: &AccountRef) -> Result<Held, CredentialsError> {
         if let Some(secret) = self.env_secret(account) {
-            return Ok(Credential::ApiKey(secret.clone()));
+            return Ok(Held { credential: Credential::ApiKey(secret.clone()), refresh: None });
         }
         let registry = self.load()?;
-        let info = registry
-            .accounts
-            .iter()
-            .find(|a| &a.account == account)
-            .ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
-        if info.method == AuthMethod::Local {
+        let stored = registry.find(account).ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
+        if stored.method == AuthMethod::Local {
             // A local server has no secret: its base URL is the registry hint.
-            let base_url = info.hint.clone().ok_or_else(|| {
+            let base_url = stored.hint.clone().ok_or_else(|| {
                 CredentialsError::Storage(format!("the base URL of `{account}` is missing from the registry"))
             })?;
-            return Ok(Credential::Local { base_url });
+            return Ok(Held { credential: Credential::Local { base_url }, refresh: None });
         }
-        match self.store.get(&entry_name(account)).map_err(storage)? {
-            Some(value) if info.method == AuthMethod::SignIn => {
-                Ok(Credential::BearerToken { token: Secret::new(value), expires_at: None })
-            }
-            Some(value) => Ok(Credential::ApiKey(Secret::new(value))),
-            None => Err(CredentialsError::Storage(format!("the keychain entry for `{account}` is missing"))),
+        let store = self.store();
+        let value = store
+            .get(&entry_name(account))
+            .map_err(storage)?
+            .ok_or_else(|| CredentialsError::Storage(format!("the keychain entry for `{account}` is missing")))?;
+        if stored.method != AuthMethod::SignIn {
+            return Ok(Held { credential: Credential::ApiKey(Secret::new(value)), refresh: None });
         }
+        let refresh = if stored.refresh {
+            let refresh = store.get(&refresh_name(account)).map_err(storage)?.ok_or_else(|| {
+                CredentialsError::Storage(format!("the refresh token of `{account}` is missing from the keychain"))
+            })?;
+            Some(Secret::new(refresh))
+        } else {
+            None
+        };
+        let expires_at = stored.expires_at.map(Timestamp);
+        Ok(Held {
+            credential: Credential::BearerToken { token: Secret::new(value), expires_at, refresh: None },
+            refresh,
+        })
     }
 
     fn add(&self, account: AccountRef, credential: Credential) -> Result<AccountInfo, CredentialsError> {
@@ -267,85 +402,195 @@ impl Inner {
             )));
         }
         check_names(&account)?;
-        let secret = match &credential {
+        let (secret, refresh, expires_at) = match &credential {
             Credential::ApiKey(secret) => {
                 check_key(secret)?;
-                Some(secret)
+                (Some(secret), None, None)
             }
             Credential::Local { base_url } => {
                 check_base_url(base_url)?;
-                None
+                (None, None, None)
             }
-            // A sign-in key (OpenRouter): stored like an API key. Expiring tokens need refresh,
-            // which arrives with the methods that issue them.
-            Credential::BearerToken { token, expires_at: None } => {
+            Credential::BearerToken { token, expires_at, refresh } => {
                 check_key(token)?;
-                Some(token)
+                if let Some(refresh) = refresh {
+                    check_key(refresh)?;
+                }
+                (Some(token), refresh.as_ref(), expires_at.map(|at| at.0))
             }
             other => {
                 return Err(CredentialsError::Unsupported(format!(
-                    "storing {:?} credentials (Stage 3 stores API keys, sign-in keys without expiry and local servers)",
+                    "storing {:?} credentials (cloud accounts arrive with their routes)",
                     other.method()
                 )));
             }
         };
 
         let mut registry = self.load()?;
-        let existing = registry.accounts.iter().position(|a| a.account == account);
-        let first = !registry.accounts.iter().any(|a| a.account.provider == account.provider);
-        let is_default = match existing {
-            Some(n) => registry.accounts.remove(n).is_default,
-            None => first,
+        let accounts = registry.providers.entry(account.provider.clone()).or_default();
+        let existing = accounts.iter().position(|a| a.label == account.account);
+        let previous = existing.map(|n| accounts.remove(n));
+        let stored = Stored {
+            label: account.account.clone(),
+            method: credential.method(),
+            is_default: previous.as_ref().map_or(accounts.is_empty(), |p| p.is_default),
+            hint: credential.display_hint(),
+            expires_at,
+            refresh: refresh.is_some(),
+            // Settings stay with the account when its key is replaced.
+            settings: previous.as_ref().map(|p| p.settings.clone()).unwrap_or_default(),
         };
-        let info = AccountInfo { account, method: credential.method(), is_default, hint: credential.display_hint() };
-        // The secret first: a registry entry must never point at a missing secret.
+        accounts.push(stored.clone());
+        let info = stored.info(&account.provider);
+        let store = self.store();
+        // Secrets first: a registry entry must never point at a missing secret.
         if let Some(secret) = secret {
-            self.store.set(&entry_name(&info.account), secret.expose()).map_err(storage)?;
+            store.set(&entry_name(&account), secret.expose()).map_err(storage)?;
         }
-        registry.accounts.push(info.clone());
+        if let Some(refresh) = refresh {
+            store.set(&refresh_name(&account), refresh.expose()).map_err(storage)?;
+        }
         self.save(&registry)?;
+        // What the new credential doesn't have: an API key replaced by a local server leaves no
+        // secret behind, a token without a refresh token leaves no old one.
         if secret.is_none() {
-            // An API key replaced by a local server leaves no secret behind.
-            self.store.delete(&entry_name(&info.account)).map_err(storage)?;
+            store.delete(&entry_name(&account)).map_err(storage)?;
+        }
+        if refresh.is_none() {
+            store.delete(&refresh_name(&account)).map_err(storage)?;
         }
         Ok(info)
     }
 
-    fn remove(&self, account: &AccountRef) -> Result<(), CredentialsError> {
+    /// Stores a renewed token in place, keeping everything else about the account.
+    fn replace_token(&self, account: &AccountRef, credential: &Credential) -> Result<(), CredentialsError> {
+        let Credential::BearerToken { token, expires_at, refresh } = credential else {
+            return Err(CredentialsError::Invalid("only a token can be renewed".into()));
+        };
+        let mut registry = self.load()?;
+        let stored = registry.find_mut(account).ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
+        stored.expires_at = expires_at.map(|at| at.0);
+        stored.hint = Some(token.hint()).filter(|hint| !hint.is_empty());
+        stored.refresh = refresh.is_some();
+        let store = self.store();
+        store.set(&entry_name(account), token.expose()).map_err(storage)?;
+        if let Some(refresh) = refresh {
+            store.set(&refresh_name(account), refresh.expose()).map_err(storage)?;
+        }
+        self.save(&registry)
+    }
+
+    /// The account's method and token, for revoking it before it's removed.
+    fn for_removal(&self, account: &AccountRef) -> Result<(AuthMethod, Option<Secret>), CredentialsError> {
         if self.is_env(account) {
             return Err(CredentialsError::Unsupported(format!(
                 "`{account}` comes from an environment variable and cannot be removed"
             )));
         }
+        let registry = self.load()?;
+        let stored = registry.find(account).ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
+        let token = match stored.method {
+            AuthMethod::SignIn => self.store().get(&entry_name(account)).map_err(storage)?.map(Secret::new),
+            _ => None,
+        };
+        Ok((stored.method, token))
+    }
+
+    fn remove(&self, account: &AccountRef) -> Result<(), CredentialsError> {
         let mut registry = self.load()?;
-        let n = registry
-            .accounts
+        let accounts =
+            registry.providers.get_mut(&account.provider).ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
+        let n = accounts
             .iter()
-            .position(|a| &a.account == account)
+            .position(|a| a.label == account.account)
             .ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
-        let removed = registry.accounts.remove(n);
+        let removed = accounts.remove(n);
         // Keep a default for the provider if any stored account is left.
         if removed.is_default {
-            if let Some(next) = registry.accounts.iter_mut().find(|a| a.account.provider == account.provider) {
+            if let Some(next) = accounts.first_mut() {
                 next.is_default = true;
             }
         }
+        if registry.settings.get("active_account").is_some_and(|active| active == &account.to_string()) {
+            registry.settings.remove("active_account");
+        }
         // The registry first: an orphaned secret is harmless, a dangling registry entry is not.
         self.save(&registry)?;
-        self.store.delete(&entry_name(account)).map_err(storage)
+        let store = self.store();
+        store.delete(&entry_name(account)).map_err(storage)?;
+        store.delete(&refresh_name(account)).map_err(storage)
+    }
+
+    fn rename(&self, account: &AccountRef, label: &str) -> Result<AccountInfo, CredentialsError> {
+        if self.is_env(account) {
+            return Err(CredentialsError::Unsupported(format!(
+                "`{account}` comes from an environment variable and can't be renamed"
+            )));
+        }
+        let renamed = AccountRef::new(account.provider.clone(), label);
+        if renamed.account == ENV_ACCOUNT {
+            return Err(CredentialsError::Invalid(format!("`{renamed}` is reserved for the environment variable")));
+        }
+        check_names(&renamed)?;
+        let mut registry = self.load()?;
+        if registry.find(account).is_none() {
+            return Err(CredentialsError::NotFound(account.clone()));
+        }
+        if registry.find(&renamed).is_some() {
+            return Err(CredentialsError::Invalid(format!("`{renamed}` already exists")));
+        }
+        let stored = registry.find_mut(account).ok_or_else(|| CredentialsError::NotFound(account.clone()))?;
+        stored.label = renamed.account.clone();
+        let (method, refresh) = (stored.method, stored.refresh);
+        let info = stored.info(&renamed.provider);
+        if registry.settings.get("active_account").is_some_and(|active| active == &account.to_string()) {
+            registry.settings.insert("active_account".into(), renamed.to_string());
+        }
+        let store = self.store();
+        // The secrets under the new name first, then the registry, then the old names go.
+        let mut moved = Vec::new();
+        if !matches!(method, AuthMethod::Local) {
+            moved.push((entry_name(account), entry_name(&renamed)));
+        }
+        if refresh {
+            moved.push((refresh_name(account), refresh_name(&renamed)));
+        }
+        for (from, to) in &moved {
+            let value = store
+                .get(from)
+                .map_err(storage)?
+                .ok_or_else(|| CredentialsError::Storage(format!("the keychain entry for `{account}` is missing")))?;
+            store.set(to, &value).map_err(storage)?;
+        }
+        self.save(&registry)?;
+        for (from, _) in &moved {
+            store.delete(from).map_err(storage)?;
+        }
+        Ok(info)
     }
 
     fn set_default(&self, account: &AccountRef) -> Result<(), CredentialsError> {
         let mut registry = self.load()?;
         let env = self.is_env(account);
-        if !env && !registry.accounts.iter().any(|a| &a.account == account) {
+        if !env && registry.find(account).is_none() {
             return Err(CredentialsError::NotFound(account.clone()));
         }
         // Choosing the environment account clears every stored default for the provider.
-        for info in registry.accounts.iter_mut().filter(|a| a.account.provider == account.provider) {
-            info.is_default = &info.account == account;
+        if let Some(accounts) = registry.providers.get_mut(&account.provider) {
+            for stored in accounts {
+                stored.is_default = stored.label == account.account && !env;
+            }
         }
         self.save(&registry)
+    }
+}
+
+fn env_info(account: &AccountRef, secret: &Secret, is_default: bool) -> AccountInfo {
+    AccountInfo {
+        account: account.clone(),
+        method: AuthMethod::Env,
+        is_default,
+        hint: Some(secret.hint()).filter(|hint| !hint.is_empty()),
     }
 }
 
@@ -358,8 +603,7 @@ impl Credentials for KeychainCredentials {
     }
 
     async fn get(&self, account: &AccountRef) -> Result<Credential, CredentialsError> {
-        let account = account.clone();
-        self.blocking(move |inner| inner.get(&account)).await
+        self.renewed(account).await
     }
 
     async fn default_account(&self, provider: &ProviderId) -> Result<Option<AccountRef>, CredentialsError> {
@@ -371,9 +615,22 @@ impl Credentials for KeychainCredentials {
         self.blocking(move |inner| inner.add(account, credential)).await
     }
 
-    async fn remove(&self, account: &AccountRef) -> Result<(), CredentialsError> {
-        let account = account.clone();
-        self.blocking(move |inner| inner.remove(&account)).await
+    async fn remove(&self, account: &AccountRef) -> Result<Revocation, CredentialsError> {
+        let target = account.clone();
+        let (method, token) = self.blocking(move |inner| inner.for_removal(&target)).await?;
+        // Revoke while the token is still held; the account goes either way.
+        let revocation = match (method, token) {
+            (AuthMethod::SignIn, Some(token)) => self.revoke(account, &token).await,
+            _ => Revocation::NotApplicable,
+        };
+        let target = account.clone();
+        self.blocking(move |inner| inner.remove(&target)).await?;
+        Ok(revocation)
+    }
+
+    async fn rename(&self, account: &AccountRef, label: &str) -> Result<AccountInfo, CredentialsError> {
+        let (account, label) = (account.clone(), label.to_string());
+        self.blocking(move |inner| inner.rename(&account, &label)).await
     }
 
     async fn set_default(&self, account: &AccountRef) -> Result<(), CredentialsError> {
@@ -386,7 +643,11 @@ impl Credentials for KeychainCredentials {
         self.blocking(move |inner| {
             let mut prints = SecretFingerprints::new(salt);
             for info in inner.all_or_env()? {
-                crate::fingerprint::add(&mut prints, &info.account, &inner.get(&info.account)?);
+                let held = inner.held(&info.account)?;
+                crate::fingerprint::add(&mut prints, &info.account, &held.credential);
+                if let Some(refresh) = &held.refresh {
+                    crate::fingerprint::add_refresh(&mut prints, &info.account, refresh);
+                }
             }
             Ok(prints)
         })
@@ -402,9 +663,41 @@ impl Credentials for KeychainCredentials {
     }
 }
 
+impl KeychainCredentials {
+    /// Revokes a sign-in token through its provider's issuer, or says what to do instead.
+    async fn revoke(&self, account: &AccountRef, token: &Secret) -> Revocation {
+        let issuer = self.inner.issuers.iter().find(|issuer| issuer.provider() == account.provider).cloned();
+        match issuer {
+            Some(issuer) => match issuer.revoke(token).await {
+                Ok(()) => Revocation::Revoked,
+                Err(why) => Revocation::Failed {
+                    why: format!("{why}; the token may still work, so revoke it in {}'s settings", account.provider),
+                },
+            },
+            None if account.provider.as_str() == crate::methods::openrouter::PROVIDER => Revocation::Unsupported {
+                what_to_do: format!(
+                    "OpenRouter keys can only be revoked with a management key: delete it at {}",
+                    crate::methods::openrouter::KEYS_PAGE
+                ),
+            },
+            None => Revocation::Unsupported {
+                what_to_do: format!(
+                    "Nixxa can't revoke {} sign-ins: revoke it in its account settings",
+                    account.provider
+                ),
+            },
+        }
+    }
+}
+
 /// The keychain entry holding an account's secret.
 fn entry_name(account: &AccountRef) -> String {
     format!("nixxa/{}/{}", account.provider, account.account)
+}
+
+/// The keychain entry holding an account's refresh token.
+fn refresh_name(account: &AccountRef) -> String {
+    format!("nixxa/{}/{}/refresh", account.provider, account.account)
 }
 
 /// Provider and label become part of a keychain entry name, so keep them plain. Lower-case
@@ -452,15 +745,16 @@ fn check_setting_key(key: &str) -> Result<(), CredentialsError> {
 }
 
 /// A local server's base URL: `http://` or `https://`, no credentials in it, no spaces or
-/// control characters. Not a secret, so it may appear in messages.
+/// control characters, at most 512 characters (it is kept in the registry, which must fit one
+/// keychain entry per provider). Not a secret, so it may appear in messages.
 fn check_base_url(url: &str) -> Result<(), CredentialsError> {
     let invalid = |why: &str| CredentialsError::Invalid(format!("base URL `{}`: {why}", url.escape_debug()));
     let rest = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
         .ok_or_else(|| invalid("must start with http:// or https://"))?;
-    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(invalid("must be one line without spaces"));
+    if url.len() > 512 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("must be one line without spaces, at most 512 characters"));
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty() {
@@ -476,5 +770,7 @@ fn storage(err: StoreError) -> CredentialsError {
     CredentialsError::Storage(err.0)
 }
 
+#[cfg(test)]
+mod stage9_tests;
 #[cfg(test)]
 mod tests;
