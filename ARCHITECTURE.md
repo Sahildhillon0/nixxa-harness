@@ -1107,19 +1107,19 @@ Every stage ends with something that runs and a checklist that must be true befo
     active; and the live run did it with a local model.
 - **Stage 7 is done.**
 
-### Stage 8 — Plan mode and the verify loop
+### Stage 8 — Plan mode and the verify loop *(done)*
 - **Plan mode (#2)** and the Ask → Plan → Auto cycle.
 - **The test/lint loop (#7)** with a budget.
 - **Exit:** in Plan, the agent investigates read-only, proposes edits and commands as one plan,
   which is approved once and executed. The checks then run, and failures are fixed within the
   budget. It ends green, or says why not.
-- **PR #31 (D-083 to D-087):** plan mode and the verify loop, in review. The exit criterion is
+- **PR #31 (D-083 to D-087):** plan mode and the verify loop, merged. The exit criterion is
   `controller/tests/checks.rs` `stage_eight_plan_approved_once_then_checks_fixed_within_the_budget_end_green`:
   in Plan the agent reads, one plan is approved and runs, the checks fail, the fix turn plans and
   is approved, and the checks end green; `tests/plan.rs` covers each plan rule and
   `tests/checks.rs` each loop rule, with break-to-fail for every one.
 
-### Stage 9 — Accounts, providers and local-model profiles
+### Stage 9 — Accounts, providers and local-model profiles *(in progress)*
 - Provider adapters: Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, any
   OpenAI-compatible endpoint, local (Ollama / LM Studio), and cloud routes (Bedrock, Vertex
   AI, Azure / Microsoft Foundry).
