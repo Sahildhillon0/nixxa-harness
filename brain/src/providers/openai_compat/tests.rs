@@ -665,3 +665,80 @@ async fn live_local_tool_loop() {
     let items = collect(&brain, ctx).await;
     assert!(items.iter().all(Result::is_ok), "request 2 failed: {items:?}");
 }
+
+fn keyed(provider: &str, config: OpenAiCompatConfig, fixtures: &Arc<Fixtures>) -> (OpenAiCompatBrain, AccountRef) {
+    let account = AccountRef::new(provider, "default");
+    let brain = OpenAiCompatBrain::with_transport(
+        Arc::new(OneAccount(account.clone(), Credential::ApiKey(Secret::new(KEY)))),
+        config,
+        fixtures.clone(),
+    );
+    (brain, account)
+}
+
+#[tokio::test]
+async fn mistral_gets_nine_character_ids_an_assistant_before_the_user_and_no_stream_options() {
+    let fixtures = Fixtures::with(vec![fixture("text.sse")]);
+    let (brain, account) = keyed("mistral", OpenAiCompatConfig::mistral("mistral-large-latest"), &fixtures);
+    let at = Timestamp(0);
+    let request =
+        ActionRequest { id: ActionId::new("toolu_01A09q90qw90lq917835lq9"), action: exec("ls"), reason: None };
+    let observation = nixxa_contracts::Observation::new(
+        ActionId::new("toolu_01A09q90qw90lq917835lq9"),
+        nixxa_contracts::Outcome::Exec { exit_code: Some(0), stdout: "a.rs".into(), stderr: String::new() },
+    );
+    let mut ctx = context(vec![
+        Message::text(Role::User, "list", at),
+        Message { role: Role::Agent, content: Content::Action { request }, at },
+        Message { role: Role::Observation, content: Content::Observation { observation }, at },
+        Message::text(Role::User, "and now?", at),
+    ]);
+    ctx.account = account;
+    collect(&brain, ctx).await;
+    let sent = fixtures.sent().remove(0);
+    assert_eq!(sent.url, "https://api.mistral.ai/v1/chat/completions");
+    let body = sent.body.unwrap();
+    assert!(body.get("stream_options").is_none(), "Mistral has no stream_options");
+    let id = body["messages"][2]["tool_calls"][0]["id"].as_str().unwrap();
+    assert!(id.len() == 9 && id.chars().all(|c| c.is_ascii_alphanumeric()), "{id}");
+    assert_eq!(body["messages"][3]["tool_call_id"], id);
+    assert_eq!(body["messages"][4]["role"], "assistant", "never a user right after a tool result");
+    assert_eq!(body["messages"][5]["role"], "user");
+}
+
+#[tokio::test]
+async fn groq_usage_in_x_groq_is_counted_and_priced() {
+    let fixtures = Fixtures::with(vec![fixture("groq_usage.sse")]);
+    let (brain, account) = keyed("groq", OpenAiCompatConfig::groq("openai/gpt-oss-20b"), &fixtures);
+    let mut ctx = hello();
+    ctx.account = account;
+    let usage = ok(collect(&brain, ctx).await).into_iter().find_map(|e| match e {
+        BrainEvent::Usage { usage } => Some(usage),
+        _ => None,
+    });
+    assert_eq!(usage, Some(Usage { input_tokens: 1_000, output_tokens: 100, cost_micro_usd: Some(206) }));
+    let sent = fixtures.sent().remove(0);
+    assert_eq!(sent.url, "https://api.groq.com/openai/v1/chat/completions");
+    assert_eq!(sent.body.unwrap()["stream_options"], json!({ "include_usage": true }));
+}
+
+#[tokio::test]
+async fn mistral_says_which_models_call_functions_and_custom_servers_cost_nothing_known() {
+    let fixtures = Fixtures::with(vec![fixture("models_mistral.json")]);
+    let (brain, account) = keyed("mistral", OpenAiCompatConfig::mistral("mistral-large-latest"), &fixtures);
+    let models = brain.list_models(&account).await.unwrap();
+    assert_eq!(
+        models.iter().map(|m| (m.id.as_str(), m.supports_tools)).collect::<Vec<_>>(),
+        [("mistral-large-latest", Some(true)), ("mistral-embed", Some(false)),]
+    );
+    let fixtures = Fixtures::with(vec![fixture("text.sse")]);
+    let (brain, account) = keyed("custom", OpenAiCompatConfig::custom("https://llm.example.com/v1", "m"), &fixtures);
+    let mut ctx = hello();
+    ctx.account = account;
+    let usage = ok(collect(&brain, ctx).await).into_iter().find_map(|e| match e {
+        BrainEvent::Usage { usage } => Some(usage),
+        _ => None,
+    });
+    assert_eq!(usage.unwrap().cost_micro_usd, None, "never guessed");
+    assert_eq!(fixtures.sent()[0].url, "https://llm.example.com/v1/chat/completions");
+}

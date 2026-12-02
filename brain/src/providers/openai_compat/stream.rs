@@ -12,6 +12,7 @@ use nixxa_contracts::{BrainError, BrainEvent, Intent, Usage};
 use serde_json::{Value, json};
 
 use super::errors;
+use super::quirks::{self, Prices};
 use crate::providers::common::tools::{self, ToolMap};
 
 #[derive(Default)]
@@ -28,6 +29,7 @@ pub(crate) struct Decoder {
     local: bool,
     model: String,
     reports_cost: bool,
+    prices: Prices,
     /// The step's cost in micro-dollars, when the server reported it.
     cost: Option<u64>,
     text: String,
@@ -41,13 +43,21 @@ pub(crate) struct Decoder {
 pub(crate) type Items = Vec<Result<BrainEvent, BrainError>>;
 
 impl Decoder {
-    pub(crate) fn new(tools: ToolMap, key: String, local: bool, model: String, reports_cost: bool) -> Self {
+    pub(crate) fn new(
+        tools: ToolMap,
+        key: String,
+        local: bool,
+        model: String,
+        reports_cost: bool,
+        prices: Prices,
+    ) -> Self {
         Self {
             tools,
             key,
             local,
             model,
             reports_cost,
+            prices,
             cost: None,
             text: String::new(),
             calls: BTreeMap::new(),
@@ -79,10 +89,13 @@ impl Decoder {
             let err = errors::from_stream_error(&chunk["error"], &self.key);
             return vec![Err(errors::explain_no_tools(err, &self.model))];
         }
-        if let (Some(prompt), Some(completion)) =
-            (chunk["usage"]["prompt_tokens"].as_u64(), chunk["usage"]["completion_tokens"].as_u64())
-        {
-            self.usage = Some((prompt, completion));
+        // Groq may put it in `x_groq.usage` instead.
+        for usage in [&chunk["usage"], &chunk["x_groq"]["usage"]] {
+            if let (Some(prompt), Some(completion)) =
+                (usage["prompt_tokens"].as_u64(), usage["completion_tokens"].as_u64())
+            {
+                self.usage = Some((prompt, completion));
+            }
         }
         // OpenRouter reports the step's cost in credits, which are US dollars.
         if let Some(cost) = chunk["usage"]["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
@@ -139,7 +152,7 @@ impl Decoder {
         } else if self.reports_cost {
             self.cost
         } else {
-            None
+            quirks::cost_micro_usd(self.prices, &self.model, input_tokens, output_tokens)
         };
         Some(Ok(BrainEvent::Usage { usage: Usage { input_tokens, output_tokens, cost_micro_usd } }))
     }
