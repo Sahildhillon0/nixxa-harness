@@ -181,6 +181,12 @@ pub(crate) enum Effect {
     },
     /// Go on without a place to keep accounts this session.
     SkipVault,
+    /// Move the encrypted file's accounts into the keychain, which works again (D-090).
+    ImportVault {
+        passphrase: Secret,
+    },
+    /// Use the keychain and leave the encrypted file alone, as the user chose.
+    KeepKeychain,
     /// Ask the local server at this URL for its models.
     ListModels(String),
     /// Check the local server offers this model, then store the account.

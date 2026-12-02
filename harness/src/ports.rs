@@ -19,8 +19,9 @@ pub(crate) enum UiEvent {
     PlanApproval(PendingPlanApproval),
     /// The setup screen's account was checked and saved, or why not.
     AccountSaved(Result<nixxa_contracts::AccountInfo, String>),
-    /// The encrypted accounts file is in use (its path), or why it couldn't be opened (D-090).
-    VaultOpened(Result<std::path::PathBuf, String>),
+    /// The encrypted accounts file was opened or moved into the keychain (what to tell the user),
+    /// or why not (D-090).
+    VaultOpened(Result<String, String>),
     /// The local server's models, or why they couldn't be read.
     ModelsListed(Result<Vec<nixxa_brain::ModelInfo>, String>),
     /// The sign-in listener is up: the page to open (or why it couldn't start).

@@ -566,6 +566,10 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
             Step::Vault(form) if form.stage == VaultStage::Offer => {
                 "y keep accounts in an encrypted file · esc go on without saving".to_string()
             }
+            Step::Vault(form) if form.stage == VaultStage::Found => {
+                "m move them into the keychain · f keep using the file · esc use the keychain only".to_string()
+            }
+            Step::Vault(form) if form.keychain_works => "enter go on · ctrl-u clear · esc back".to_string(),
             Step::Vault(form) if form.stage == VaultStage::Unlock => {
                 "enter unlock · ctrl-u clear · esc go on without your accounts".to_string()
             }
@@ -668,12 +672,38 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     let (title, mut lines): (&str, Vec<Line>) = match &setup.step {
         Step::Vault(form) => {
             let path = safe::line(&form.path);
-            let mut lines = vec![
-                Line::raw("The OS keychain can't be used, so Nixxa can't keep your accounts there:"),
-                Line::styled(safe::line(&form.why), theme.dim()),
-                Line::default(),
-            ];
+            let mut lines = if form.keychain_works {
+                vec![
+                    Line::raw(
+                        "The OS keychain works, and accounts you added on a day it didn't are in an encrypted file:",
+                    ),
+                    Line::styled(path.clone(), theme.accent()),
+                    Line::default(),
+                ]
+            } else {
+                vec![
+                    Line::raw("The OS keychain can't be used, so Nixxa can't keep your accounts there:"),
+                    Line::styled(safe::line(&form.why), theme.dim()),
+                    Line::default(),
+                ]
+            };
             match form.stage {
+                VaultStage::Found => {
+                    lines.push(Line::raw("They aren't listed until you choose:"));
+                    lines.push(Line::default());
+                    lines.push(Line::from(vec![
+                        Span::styled("[m]", theme.ok()),
+                        Span::raw(" move them into the keychain (the file is deleted once they are)"),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("[f]", theme.ok()),
+                        Span::raw(" keep using the file this session"),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("[esc]", theme.dim()),
+                        Span::raw(" use the keychain only; the file stays as it is"),
+                    ]));
+                }
                 VaultStage::Offer => {
                     lines.push(Line::raw("Nixxa can keep them in a file encrypted with a passphrase you choose:"));
                     lines.push(Line::styled(path, theme.accent()));
@@ -689,8 +719,9 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                         Span::raw(" go on without saving accounts (environment keys still work)"),
                     ]));
                 }
-                VaultStage::Create | VaultStage::Unlock => {
+                VaultStage::Create | VaultStage::Unlock | VaultStage::Move => {
                     let (prompt, label) = match (form.stage, form.confirming) {
+                        (VaultStage::Move, _) => ("The file's passphrase, to move its accounts:", "Passphrase  "),
                         (VaultStage::Unlock, _) => ("Your accounts are in an encrypted file:", "Passphrase  "),
                         (_, false) => ("Choose a passphrase for the new file:", "Passphrase  "),
                         (_, true) => ("Type it again:", "Again       "),
@@ -702,7 +733,7 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                     cursor = Some((lines.len(), label.chars().count() + masked.chars().count()));
                     lines.push(Line::from(vec![Span::styled(label, theme.dim()), Span::raw(masked)]));
                     lines.push(Line::default());
-                    let hint = if form.stage == VaultStage::Unlock {
+                    let hint = if form.stage != VaultStage::Create {
                         "Typed once per session, never stored."
                     } else {
                         "At least 8 characters. Typed once per session, never stored."
@@ -710,7 +741,14 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                     lines.push(state_line(&form.state, hint, "Deriving the key…", theme));
                 }
             }
-            (" Keep accounts without a keychain ", lines)
+            (
+                if form.keychain_works {
+                    " Accounts in an encrypted file "
+                } else {
+                    " Keep accounts without a keychain "
+                },
+                lines,
+            )
         }
         Step::Choose { selected } => {
             let mut lines = vec![Line::raw("How should Nixxa think?"), Line::default()];

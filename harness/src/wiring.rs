@@ -158,6 +158,29 @@ impl Models {
         self.credentials.storage_status().await
     }
 
+    /// Moves the encrypted file's accounts into the keychain, which works again (D-090). What
+    /// happened, or why not, in words.
+    pub(crate) async fn import_vault(&self, passphrase: Secret) -> Result<String, String> {
+        let path = crate::paths::accounts_file().ok_or("there is no data directory")?;
+        let report = self.credentials.import_encrypted_file(&path, passphrase).await.map_err(|err| match err {
+            CredentialsError::Invalid(why) | CredentialsError::Storage(why) => why,
+            other => other.to_string(),
+        })?;
+        tracing::info!(moved = report.moved.len(), kept = report.kept.len(), "encrypted file moved into the keychain");
+        let names = |list: &[AccountRef]| list.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        let mut note = format!("Moved {} into the keychain and deleted {}.", names(&report.moved), path.display());
+        if report.moved.is_empty() {
+            note = format!("Nothing to move; deleted {}.", path.display());
+        }
+        if !report.kept.is_empty() {
+            note.push_str(&format!(
+                " The keychain already had {}, so its own were kept and the file's weren't moved.",
+                names(&report.kept)
+            ));
+        }
+        Ok(note)
+    }
+
     /// Keeps the accounts in the encrypted file from now on (D-090). Errors in words.
     pub(crate) async fn use_vault(&self, passphrase: Secret, create: bool) -> Result<PathBuf, String> {
         let path = crate::paths::accounts_file().ok_or("there is no data directory to keep the file in")?;

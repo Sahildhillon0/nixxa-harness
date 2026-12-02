@@ -59,6 +59,48 @@ struct TermLink {
     task: JoinHandle<()>,
 }
 
+/// What starting a session needs that doesn't change in the loop.
+struct Fixed<'a> {
+    workspace: &'a WorkspaceInfo,
+    store: &'a Arc<dyn Store>,
+    link: &'a UiLink,
+}
+
+/// Once where the accounts are kept is settled (D-090): the stored account starts a session if
+/// the workplace is chosen, or waits for it; with none, the setup screen opens.
+async fn settle(
+    found: &Models,
+    app: &mut App,
+    workplace: Option<&Workplace>,
+    waiting: &mut Option<(Arc<dyn Brain>, AccountRef)>,
+    session: &mut Option<Session>,
+    continue_latest: &mut bool,
+    fixed: &Fixed<'_>,
+) {
+    let Some(start) = choose_start(found, app).await else { return };
+    match workplace {
+        Some(place) => {
+            let resume = continue_target(continue_latest, &**fixed.store, fixed.workspace, app).await;
+            if let Some(scrubber) = session_scrubber(Some(found), app).await {
+                *session = Some(start_session(
+                    start,
+                    fixed.workspace.clone(),
+                    place,
+                    fixed.store.clone(),
+                    fixed.link,
+                    resume,
+                    scrubber,
+                ));
+            }
+        }
+        None => *waiting = Some(start),
+    }
+}
+
+fn effect_is_keep(effect: &Effect) -> bool {
+    matches!(effect, Effect::KeepKeychain)
+}
+
 /// The account and brain to start with, from what is stored; or the setup screen when there is
 /// none, or its brain can't be made.
 async fn choose_start(found: &Models, app: &mut App) -> Option<(Arc<dyn Brain>, AccountRef)> {
@@ -345,7 +387,20 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                 let found = Arc::new(found);
                 app.setup_available = true;
                 match found.storage().await {
-                    StorageStatus::Ready => waiting = choose_start(&found, &mut app).await,
+                    // Accounts kept in the encrypted file on a day without a keychain are never
+                    // dropped silently when it works again: the user moves them in or keeps the file.
+                    StorageStatus::Ready => match paths::accounts_file().filter(|file| file.exists()) {
+                        Some(file) => app.setup = Some(Setup::vault_found(&file.display().to_string())),
+                        None => waiting = choose_start(&found, &mut app).await,
+                    },
+                    StorageStatus::Locked(problem) => {
+                        tracing::warn!("the OS keychain refused access");
+                        app.note(format!(
+                            "The OS keychain is locked or refused access: {problem}. Unlock your keyring (or allow \
+                             Nixxa to use it) and start again; until then your accounts can't be read or saved."
+                        ));
+                        waiting = choose_start(&found, &mut app).await;
+                    }
                     StorageStatus::Unreadable(problem) => {
                         tracing::warn!("the account registry is unreadable");
                         let fallback = if settings.env_key.is_some() { " Using ANTHROPIC_API_KEY." } else { "" };
@@ -451,21 +506,12 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             }
                             continue;
                         }
-                        UiEvent::VaultOpened(Ok(file)) => {
+                        UiEvent::VaultOpened(Ok(note)) => {
                             app.setup = None;
-                            app.note(format!("Your accounts are kept in the encrypted file {} this session.", file.display()));
+                            app.note(note.clone());
                             if let Some(found) = models.clone() {
-                                if let Some(start) = choose_start(&found, &mut app).await {
-                                    match &workplace {
-                                        Some(place) => {
-                                            let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                            if let Some(scrubber) = session_scrubber(models.as_deref(), &mut app).await {
-                                                session = Some(start_session(start, workspace.clone(), place, store.clone(), &link, resume, scrubber));
-                                            }
-                                        }
-                                        None => waiting = Some(start),
-                                    }
-                                }
+                                let fixed = Fixed { workspace: &workspace, store: &store, link: &link };
+                                settle(&found, &mut app, workplace.as_ref(), &mut waiting, &mut session, &mut continue_latest, &fixed).await;
                             }
                             continue;
                         }
@@ -571,36 +617,48 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                     if let Some(found) = models.clone() {
                         let ui_tx = ui_tx.clone();
                         tokio::spawn(async move {
-                            let result = found.use_vault(passphrase, create).await;
+                            let result = found.use_vault(passphrase, create).await.map(|file| {
+                                format!("Your accounts are kept in the encrypted file {} this session.", file.display())
+                            });
                             let _ = ui_tx.send(UiEvent::VaultOpened(result));
                         });
                     }
                 }
-                Effect::SkipVault => {
+                Effect::SkipVault | Effect::KeepKeychain => {
                     app.setup = None;
-                    let fallback = if settings.env_key.is_some() { " ANTHROPIC_API_KEY still works." } else { "" };
-                    app.note(format!("Going on without a keychain: accounts can't be saved this session.{fallback}"));
-                    if let Some(found) = models.clone() {
-                        if let Some(start) = choose_start(&found, &mut app).await {
-                            match &workplace {
-                                Some(place) => {
-                                    let resume =
-                                        continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                    if let Some(scrubber) = session_scrubber(models.as_deref(), &mut app).await {
-                                        session = Some(start_session(
-                                            start,
-                                            workspace.clone(),
-                                            place,
-                                            store.clone(),
-                                            &link,
-                                            resume,
-                                            scrubber,
-                                        ));
-                                    }
-                                }
-                                None => waiting = Some(start),
-                            }
+                    app.note(if effect_is_keep(&effect) {
+                        match paths::accounts_file() {
+                            Some(file) => format!(
+                                "Using the keychain. The accounts in {} aren't used; it is left as it is.",
+                                file.display()
+                            ),
+                            None => "Using the keychain.".to_string(),
                         }
+                    } else {
+                        let fallback = if settings.env_key.is_some() { " ANTHROPIC_API_KEY still works." } else { "" };
+                        format!("Going on without a keychain: accounts can't be saved this session.{fallback}")
+                    });
+                    if let Some(found) = models.clone() {
+                        let fixed = Fixed { workspace: &workspace, store: &store, link: &link };
+                        settle(
+                            &found,
+                            &mut app,
+                            workplace.as_ref(),
+                            &mut waiting,
+                            &mut session,
+                            &mut continue_latest,
+                            &fixed,
+                        )
+                        .await;
+                    }
+                }
+                Effect::ImportVault { passphrase } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.import_vault(passphrase).await;
+                            let _ = ui_tx.send(UiEvent::VaultOpened(result));
+                        });
                     }
                 }
                 Effect::ListModels(url) => {
