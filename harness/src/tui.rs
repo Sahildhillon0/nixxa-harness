@@ -25,6 +25,7 @@ use crate::setup::Setup;
 use crate::wiring::{self, Models};
 use crate::workplace::{self, Workplace};
 use crate::{browser, logging, paths, policy, ui};
+use nixxa_accounts::StorageStatus;
 use nixxa_accounts::methods::SignInError;
 use nixxa_accounts::methods::openrouter::{OpenRouterConfig, OpenRouterSignIn};
 use nixxa_contracts::{Credential, Secret};
@@ -56,6 +57,31 @@ struct TermLink {
     number: u64,
     ops: mpsc::UnboundedSender<TermOp>,
     task: JoinHandle<()>,
+}
+
+/// The account and brain to start with, from what is stored; or the setup screen when there is
+/// none, or its brain can't be made.
+async fn choose_start(found: &Models, app: &mut App) -> Option<(Arc<dyn Brain>, AccountRef)> {
+    match found.start_account().await {
+        Some(account) => match found.brain_for(&account).await {
+            Ok(brain) => {
+                tracing::info!(account = %account, "starting with the active account");
+                Some((brain, account))
+            }
+            Err(why) => {
+                app.note(why);
+                app.setup = Some(match found.local_url(&account).await {
+                    Some(url) => Setup::local(true, &url),
+                    None => Setup::new(true),
+                });
+                None
+            }
+        },
+        None => {
+            app.open_setup(true);
+            None
+        }
+    }
 }
 
 /// Opens the user's terminal and runs it: its output to the UI loop (waiting while the loop is
@@ -318,26 +344,30 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
             Ok(found) => {
                 let found = Arc::new(found);
                 app.setup_available = true;
-                if let Some(problem) = found.storage_problem().await {
-                    tracing::warn!("the OS keychain is unavailable");
-                    let fallback = if settings.env_key.is_some() { " Using ANTHROPIC_API_KEY." } else { "" };
-                    app.note(format!("The OS keychain can't be used: {problem}. Accounts can't be saved.{fallback}"));
-                }
-                match found.start_account().await {
-                    Some(account) => match found.brain_for(&account).await {
-                        Ok(brain) => {
-                            tracing::info!(account = %account, "starting with the active account");
-                            waiting = Some((brain, account));
+                match found.storage().await {
+                    StorageStatus::Ready => waiting = choose_start(&found, &mut app).await,
+                    StorageStatus::Unreadable(problem) => {
+                        tracing::warn!("the account registry is unreadable");
+                        let fallback = if settings.env_key.is_some() { " Using ANTHROPIC_API_KEY." } else { "" };
+                        app.note(format!(
+                            "The stored accounts can't be read: {problem}. Accounts can't be saved.{fallback}"
+                        ));
+                        waiting = choose_start(&found, &mut app).await;
+                    }
+                    // No keychain: offer the encrypted file, or ask for its passphrase (D-090);
+                    // the session starts once it is open, or the user goes on without it.
+                    StorageStatus::NoKeychain(problem) => {
+                        tracing::warn!("the OS keychain is unavailable");
+                        match paths::accounts_file() {
+                            Some(file) => {
+                                app.setup = Some(Setup::vault(&problem, &file.display().to_string(), file.exists()))
+                            }
+                            None => {
+                                app.note(format!("The OS keychain can't be used: {problem}. Accounts can't be saved."));
+                                waiting = choose_start(&found, &mut app).await;
+                            }
                         }
-                        Err(why) => {
-                            app.note(why);
-                            app.setup = Some(match found.local_url(&account).await {
-                                Some(url) => Setup::local(true, &url),
-                                None => Setup::new(true),
-                            });
-                        }
-                    },
-                    None => app.open_setup(true),
+                    }
                 }
                 models = Some(found);
             }
@@ -415,6 +445,30 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                 let mut produced = Vec::new();
                 for event in events {
                     match &event {
+                        UiEvent::VaultOpened(Err(why)) => {
+                            if let Some(setup) = app.setup.as_mut() {
+                                setup.failed(why);
+                            }
+                            continue;
+                        }
+                        UiEvent::VaultOpened(Ok(file)) => {
+                            app.setup = None;
+                            app.note(format!("Your accounts are kept in the encrypted file {} this session.", file.display()));
+                            if let Some(found) = models.clone() {
+                                if let Some(start) = choose_start(&found, &mut app).await {
+                                    match &workplace {
+                                        Some(place) => {
+                                            let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
+                                            if let Some(scrubber) = session_scrubber(models.as_deref(), &mut app).await {
+                                                session = Some(start_session(start, workspace.clone(), place, store.clone(), &link, resume, scrubber));
+                                            }
+                                        }
+                                        None => waiting = Some(start),
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         UiEvent::SignInStarted(Ok(url)) => {
                             let opened = browser::open(url);
                             if let Some(setup) = app.setup.as_mut() {
@@ -511,6 +565,42 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             let result = found.save_key(key).await;
                             let _ = ui_tx.send(UiEvent::AccountSaved(result));
                         });
+                    }
+                }
+                Effect::UseVault { passphrase, create } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.use_vault(passphrase, create).await;
+                            let _ = ui_tx.send(UiEvent::VaultOpened(result));
+                        });
+                    }
+                }
+                Effect::SkipVault => {
+                    app.setup = None;
+                    let fallback = if settings.env_key.is_some() { " ANTHROPIC_API_KEY still works." } else { "" };
+                    app.note(format!("Going on without a keychain: accounts can't be saved this session.{fallback}"));
+                    if let Some(found) = models.clone() {
+                        if let Some(start) = choose_start(&found, &mut app).await {
+                            match &workplace {
+                                Some(place) => {
+                                    let resume =
+                                        continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
+                                    if let Some(scrubber) = session_scrubber(models.as_deref(), &mut app).await {
+                                        session = Some(start_session(
+                                            start,
+                                            workspace.clone(),
+                                            place,
+                                            store.clone(),
+                                            &link,
+                                            resume,
+                                            scrubber,
+                                        ));
+                                    }
+                                }
+                                None => waiting = Some(start),
+                            }
+                        }
                     }
                 }
                 Effect::ListModels(url) => {
@@ -849,6 +939,8 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
         UiEvent::PlanApproval(prompt) => app.ask_plan(prompt),
         UiEvent::AutoApproved(id) => app.auto_approved(&id),
         UiEvent::AccountSaved(result) => app.account_saved(&result),
+        // Handled in the loop, which owns the session.
+        UiEvent::VaultOpened(_) => {}
         UiEvent::ModelsListed(result) => app.models_listed(result),
         UiEvent::SessionsListed(result) => app.sessions_listed(result),
         UiEvent::SessionsFound { query, result } => app.sessions_found(&query, result),

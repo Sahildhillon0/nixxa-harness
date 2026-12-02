@@ -35,6 +35,17 @@ pub(crate) fn db_path() -> Option<PathBuf> {
     data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("nixxa.db"))
 }
 
+/// The encrypted file accounts live in when there is no OS keychain (D-090):
+/// `<data dir>/nixxa/accounts.enc`.
+pub(crate) fn accounts_file() -> Option<PathBuf> {
+    data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("accounts.enc"))
+}
+
+/// The file every change to the accounts is locked on (D-088): `<data dir>/nixxa/accounts.lock`.
+pub(crate) fn accounts_lock() -> Option<PathBuf> {
+    data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("accounts.lock"))
+}
+
 /// The user's own policy (#5, D-079): `<config dir>/nixxa/policy.toml`.
 pub(crate) fn policy_path() -> Option<PathBuf> {
     config_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("policy.toml"))

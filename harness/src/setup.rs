@@ -121,8 +121,57 @@ impl SignInWait {
     }
 }
 
+/// Where the encrypted-file fallback is (D-090).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VaultStage {
+    /// The keychain is missing: why, and the offer.
+    Offer,
+    /// Choosing a passphrase for a new file (typed twice).
+    Create,
+    /// The passphrase of the existing file.
+    Unlock,
+}
+
+/// The fewest characters a new passphrase may have.
+pub(crate) const MIN_PASSPHRASE: usize = 8;
+
+/// Keeping the accounts in an encrypted file when there is no OS keychain. The typed
+/// passphrases are zeroised when the form goes away and are never shown.
+pub(crate) struct VaultForm {
+    pub(crate) stage: VaultStage,
+    /// Why the keychain can't be used.
+    pub(crate) why: String,
+    /// The file, for the user to see.
+    pub(crate) path: String,
+    passphrase: Zeroizing<String>,
+    confirm: Zeroizing<String>,
+    /// Typing the passphrase the second time.
+    pub(crate) confirming: bool,
+    pub(crate) state: SetupState,
+}
+
+impl VaultForm {
+    /// One bullet per character typed in the field being typed.
+    pub(crate) fn masked(&self) -> String {
+        let field = if self.confirming { &self.confirm } else { &self.passphrase };
+        "•".repeat(field.chars().count().min(64))
+    }
+
+    fn field(&mut self) -> &mut Zeroizing<String> {
+        if self.confirming { &mut self.confirm } else { &mut self.passphrase }
+    }
+
+    fn clear(&mut self) {
+        self.passphrase = Zeroizing::new(String::new());
+        self.confirm = Zeroizing::new(String::new());
+        self.confirming = false;
+    }
+}
+
 /// One step of the setup screen.
 pub(crate) enum Step {
+    /// The OS keychain is missing: the encrypted file (D-090).
+    Vault(VaultForm),
     Choose {
         selected: usize,
     },
@@ -170,9 +219,25 @@ impl Setup {
         Self { first_run, step: Step::LocalUrl(UrlForm { url: url.to_string(), state: SetupState::Editing }) }
     }
 
+    /// The OS keychain can't be used (`why`): offer the encrypted file at `path`, or ask for
+    /// its passphrase when it `exists`.
+    pub(crate) fn vault(why: &str, path: &str, exists: bool) -> Self {
+        let form = VaultForm {
+            stage: if exists { VaultStage::Unlock } else { VaultStage::Offer },
+            why: why.to_string(),
+            path: path.to_string(),
+            passphrase: Zeroizing::new(String::new()),
+            confirm: Zeroizing::new(String::new()),
+            confirming: false,
+            state: SetupState::Editing,
+        };
+        Self { first_run: true, step: Step::Vault(form) }
+    }
+
     /// The current form's state, if the step has one.
     pub(crate) fn state(&self) -> Option<&SetupState> {
         match &self.step {
+            Step::Vault(form) => Some(&form.state),
             Step::Choose { .. } => None,
             Step::Key(form) => Some(&form.state),
             Step::LocalUrl(form) => Some(&form.state),
@@ -191,6 +256,13 @@ impl Setup {
         let failed = SetupState::Failed(message.to_string());
         match &mut self.step {
             Step::Choose { .. } => {}
+            Step::Vault(form) => {
+                // Type it again: a wrong passphrase or a refused file starts the field over.
+                form.passphrase = Zeroizing::new(String::new());
+                form.confirm = Zeroizing::new(String::new());
+                form.confirming = false;
+                form.state = failed;
+            }
             Step::Key(form) => form.state = failed,
             Step::LocalUrl(form) => form.state = failed,
             Step::Pick(picker) => picker.state = failed,
@@ -276,7 +348,11 @@ impl Setup {
                 picker.filter.extend(text.chars().filter(|c| !c.is_control()));
                 picker.selected = 0;
             }
-            Step::Choose { .. } | Step::OpenRouterNotice | Step::SigningIn(_) => {}
+            Step::Vault(form) if form.stage != VaultStage::Offer => {
+                form.field().extend(text.chars().filter(|c| !c.is_control()));
+                form.state = SetupState::Editing;
+            }
+            Step::Choose { .. } | Step::Vault(_) | Step::OpenRouterNotice | Step::SigningIn(_) => {}
         }
     }
 
@@ -292,6 +368,53 @@ impl Setup {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match &mut self.step {
+            Step::Vault(form) => match (form.stage, key.code) {
+                (VaultStage::Offer, KeyCode::Enter | KeyCode::Char('y' | 'Y')) => {
+                    form.stage = VaultStage::Create;
+                    form.state = SetupState::Editing;
+                }
+                (VaultStage::Offer, _) => {}
+                (_, KeyCode::Char('u')) if ctrl => {
+                    *form.field() = Zeroizing::new(String::new());
+                    form.state = SetupState::Editing;
+                }
+                (_, KeyCode::Char(c)) if types_text(&key) => {
+                    form.field().push(c);
+                    form.state = SetupState::Editing;
+                }
+                (_, KeyCode::Backspace) => {
+                    form.field().pop();
+                    form.state = SetupState::Editing;
+                }
+                (VaultStage::Unlock, KeyCode::Enter) => {
+                    if form.passphrase.is_empty() {
+                        form.state = SetupState::Failed("Type the passphrase first.".into());
+                        return Outcome::none();
+                    }
+                    form.state = SetupState::Checking;
+                    let passphrase = Secret::new(form.passphrase.as_str());
+                    return Outcome::effect(Effect::UseVault { passphrase, create: false });
+                }
+                (VaultStage::Create, KeyCode::Enter) if !form.confirming => {
+                    if form.passphrase.chars().count() < MIN_PASSPHRASE {
+                        form.state = SetupState::Failed(format!("Use at least {MIN_PASSPHRASE} characters."));
+                        return Outcome::none();
+                    }
+                    form.confirming = true;
+                    form.state = SetupState::Editing;
+                }
+                (VaultStage::Create, KeyCode::Enter) => {
+                    if form.passphrase != form.confirm {
+                        form.clear();
+                        form.state = SetupState::Failed("The two passphrases differ; type it again.".into());
+                        return Outcome::none();
+                    }
+                    form.state = SetupState::Checking;
+                    let passphrase = Secret::new(form.passphrase.as_str());
+                    return Outcome::effect(Effect::UseVault { passphrase, create: true });
+                }
+                _ => {}
+            },
             Step::Choose { selected } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1).min(CHOICES.len() - 1),
@@ -407,7 +530,17 @@ impl Setup {
 
     /// `esc`: one step back; from the first step, close (unless nothing is set up yet).
     fn back(&mut self) -> Outcome {
-        self.step = match &self.step {
+        self.step = match &mut self.step {
+            // Going without the file: nothing can be saved this session.
+            Step::Vault(form) if form.stage != VaultStage::Create => {
+                return Outcome::effect(Effect::SkipVault);
+            }
+            Step::Vault(form) => {
+                form.clear();
+                form.stage = VaultStage::Offer;
+                form.state = SetupState::Editing;
+                return Outcome::none();
+            }
             Step::Choose { .. } => return Outcome { effects: Vec::new(), close: !self.first_run },
             Step::Key(_) => Step::Choose { selected: 0 },
             Step::LocalUrl(_) => Step::Choose { selected: 1 },
@@ -591,5 +724,67 @@ mod tests {
         setup.key(key(KeyCode::Char('z')));
         assert!(setup.key(key(KeyCode::Enter)).effects.is_empty());
         assert_eq!(setup.state(), Some(&SetupState::Failed("No model matches what you typed.".into())));
+    }
+
+    #[test]
+    fn without_a_keychain_the_encrypted_file_is_offered_and_its_passphrase_typed_twice() {
+        let mut setup = Setup::vault("no Secret Service", "/data/nixxa/accounts.enc", false);
+        assert!(matches!(&setup.step, Step::Vault(f) if f.stage == VaultStage::Offer));
+        type_text(&mut setup, "abc");
+        assert!(matches!(&setup.step, Step::Vault(f) if f.stage == VaultStage::Offer), "only y or enter agrees");
+        setup.key(key(KeyCode::Char('y')));
+        assert!(matches!(&setup.step, Step::Vault(f) if f.stage == VaultStage::Create));
+
+        type_text(&mut setup, "short");
+        assert!(setup.key(key(KeyCode::Enter)).effects.is_empty());
+        assert!(matches!(setup.state(), Some(SetupState::Failed(m)) if m.contains("at least 8")));
+        type_text(&mut setup, "-enough");
+        setup.key(key(KeyCode::Enter));
+        let Step::Vault(form) = &setup.step else { panic!() };
+        assert!(form.confirming);
+        assert_eq!(form.masked(), "", "the second field starts empty");
+        type_text(&mut setup, "short-enougX");
+        assert!(setup.key(key(KeyCode::Enter)).effects.is_empty(), "they differ");
+        let Step::Vault(form) = &setup.step else { panic!() };
+        assert!(!form.confirming && form.masked().is_empty(), "both are typed again");
+
+        type_text(&mut setup, "short-enough");
+        setup.key(key(KeyCode::Enter));
+        type_text(&mut setup, "short-enough");
+        assert_eq!(
+            setup.key(key(KeyCode::Enter)).effects,
+            vec![Effect::UseVault { passphrase: Secret::new("short-enough"), create: true }]
+        );
+        assert_eq!(setup.state(), Some(&SetupState::Checking));
+    }
+
+    #[test]
+    fn an_existing_file_asks_for_its_passphrase_and_a_wrong_one_starts_over() {
+        let mut setup = Setup::vault("no Secret Service", "/data/nixxa/accounts.enc", true);
+        assert!(setup.key(key(KeyCode::Enter)).effects.is_empty(), "nothing typed yet");
+        type_text(&mut setup, "my passphrase");
+        let Step::Vault(form) = &setup.step else { panic!() };
+        assert_eq!(form.masked(), "•".repeat(13), "bullets only");
+        assert_eq!(
+            setup.key(key(KeyCode::Enter)).effects,
+            vec![Effect::UseVault { passphrase: Secret::new("my passphrase"), create: false }]
+        );
+        setup.failed("the passphrase is wrong");
+        let Step::Vault(form) = &setup.step else { panic!() };
+        assert!(form.masked().is_empty(), "the field is cleared");
+        assert!(matches!(setup.state(), Some(SetupState::Failed(m)) if m.contains("wrong")));
+    }
+
+    #[test]
+    fn esc_goes_on_without_the_file_or_back_to_the_offer() {
+        let mut offer = Setup::vault("x", "f", false);
+        assert_eq!(offer.key(key(KeyCode::Esc)).effects, vec![Effect::SkipVault]);
+        let mut unlock = Setup::vault("x", "f", true);
+        assert_eq!(unlock.key(key(KeyCode::Esc)).effects, vec![Effect::SkipVault]);
+        let mut create = Setup::vault("x", "f", false);
+        create.key(key(KeyCode::Char('y')));
+        type_text(&mut create, "something");
+        assert!(create.key(key(KeyCode::Esc)).effects.is_empty());
+        assert!(matches!(&create.step, Step::Vault(f) if f.stage == VaultStage::Offer && f.masked().is_empty()));
     }
 }

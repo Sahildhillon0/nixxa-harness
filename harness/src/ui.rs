@@ -15,7 +15,9 @@ use crate::network::{self, Mode};
 use crate::policy_view::Tone;
 use crate::safe;
 use crate::sessions::ago;
-use crate::setup::{CHOICES, LM_STUDIO_URL, OLLAMA_URL, PRIVACY_NOTICE, PRIVACY_SHORT, SetupState, Source, Step};
+use crate::setup::{
+    CHOICES, LM_STUDIO_URL, OLLAMA_URL, PRIVACY_NOTICE, PRIVACY_SHORT, SetupState, Source, Step, VaultStage,
+};
 use crate::terminal::State as TermState;
 use crate::undo::{self, Diff as UndoDiff};
 use nixxa_controller::scrub::Found;
@@ -560,7 +562,14 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
             Step::Choose { .. } => "esc cancel",
             _ => "esc back",
         };
-        match setup.step {
+        match &setup.step {
+            Step::Vault(form) if form.stage == VaultStage::Offer => {
+                "y keep accounts in an encrypted file · esc go on without saving".to_string()
+            }
+            Step::Vault(form) if form.stage == VaultStage::Unlock => {
+                "enter unlock · ctrl-u clear · esc go on without your accounts".to_string()
+            }
+            Step::Vault(_) => "enter next · ctrl-u clear · esc back".to_string(),
             Step::Choose { .. } => format!("↑/↓ choose · enter select · {leave}"),
             Step::Pick(_) => format!("type to filter · ↑/↓ choose · enter select · {leave}"),
             Step::OpenRouterNotice => "y sign in · esc back".to_string(),
@@ -657,6 +666,52 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     let Some(setup) = app.setup.as_ref() else { return };
     let mut cursor: Option<(usize, usize)> = None;
     let (title, mut lines): (&str, Vec<Line>) = match &setup.step {
+        Step::Vault(form) => {
+            let path = safe::line(&form.path);
+            let mut lines = vec![
+                Line::raw("The OS keychain can't be used, so Nixxa can't keep your accounts there:"),
+                Line::styled(safe::line(&form.why), theme.dim()),
+                Line::default(),
+            ];
+            match form.stage {
+                VaultStage::Offer => {
+                    lines.push(Line::raw("Nixxa can keep them in a file encrypted with a passphrase you choose:"));
+                    lines.push(Line::styled(path, theme.accent()));
+                    lines.push(Line::styled(
+                        "You type the passphrase once each session; it is never stored. Lose it and the accounts                          in the file are lost; nothing else is.",
+                        theme.dim(),
+                    ));
+                    lines.push(Line::default());
+                    lines.push(Line::from(vec![
+                        Span::styled("[y]", theme.ok()),
+                        Span::raw(" use an encrypted file    "),
+                        Span::styled("[esc]", theme.dim()),
+                        Span::raw(" go on without saving accounts (environment keys still work)"),
+                    ]));
+                }
+                VaultStage::Create | VaultStage::Unlock => {
+                    let (prompt, label) = match (form.stage, form.confirming) {
+                        (VaultStage::Unlock, _) => ("Your accounts are in an encrypted file:", "Passphrase  "),
+                        (_, false) => ("Choose a passphrase for the new file:", "Passphrase  "),
+                        (_, true) => ("Type it again:", "Again       "),
+                    };
+                    lines.push(Line::raw(prompt));
+                    lines.push(Line::styled(path, theme.dim()));
+                    lines.push(Line::default());
+                    let masked = form.masked();
+                    cursor = Some((lines.len(), label.chars().count() + masked.chars().count()));
+                    lines.push(Line::from(vec![Span::styled(label, theme.dim()), Span::raw(masked)]));
+                    lines.push(Line::default());
+                    let hint = if form.stage == VaultStage::Unlock {
+                        "Typed once per session, never stored."
+                    } else {
+                        "At least 8 characters. Typed once per session, never stored."
+                    };
+                    lines.push(state_line(&form.state, hint, "Deriving the key…", theme));
+                }
+            }
+            (" Keep accounts without a keychain ", lines)
+        }
         Step::Choose { selected } => {
             let mut lines = vec![Line::raw("How should Nixxa think?"), Line::default()];
             let details = [
