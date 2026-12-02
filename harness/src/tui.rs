@@ -403,7 +403,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                     }
                     StorageStatus::Unreadable(problem) => {
                         tracing::warn!("the account registry is unreadable");
-                        let fallback = if settings.env_key.is_some() { " Using ANTHROPIC_API_KEY." } else { "" };
+                        let fallback =
+                            if settings.env_keys.is_empty() { "" } else { " Keys from the environment still work." };
                         app.note(format!(
                             "The stored accounts can't be read: {problem}. Accounts can't be saved.{fallback}"
                         ));
@@ -635,7 +636,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             None => "Using the keychain.".to_string(),
                         }
                     } else {
-                        let fallback = if settings.env_key.is_some() { " ANTHROPIC_API_KEY still works." } else { "" };
+                        let fallback =
+                            if settings.env_keys.is_empty() { "" } else { " Keys from the environment still work." };
                         format!("Going on without a keychain: accounts can't be saved this session.{fallback}")
                     });
                     if let Some(found) = models.clone() {
@@ -658,6 +660,24 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         tokio::spawn(async move {
                             let result = found.import_vault(passphrase).await;
                             let _ = ui_tx.send(UiEvent::VaultOpened(result));
+                        });
+                    }
+                }
+                Effect::ListKeyModels { provider, url, key } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.list_key_models(provider, &key, url.as_deref()).await;
+                            let _ = ui_tx.send(UiEvent::ModelsListed(result));
+                        });
+                    }
+                }
+                Effect::SaveKeyProvider { provider, url, key, model } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.save_key_provider(provider, key, url, &model).await;
+                            let _ = ui_tx.send(UiEvent::AccountSaved(result));
                         });
                     }
                 }

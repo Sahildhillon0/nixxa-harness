@@ -189,6 +189,19 @@ pub(crate) enum Effect {
     KeepKeychain,
     /// Ask the local server at this URL for its models.
     ListModels(String),
+    /// List a key provider's models with this key (its free check of the key).
+    ListKeyModels {
+        provider: crate::providers::KeyProvider,
+        url: Option<String>,
+        key: Secret,
+    },
+    /// Check the key and model with the provider, then store the account.
+    SaveKeyProvider {
+        provider: crate::providers::KeyProvider,
+        url: Option<String>,
+        key: Secret,
+        model: String,
+    },
     /// Check the local server offers this model, then store the account.
     SaveLocal {
         url: String,

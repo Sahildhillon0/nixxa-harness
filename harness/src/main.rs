@@ -18,6 +18,7 @@ mod plan_view;
 mod policy;
 mod policy_view;
 mod ports;
+mod providers;
 mod safe;
 mod sessions;
 mod settings;
