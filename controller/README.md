@@ -137,7 +137,7 @@ user's terminal, other sessions' jobs).
   refused or asked, the prose labelled and scrubbed, an accepted change, the step budget, a broken
   policy); break-to-fail for the gate check, path normalisation and the broken policy.
 
-Not yet: plan mode and the test loop (Stage 8), token/time/cost budgets and LOCKED (Stage 14), retries, session write-back (Stage 10).
+Not yet: plan mode and the test loop (Stage 8), token/time/cost budgets and LOCKED (Stage 14), retries, session write-back (Stage 11).
 
 Tests: `cargo test -p nixxa-controller`. The fakes live in `tests/controller.rs` because the
 controller may depend only on `contracts`.

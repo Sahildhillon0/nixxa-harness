@@ -399,7 +399,7 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
   flows both ways between Claude Code and Nixxa.
 - **Reached via:** claude-mem's local worker service (host/port read from claude-mem's own
   settings file in its data directory) and its MCP search server. The exact API is pinned
-  against a specific claude-mem version in Stage 10 and covered by a contract test.
+  against a specific claude-mem version in Stage 11 and covered by a contract test.
 - **Discovery (all OSs):** data directory `~/.claude-mem` (`%USERPROFILE%\.claude-mem` on
   Windows), overridable by `CLAUDE_MEM_DATA_DIR` or Nixxa config.
 
@@ -460,7 +460,7 @@ Any account, any provider, any integration — and as many per provider as the u
 |---|---|---|
 | `ApiKey` | Anthropic Console, OpenAI, Gemini, OpenRouter, Mistral, Groq, Context7, OpenAI-compatible endpoints | key in OS keychain |
 | `Cloud` | Bedrock, Vertex AI, Azure / Microsoft Foundry | a reference to the cloud's own profile/credentials (Nixxa does not copy them) |
-| `SignIn` | providers that officially allow third-party OAuth sign-in. First: OpenRouter's OAuth PKCE flow (Stage 3), which issues a user-controlled key | the key or token in the OS keychain; refresh where a provider issues expiring tokens (Stage 13) |
+| `SignIn` | providers that officially allow third-party OAuth sign-in. First: OpenRouter's OAuth PKCE flow (Stage 3), which issues a user-controlled key | the key or token in the OS keychain; refresh where a provider issues expiring tokens (Stage 9) |
 | `Local` | Ollama, LM Studio, llama.cpp | base URL only |
 | `Env` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, … | not stored; read at startup, shown as a read-only account |
 
@@ -573,7 +573,7 @@ recorded in the DESIGN.md decision log before it is built.
 - **Stage 7:** checkpoints are taken and restored on the host, over the directory the sandbox
   mounts, through descriptor-relative calls that never follow a link (D-071). The store is
   never mounted into the sandbox. Patches stay in the daemon (protocol version 5).
-- **Stage 12:** background sessions. A long-running `nixxa` service hosts the controllers, and
+- **Stage 13:** background sessions. A long-running `nixxa` service hosts the controllers, and
   the TUI becomes a client that can detach and re-attach. Until then, background work lives
   inside a running TUI.
 - **Stage 16:** backends for macOS (Seatbelt profile) and Windows (AppContainer or
@@ -648,7 +648,7 @@ nixxa-harness/
 
 ## 11. Planned capabilities
 
-Re-planned on 2026-11-23 (D-060). Each capability fits inside the existing modules: no new
+Re-planned on 2026-11-23 (D-060); accounts and providers moved up to Stage 9 on 2026-12-02 (D-082). Each capability fits inside the existing modules: no new
 crate, and the dependency rule doesn't change. Contract changes are listed in §3 and land with
 their stage.
 
@@ -662,11 +662,11 @@ their stage.
 | 5 | Project policy file (`AGENTS.md`) | harness, controller, sandbox | 7 |
 | 2 | Plan / dry-run mode: approve the whole plan at once | contracts, brain, controller, harness | 8 |
 | 7 | Auto test/lint loop within a budget | controller | 8 |
-| 8 | LSP diagnostics and a repo map | sandbox | 9 |
-| 10 | User-added MCP servers, skills and slash commands | knowledge, harness | 11 |
-| 6 | Parallel agents: git worktrees, each in its own sandbox, with a merge review; parallel sessions on different tasks | controller, harness | 12 |
-| 9 | Background sessions (detach and re-attach) | harness | 12 |
-| 13 | Local-model profiles | brain, harness | 13 |
+| 13 | Local-model profiles | brain, harness | 9 |
+| 8 | LSP diagnostics and a repo map | sandbox | 10 |
+| 10 | User-added MCP servers, skills and slash commands | knowledge, harness | 12 |
+| 6 | Parallel agents: git worktrees, each in its own sandbox, with a merge review; parallel sessions on different tasks | controller, harness | 13 |
+| 9 | Background sessions (detach and re-attach) | harness | 13 |
 | 4 | Session replay and audit export | db, harness | 14 |
 | 11 | Editor integration through the Agent Client Protocol | harness | 15 |
 | 12 | GitHub Action / CI mode | harness | 15 |
@@ -724,7 +724,7 @@ their stage.
 - **Notifications** (desktop notification where available, the terminal bell, a status-bar
   badge) fire when a job, a turn or a test loop finishes while the user is away from the pane.
   *Done for jobs and turns (D-069); the test loop (Stage 8) adds a `Finished` kind.*
-- **Background sessions (Stage 12)** keep whole agent runs going without the TUI open. This
+- **Background sessions (Stage 13)** keep whole agent runs going without the TUI open. This
   needs the long-running `nixxa` service (§7).
 
 ### #15 Patch action and undo (contracts + sandbox + controller + harness)
@@ -1081,49 +1081,7 @@ Every stage ends with something that runs and a checklist that must be true befo
   which is approved once and executed. The checks then run, and failures are fixed within the
   budget. It ends green, or says why not.
 
-### Stage 9 — Code intelligence
-- **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and
-  hover as actions.
-- **The repo map.**
-- **CodeGraph** (detect `.codegraph/`, its tools, a user-triggered indexing command) and
-  **Context7** (resolve-library and query-docs, optional API key from `accounts`).
-- **Exit:**
-  - after an edit, the agent sees and fixes a compiler diagnostic without running a build;
-  - a session starts with a repo map;
-  - in an indexed repo, "who calls X" goes through CodeGraph;
-  - a named library's docs come from Context7.
-
-### Stage 10 — Knowledge: personal (Obsidian + claude-mem)
-- `knowledge` crate with its MCP client (stdio + HTTP) and source-status reporting.
-- Obsidian: cross-OS vault discovery, search/read/links, project-note primer, session-note
-  write-back.
-- claude-mem: discovery, primer, search/timeline/get tools, session write-back.
-- **Exit:** on a fresh machine with Obsidian and claude-mem installed, Nixxa finds both with
-  zero config on Linux, macOS and Windows; a session starts primed with memory and the
-  project note, and ends with a note in the vault and a session in claude-mem that Claude
-  Code can then find. With neither installed, Nixxa starts normally and says so.
-
-### Stage 11 — Extensibility: MCP servers, skills, slash commands
-- User-added MCP servers (#10), on the host or in the sandbox.
-- Skills (user and project).
-- Built-in and user slash commands.
-- **Exit:**
-  - a user-added stdio MCP server's tool is called through the policy gate;
-  - a skill is loaded on demand;
-  - a user command expands its template;
-  - a project skill asks before its first use.
-
-### Stage 12 — Parallel and background agents
-- **Tabs:** several sessions at once.
-- **Worktrees:** one per agent, each in its own sandbox, with the merge review screen (#6).
-- **Background sessions:** the long-running `nixxa` service, a detachable TUI, and
-  notifications (#9).
-- **Exit:**
-  - two agents work on two branches of one repo at once, each in its own sandbox;
-  - the user reviews both diffs and merges one;
-  - a session keeps running after the TUI quits, and re-attaches.
-
-### Stage 13 — Accounts, providers and local-model profiles
+### Stage 9 — Accounts, providers and local-model profiles
 - Provider adapters: Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, any
   OpenAI-compatible endpoint, local (Ollama / LM Studio), and cloud routes (Bedrock, Vertex
   AI, Azure / Microsoft Foundry).
@@ -1137,6 +1095,48 @@ Every stage ends with something that runs and a checklist that must be true befo
   single session, restart, and everything is still there — on Linux, macOS and Windows — with
   a test proving no secret appears in logs, the db, or the model's context. A local model runs
   with its profile's real context size.
+
+### Stage 10 — Code intelligence
+- **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and
+  hover as actions.
+- **The repo map.**
+- **CodeGraph** (detect `.codegraph/`, its tools, a user-triggered indexing command) and
+  **Context7** (resolve-library and query-docs, optional API key from `accounts`).
+- **Exit:**
+  - after an edit, the agent sees and fixes a compiler diagnostic without running a build;
+  - a session starts with a repo map;
+  - in an indexed repo, "who calls X" goes through CodeGraph;
+  - a named library's docs come from Context7.
+
+### Stage 11 — Knowledge: personal (Obsidian + claude-mem)
+- `knowledge` crate with its MCP client (stdio + HTTP) and source-status reporting.
+- Obsidian: cross-OS vault discovery, search/read/links, project-note primer, session-note
+  write-back.
+- claude-mem: discovery, primer, search/timeline/get tools, session write-back.
+- **Exit:** on a fresh machine with Obsidian and claude-mem installed, Nixxa finds both with
+  zero config on Linux, macOS and Windows; a session starts primed with memory and the
+  project note, and ends with a note in the vault and a session in claude-mem that Claude
+  Code can then find. With neither installed, Nixxa starts normally and says so.
+
+### Stage 12 — Extensibility: MCP servers, skills, slash commands
+- User-added MCP servers (#10), on the host or in the sandbox.
+- Skills (user and project).
+- Built-in and user slash commands.
+- **Exit:**
+  - a user-added stdio MCP server's tool is called through the policy gate;
+  - a skill is loaded on demand;
+  - a user command expands its template;
+  - a project skill asks before its first use.
+
+### Stage 13 — Parallel and background agents
+- **Tabs:** several sessions at once.
+- **Worktrees:** one per agent, each in its own sandbox, with the merge review screen (#6).
+- **Background sessions:** the long-running `nixxa` service, a detachable TUI, and
+  notifications (#9).
+- **Exit:**
+  - two agents work on two branches of one repo at once, each in its own sandbox;
+  - the user reviews both diffs and merges one;
+  - a session keeps running after the TUI quits, and re-attaches.
 
 ### Stage 14 — Policy, replay and audit
 - Approval modes (adds LOCKED), per-action and per-source rules (including "never send this

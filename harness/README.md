@@ -188,4 +188,4 @@ the sandbox (which restarts to mount new paths). The hosts the project asks for 
 sandbox.
 
 Not yet: plan mode (Stage 8), LOCKED and `m` (Stage 14), "allow all" / edit in the prompt (Stage 14),
-knowledge panel (Stage 10), slash commands other than `/undo` (Stage 11), tabs and worktrees (Stage 12), accounts screen (Stage 3/13), help overlay.
+knowledge panel (Stage 11), slash commands other than `/undo` (Stage 12), tabs and worktrees (Stage 13), accounts screen (Stage 3/13), help overlay.
