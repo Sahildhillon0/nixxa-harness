@@ -99,6 +99,7 @@ pub(crate) fn controller(
         {
             let mut config = ControllerConfig::new(workspace, account, workplace.instructions(), scrubber);
             config.policy = workplace.policy();
+            config.checks = workplace.checks();
             config
         },
     )
@@ -432,7 +433,7 @@ pub(crate) mod tests {
                     app.handle_key(key(KeyCode::Char('y')));
                 }
                 UiEvent::AccountSaved(_)
-                | UiEvent::PolicyRead(_)
+                | UiEvent::PolicyRead { .. }
                 | UiEvent::Protected { .. }
                 | UiEvent::NetworkSet(_)
                 | UiEvent::Sandbox(_)

@@ -187,5 +187,13 @@ the sandbox (which restarts to mount new paths). The hosts the project asks for 
 `stage_seven_protected_migrations_survive_a_patch_rm_and_mv` is the exit criterion in the real
 sandbox.
 
-Not yet: plan mode (Stage 8), LOCKED and `m` (Stage 14), "allow all" / edit in the prompt (Stage 14),
+**Plan mode and the checks (D-084, D-086):** `shift-tab` cycles Ask → Plan → Auto and sends
+`Command::Mode`. A plan opens `plan_view.rs` (remove, edit a command, feedback, approve, reject);
+`TuiApprovals::ask_plan` never answers for Auto. `checks.rs` finds the checks (the policy's, or
+detected) and keeps the user's confirmation, a fingerprint of the commands and the
+`package.json` scripts behind them; the TUI sends only confirmed checks (`Command::Checks`),
+finds them again after every turn, and turns them off when they change. Plan and check events
+are activity lines, status bar parts and notifications.
+
+Not yet: LOCKED and `m` (Stage 14), "allow all" / edit in the prompt (Stage 14),
 knowledge panel (Stage 10), slash commands other than `/undo` (Stage 11), tabs and worktrees (Stage 12), accounts screen (Stage 3/13), help overlay.

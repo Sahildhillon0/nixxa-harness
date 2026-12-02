@@ -39,7 +39,11 @@ pub(crate) enum UiEvent {
     /// What changed since a checkpoint, for the undo view, or why it couldn't be told.
     UndoDiff { checkpoint: nixxa_contracts::CheckpointId, result: Result<nixxa_contracts::WorkspaceDiff, String> },
     /// The policy files, read again (#5).
-    PolicyRead(crate::policy::Sources),
+    PolicyRead {
+        sources: crate::policy::Sources,
+        /// The checks found now, and whether the user confirmed them (D-084).
+        checks: (Option<crate::checks::Checks>, bool),
+    },
     /// The sandbox applied an accepted policy's protected paths (restarting to mount them), or
     /// why not.
     Protected { result: Result<nixxa_contracts::Protection, String>, restarted: bool },

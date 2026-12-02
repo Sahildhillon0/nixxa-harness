@@ -23,6 +23,8 @@ nixxa-knowledge = { workspace = true }
 nixxa-sandbox = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }

@@ -14,6 +14,7 @@ mod network;
 mod notify;
 mod paths;
 mod place;
+mod plan_view;
 mod policy;
 mod policy_view;
 mod ports;

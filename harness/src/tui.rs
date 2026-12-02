@@ -132,10 +132,8 @@ fn start_session(
     scrubber: Arc<Scrubber>,
 ) -> Session {
     let (commands, rx) = mpsc::channel(32);
-    let root = workspace.root.clone();
     let mut controller = wiring::controller(brain.clone(), account.clone(), workspace, workplace, store, ui, scrubber);
     let ui_tx = ui.tx.clone();
-    let commands_for_checks = commands.clone();
     let task = tokio::spawn(async move {
         let started = match &resume {
             Some(id) => {
@@ -147,7 +145,6 @@ fn start_session(
             let _ = ui_tx.send(UiEvent::Controller(nixxa_contracts::Event::Error { turn: None, message }));
             return;
         }
-        let _ = commands_for_checks.send(Command::Checks(crate::checks::detect(&root))).await;
         controller.run(rx).await;
     });
     Session { commands, task, brain, account }
@@ -493,10 +490,16 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
         };
         crate::notify::deliver(app.take_alerts(), &mut notifier);
         let mut quit = false;
-        for effect in effects {
+        // A handler may queue more (confirming the checks sends them to the session).
+        let mut effects: std::collections::VecDeque<Effect> = effects.into();
+        while let Some(effect) = effects.pop_front() {
             match effect {
                 // No session yet (setup), or it already ended: nothing to send to.
                 Effect::Send(command) => {
+                    // The checks in force go to the sessions started later too.
+                    if let (Command::Checks(checks), Some(place)) = (&command, &workplace) {
+                        place.set_checks(checks.clone());
+                    }
                     if let Some(session) = &session {
                         drop(session.commands.send(command).await);
                     }
@@ -598,6 +601,13 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             app.here = chosen.place == Place::Here;
                             app.note(place_note(&chosen, &workspace));
                             app.policy_in_force(sources, protection);
+                            // Confirmed checks go to the first session; others wait for the user.
+                            let (found, confirmed) = find_checks(&chosen, &workspace);
+                            chosen.set_checks(match (&found, confirmed) {
+                                (Some(checks), true) => checks.commands.clone(),
+                                _ => Vec::new(),
+                            });
+                            let _ = app.checks_found(found, confirmed);
                             if let Some(why) = &chosen.undo_off {
                                 app.note(format!("Undo is off for this run: {why}."));
                             }
@@ -718,12 +728,13 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                 }
                 Effect::ReadPolicy => {
                     if let Some(place) = &workplace {
-                        let root = place.policy_root(&workspace);
-                        let ui_tx = ui_tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let read = policy::Sources::read(root.as_deref(), policy::user_file().as_deref());
-                            let _ = ui_tx.send(UiEvent::PolicyRead(read));
-                        });
+                        read_policy(place, &workspace, &ui_tx);
+                    }
+                }
+                Effect::ConfirmChecks => {
+                    if let Some((checks, false)) = &app.checks {
+                        let result = crate::checks::Confirmed::user().add(&workspace.root, checks);
+                        effects.extend(app.checks_confirmed(result));
                     }
                 }
                 Effect::AcceptPolicy { pending, remount } => {
@@ -743,6 +754,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         } else {
                             app.note("The new policy is in force.");
                         }
+                        // Its checks may differ: found again, and confirmed again if so.
+                        read_policy(place, &workspace, &ui_tx);
                     }
                 }
                 Effect::Quit => quit = true,
@@ -780,6 +793,26 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
         Err(err) => tracing::error!(%err, "terminal error"),
     }
     result
+}
+
+/// The project's checks for `workplace` (from the policy in force, or detected where the agent
+/// works), and whether the user confirmed them for this launch directory (D-084).
+fn find_checks(workplace: &Workplace, workspace: &WorkspaceInfo) -> (Option<crate::checks::Checks>, bool) {
+    let found = crate::checks::find(&workplace.policy(), workplace.policy_root(workspace).as_deref());
+    let confirmed = found.as_ref().is_some_and(|checks| crate::checks::Confirmed::user().has(&workspace.root, checks));
+    (found, confirmed)
+}
+
+/// Reads the policy files and finds the checks again, on a blocking thread: after a turn, when
+/// the view opens, after a change is accepted.
+fn read_policy(workplace: &Workplace, workspace: &WorkspaceInfo, ui_tx: &mpsc::UnboundedSender<UiEvent>) {
+    let (place, workspace, ui_tx) = (workplace.clone(), workspace.clone(), ui_tx.clone());
+    tokio::task::spawn_blocking(move || {
+        let root = place.policy_root(&workspace);
+        let sources = policy::Sources::read(root.as_deref(), policy::user_file().as_deref());
+        let checks = find_checks(&place, &workspace);
+        let _ = ui_tx.send(UiEvent::PolicyRead { sources, checks });
+    });
 }
 
 /// Forwards the sandbox's events (network requests) to the UI loop for as long as it runs.
@@ -822,7 +855,10 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
         UiEvent::NetworkSet(result) => return app.network_set(result),
         UiEvent::Sandbox(event) => app.sandbox_event(event),
         UiEvent::UndoDiff { checkpoint, result } => app.undo_diff(&checkpoint, result),
-        UiEvent::PolicyRead(sources) => app.policy_read(sources),
+        UiEvent::PolicyRead { sources, checks: (found, confirmed) } => {
+            app.policy_read(sources);
+            return app.checks_found(found, confirmed);
+        }
         UiEvent::Protected { result, restarted } => app.protected(result, restarted),
         // Handled in the loop, which holds the sign-in state.
         UiEvent::SignInStarted(_) | UiEvent::SignedIn(_) => {}

@@ -114,11 +114,32 @@ pub(crate) fn event(event: &Event) {
         }
         // Message text and streamed tokens are content, not metadata.
         Event::Message { .. } | Event::TextDelta { .. } | Event::ApprovalNeeded { .. } => {}
-        Event::PlanProposed { .. }
-        | Event::PlanStepStarted { .. }
-        | Event::PlanStepFinished { .. }
-        | Event::PlanStopped { .. }
-        | Event::CheckResult { .. } => {}
+        // How many steps and how it ended; never a command, a path or the agent's words.
+        Event::PlanProposed { turn, plan } => tracing::info!(%turn, steps = plan.steps.len(), "plan proposed"),
+        Event::PlanStepStarted { turn, step } => tracing::debug!(%turn, step = %safe::line(step), "plan step"),
+        Event::PlanEnded { turn, outcome } => {
+            let how = match outcome {
+                nixxa_contracts::PlanOutcome::Finished => "finished",
+                nixxa_contracts::PlanOutcome::Stopped { .. } => "stopped",
+                nixxa_contracts::PlanOutcome::Invalid { .. } => "invalid",
+                nixxa_contracts::PlanOutcome::Rejected => "rejected",
+                nixxa_contracts::PlanOutcome::Feedback => "feedback",
+                nixxa_contracts::PlanOutcome::Interrupted => "interrupted",
+            };
+            tracing::info!(%turn, how, "plan ended");
+        }
+        // The exit and the time; the command is the project's, the output is content.
+        Event::CheckRun { turn, exit_code, duration_ms, .. } => {
+            tracing::info!(%turn, exit_code, duration_ms, "check ran");
+        }
+        Event::ChecksEnded { turn, outcome } => {
+            let how = match outcome {
+                nixxa_contracts::ChecksOutcome::Green => "green",
+                nixxa_contracts::ChecksOutcome::Fixing { .. } => "fixing",
+                nixxa_contracts::ChecksOutcome::StillFailing { .. } => "still failing",
+            };
+            tracing::info!(%turn, how, "checks ended");
+        }
     }
 }
 
@@ -174,6 +195,7 @@ fn source_kind(source: &RedactionSource) -> &'static str {
         RedactionSource::Notice => "notice",
         RedactionSource::ResumedHistory => "resumed-history",
         RedactionSource::ProjectRules { .. } => "project-rules",
+        RedactionSource::CheckOutput { .. } => "check-output",
     }
 }
 
