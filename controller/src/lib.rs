@@ -1252,6 +1252,13 @@ impl Controller {
                             proposed = Some(plan);
                         }
                         Intent::Plan { .. } => self.notes.push(PLAN_IGNORED.into()),
+                        // The agent can fix it: told why, at its next step (D-083).
+                        Intent::InvalidPlan { why } if self.mode() == ApprovalMode::Plan => {
+                            self.notes.push(format!("Your plan couldn't be read: {why}. Fix it and propose it again."));
+                            let outcome = PlanOutcome::Invalid { reasons: vec![why] };
+                            self.emit(Event::PlanEnded { turn: turn.clone(), outcome });
+                        }
+                        Intent::InvalidPlan { .. } => self.notes.push(PLAN_IGNORED.into()),
                     }
                 }
                 Err(err) => {

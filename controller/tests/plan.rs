@@ -334,3 +334,21 @@ async fn a_job_ending_never_starts_a_planning_turn() {
         |m| matches!(&m.content, Content::Text { text } if text.contains("in plan mode the user starts every turn"))
     ));
 }
+
+#[tokio::test]
+async fn a_plan_the_brain_couldnt_read_goes_back_to_the_agent_who_tries_again() {
+    // Seen live: a model leaving out a patch step's edits.
+    let rig = Rig::start(planning(vec![
+        vec![nixxa_contracts::Intent::InvalidPlan { why: "step 1: `edits` must be an array, not missing".into() }],
+        vec![plan(vec![exec_step("s1", "ls", false)])],
+    ]))
+    .await;
+    rig.turn("go", 1).await;
+    assert!(
+        rig.brain.contexts.lock().unwrap()[1].messages.iter().any(
+            |m| matches!(&m.content, Content::Text { text } if text.contains("Your plan couldn't be read: step 1"))
+        )
+    );
+    assert_eq!(ended(&rig)[1], PlanOutcome::Finished, "the second try ran");
+    assert_eq!(rig.sandbox.execs(), ["ls"]);
+}
