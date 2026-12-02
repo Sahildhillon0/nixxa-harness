@@ -42,13 +42,16 @@ claude-mem or the model's context. See [ARCHITECTURE.md § 6](../ARCHITECTURE.md
   advisory lock on that file (`fd-lock`), so two Nixxa processes can't lose each other's updates;
   the OS drops the lock when a process dies.
 - **Tokens (D-089):** `get` renews a token with less than a minute left through the provider's
-  `TokenIssuer` (`KeychainConfig::issuers`), once for every caller waiting on it, and never hands
+  `TokenIssuer` (`KeychainConfig::issuers`), once for every caller waiting on it, in this process
+  and in others sharing the lock file (the renewal runs under it), and never hands
   out an expired token or a refresh token; a failure is `RefreshFailed { account, why }` and never
-  falls back to another account. `remove` revokes a sign-in token through the issuer and returns
-  a `Revocation`: `Revoked`, `Failed` (removed anyway), `Unsupported` (OpenRouter: delete it at
+  falls back to another account. `remove` revokes a sign-in's refresh token, then its access token
+  (`TokenKind`), through the issuer and returns a `Revocation`: `Revoked`, `Failed` (removed anyway), `Unsupported` (OpenRouter: delete it at
   openrouter.ai/settings/keys) or `NotApplicable` for keys the user made.
-- **Without a keychain (D-090):** `storage_status()` tells a missing keychain (`NoKeychain`)
-  from an unreadable registry. With the user's agreement, `use_encrypted_file(path, passphrase,
+- **Without a keychain (D-090):** `storage_status()` tells a missing keychain service
+  (`NoKeychain`) from a locked or refusing one (`Locked`) and an unreadable registry.
+  `import_encrypted_file` moves a file's accounts into a keychain that works again, then deletes
+  the file. With the user's agreement, `use_encrypted_file(path, passphrase,
   create)` keeps everything in an AES-256-GCM file keyed by PBKDF2-HMAC-SHA256 (both from
   `ring`): new nonce per write, written to a new 0600 file and renamed into place, plain text only
   in memory. A wrong passphrase, a truncated, changed or foreign file each fail with their own
