@@ -238,27 +238,12 @@ impl Decoder {
                     let Ok(input) = input else {
                         return vec![Ok(self.usage()), Err(malformed("a tool call's input is not valid JSON"))];
                     };
-                    if name == "propose_plan" {
-                        match parse_plan(input) {
-                            Ok((summary, steps)) => {
-                                acted = true;
-                                items.push(Ok(intent(Intent::Plan { summary, steps })));
-                            }
-                            Err(err) => return vec![Ok(self.usage()), Err(err)],
+                    match tools::to_intent(&self.tools, &name, id, input) {
+                        Ok(found) => {
+                            acted = true;
+                            items.push(Ok(intent(found)));
                         }
-                    } else {
-                        match tools::to_action(&self.tools, &name, input) {
-                            Ok(action) => {
-                                acted = true;
-                                let request = nixxa_contracts::ActionRequest {
-                                    id: nixxa_contracts::ActionId::new(id),
-                                    action,
-                                    reason: None,
-                                };
-                                items.push(Ok(intent(Intent::Act { request })));
-                            }
-                            Err(err) => return vec![Ok(self.usage()), Err(err)],
-                        }
+                        Err(err) => return vec![Ok(self.usage()), Err(err)],
                     }
                 }
                 _ => {}
@@ -293,94 +278,6 @@ fn string(block: &Value, field: &str) -> Result<String, BrainError> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .ok_or_else(|| malformed("a tool call has no id or name"))
-}
-
-fn parse_plan(input: Value) -> Result<(String, Vec<nixxa_contracts::PlanStep>), BrainError> {
-    let obj = input.as_object().ok_or_else(|| BrainError::Provider("propose_plan input must be an object".into()))?;
-    let summary = obj
-        .get("summary")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BrainError::Provider("summary is required".into()))?
-        .to_string();
-    let steps_arr =
-        obj.get("steps").and_then(Value::as_array).ok_or_else(|| BrainError::Provider("steps is required".into()))?;
-    if steps_arr.is_empty() {
-        return Err(BrainError::Provider("steps must not be empty".into()));
-    }
-    let mut steps = Vec::new();
-    for (i, s) in steps_arr.iter().enumerate() {
-        let so = s.as_object().ok_or_else(|| BrainError::Provider(format!("step {} is not an object", i)))?;
-        let kind = so
-            .get("kind")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BrainError::Provider(format!("step {} missing kind", i)))?;
-        let id = so
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BrainError::Provider(format!("step {} missing id", i)))?
-            .to_string();
-        let expect = so.get("expect").and_then(Value::as_str).map(str::to_string);
-        let checks: Vec<String> = so
-            .get("checks")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default();
-        match kind {
-            "patch" => {
-                let path = so
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| BrainError::Provider(format!("step {} missing path", i)))?
-                    .to_string();
-                let edits_arr = so
-                    .get("edits")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| BrainError::Provider(format!("step {} missing edits", i)))?;
-                let mut edits = Vec::new();
-                for e in edits_arr {
-                    let eo = e.as_object().ok_or_else(|| BrainError::Provider("edit not object".into()))?;
-                    let search = eo
-                        .get("search")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| BrainError::Provider("search required".into()))?
-                        .to_string();
-                    let replace = eo
-                        .get("replace")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| BrainError::Provider("replace required".into()))?
-                        .to_string();
-                    edits.push(nixxa_contracts::Edit { search, replace });
-                }
-                let expected_hash = so
-                    .get("expected_hash")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| BrainError::Provider(format!("step {} missing expected_hash", i)))?
-                    .to_string();
-                steps.push(nixxa_contracts::PlanStep::Patch { id, path, edits, expected_hash, expect, checks });
-            }
-            "exec" => {
-                let command = so
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| BrainError::Provider(format!("step {} missing command", i)))?
-                    .to_string();
-                let cwd = so.get("cwd").and_then(Value::as_str).map(str::to_string);
-                let timeout_ms = so.get("timeout_ms").and_then(Value::as_u64);
-                let expect_failure = so.get("expect_failure").and_then(Value::as_bool).unwrap_or(false);
-                steps.push(nixxa_contracts::PlanStep::Exec {
-                    id,
-                    command,
-                    cwd,
-                    timeout_ms,
-                    expect,
-                    checks,
-                    expect_failure,
-                });
-            }
-            other => return Err(BrainError::Provider(format!("unknown step kind `{}`", other))),
-        }
-    }
-    Ok((summary, steps))
 }
 
 fn malformed(why: &str) -> BrainError {

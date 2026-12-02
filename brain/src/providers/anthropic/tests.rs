@@ -160,6 +160,7 @@ fn context(messages: Vec<Message>) -> Context {
             input_schema: json!({ "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] }),
             mutating: false,
         }],
+        planning: false,
         limits: Limits::default(),
     }
 }
@@ -365,8 +366,7 @@ async fn the_request_carries_key_version_tools_caching_and_fallback() {
             "job_status",
             "job_output",
             "job_stop",
-            "notes__search",
-            "propose_plan"
+            "notes__search"
         ]
     );
     assert!(body.get("thinking").is_none(), "Sonnet 5.5 thinks adaptively by default");

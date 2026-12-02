@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use nixxa_contracts::{Content, Message, Observation, Role};
 use serde_json::{Value, json};
 
-use crate::providers::common::history::{TRIMMED_NOTE, observation_text};
+use crate::providers::common::history::{TRIMMED_NOTE, observation_text, plan_text};
 use crate::providers::common::tools::tool_use_for;
 
 /// The provider id this brain stamps on its reasoning.
@@ -59,7 +59,7 @@ fn block_for(message: &Message, keep_reasoning: bool) -> Option<(&'static str, V
         // Never part of the model's message (D-029); the controller doesn't send it, and if it
         // ever did, sending it would edit the history.
         (_, Content::Summary { .. }) => return None,
-        (_, Content::Plan { .. }) => return None,
+        (_, Content::Plan { plan }) => ("assistant", text_block(&plan_text(plan))),
     })
 }
 
@@ -130,6 +130,33 @@ mod tests {
 
     fn user(text: &str) -> Message {
         Message::text(Role::User, text, T)
+    }
+
+    #[test]
+    fn a_proposed_plan_is_sent_back_as_the_agents_own_words() {
+        let plan = nixxa_contracts::Plan {
+            summary: "Fix the test".into(),
+            steps: vec![nixxa_contracts::PlanStep::Exec {
+                id: "s1".into(),
+                command: "cargo test".into(),
+                cwd: None,
+                timeout_ms: None,
+                expect: Some("green".into()),
+                expect_failure: false,
+            }],
+        };
+        let sent = messages(
+            &[user("fix it"), Message { role: Role::Agent, content: Content::Plan { plan }, at: T }],
+            false,
+            false,
+        );
+        assert_eq!(sent[1]["role"], "assistant");
+        let text = sent[1]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("I proposed this plan: Fix the test")
+                && text.contains("s1: run `cargo test` (expect: green)"),
+            "{text}"
+        );
     }
 
     fn agent(text: &str) -> Message {

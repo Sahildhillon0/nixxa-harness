@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 
 use nixxa_contracts::{
-    Action, BrainError, Context, Edit, JobId, KnowledgeAction, SandboxAction, SandboxActionKind, SourceId, ToolSpec,
+    Action, ActionId, ActionRequest, BrainError, Context, Edit, Intent, JobId, KnowledgeAction, Plan, PlanStep,
+    SandboxAction, SandboxActionKind, SourceId, ToolSpec,
 };
 use serde_json::{Map, Value, json};
 
@@ -19,8 +20,17 @@ const DEFAULT_TAIL: u64 = 4096;
 #[derive(Debug, Clone, PartialEq)]
 enum Target {
     Sandbox(SandboxActionKind),
-    Knowledge { source: SourceId, tool: String, schema: Value },
+    Knowledge {
+        source: SourceId,
+        tool: String,
+        schema: Value,
+    },
+    /// `propose_plan`, offered only while planning (#2).
+    Plan,
 }
+
+/// The plan tool's name.
+pub(crate) const PROPOSE_PLAN: &str = "propose_plan";
 
 /// The tools offered in one request, by name.
 #[derive(Debug, Default)]
@@ -89,10 +99,11 @@ pub(crate) fn build(context: &Context) -> (Vec<Value>, ToolMap) {
             },
         );
     }
-    // Plan mode: propose one plan for approval as a whole. Only offered when there are other tools,
-    // so an empty context stays tool-less.
-    if !definitions.is_empty() {
+    // Plan mode (#2): a plan is proposed only while planning, never alongside the tools that
+    // change things (the controller offers only read tools then).
+    if context.planning {
         definitions.push(propose_plan_definition());
+        map.by_name.insert(PROPOSE_PLAN.to_string(), Target::Plan);
     }
     (definitions, map)
 }
@@ -211,6 +222,7 @@ pub(crate) fn to_action(map: &ToolMap, name: &str, input: Value) -> Result<Actio
     };
     match target {
         Target::Sandbox(kind) => sandbox_action(*kind, name, input, map.jobs).map(|action| Action::Sandbox { action }),
+        Target::Plan => Err(invalid(name, "a plan is not an action")),
         Target::Knowledge { source, tool, schema } => {
             check_against_schema(name, &input, schema)?;
             Ok(Action::Knowledge {
@@ -319,18 +331,24 @@ fn sandbox_action(
     })
 }
 
-/// Tool definition for proposing a plan (plan mode).
-pub(crate) fn propose_plan_definition() -> Value {
+/// The `propose_plan` tool (plan mode, #2).
+fn propose_plan_definition() -> Value {
     json!({
-        "name": "propose_plan",
-        "description": "Propose a plan to be approved as a whole: ordered edits (as diffs) and commands. \
-                        Investigate read-only first (read files, list dirs, check job status/output, read \
-                        knowledge). Each patch step carries the file's hash from read_file; each exec step \
-                        the command. Say what each step expects. Only propose a plan you have checked.",
+        "name": PROPOSE_PLAN,
+        "description": "Propose the whole change as one plan, for the user to approve at once. You are planning: \
+                        you can only read now (read files, list directories, read job output), and nothing you \
+                        propose runs until the user approves. Read every file you will change first: each `patch` \
+                        step needs the file's `hash` from read_file, and its edits are search/replace pairs that \
+                        each match exactly once, as for edit_file. Each `exec` step is one foreground command \
+                        (build, test, migrate); set `expect_failure` only for a command that should fail (a test \
+                        before its fix). Order the steps as they must run; give each a short unique id (s1, s2…) \
+                        and say in `expect` what it should do. Keep it to what was asked. The approved steps run \
+                        in order without further prompts; a step whose file changed, or a command that fails \
+                        unexpectedly, stops the run and you plan again.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "summary": { "type": "string", "description": "Short summary of the plan." },
+                "summary": { "type": "string", "description": "What the plan does, in one or two sentences." },
                 "steps": {
                     "type": "array",
                     "minItems": 1,
@@ -338,16 +356,24 @@ pub(crate) fn propose_plan_definition() -> Value {
                         "type": "object",
                         "properties": {
                             "kind": { "type": "string", "enum": ["patch", "exec"] },
-                            "id": { "type": "string", "description": "Stable id for this step." },
-                            "path": { "type": "string" },
-                            "edits": { "type": "array", "items": { "type": "object", "properties": { "search": { "type": "string" }, "replace": { "type": "string" } }, "required": ["search", "replace"], "additionalProperties": false } },
-                            "expected_hash": { "type": "string" },
-                            "command": { "type": "string" },
-                            "cwd": { "type": "string" },
-                            "timeout_ms": { "type": "integer" },
-                            "expect": { "type": "string" },
-                            "checks": { "type": "array", "items": { "type": "string" } },
-                            "expect_failure": { "type": "boolean" }
+                            "id": { "type": "string", "description": "Short and unique in the plan: s1, s2…" },
+                            "path": { "type": "string", "description": "patch: the file, workspace-relative." },
+                            "edits": {
+                                "type": "array",
+                                "description": "patch: search/replace pairs, applied in order.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": { "search": { "type": "string" }, "replace": { "type": "string" } },
+                                    "required": ["search", "replace"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            "hash": { "type": "string", "description": "patch: the file's hash from read_file." },
+                            "command": { "type": "string", "description": "exec: the command line." },
+                            "cwd": { "type": "string", "description": "exec: directory, workspace-relative." },
+                            "timeout_ms": { "type": "integer", "minimum": 1 },
+                            "expect": { "type": "string", "description": "What the step should do or show." },
+                            "expect_failure": { "type": "boolean", "description": "exec: a non-zero exit is expected." }
                         },
                         "required": ["kind", "id"],
                         "additionalProperties": false
@@ -358,6 +384,110 @@ pub(crate) fn propose_plan_definition() -> Value {
             "additionalProperties": false
         }
     })
+}
+
+/// The intent for a tool call: an action, or a plan.
+pub(crate) fn to_intent(map: &ToolMap, name: &str, id: String, input: Value) -> Result<Intent, BrainError> {
+    if matches!(map.by_name.get(name), Some(Target::Plan)) {
+        return to_plan(input).map(|plan| Intent::Plan { plan });
+    }
+    let action = to_action(map, name, input)?;
+    Ok(Intent::Act { request: ActionRequest { id: ActionId::new(id), action, reason: None } })
+}
+
+/// A `propose_plan` call's input, checked strictly: only the keys each kind takes, the ones it
+/// needs present and of the right type. Duplicate ids and the like are the controller's to
+/// check, and to tell the agent about.
+fn to_plan(input: Value) -> Result<Plan, BrainError> {
+    let bad = |why: String| invalid(PROPOSE_PLAN, &why);
+    let Value::Object(input) = input else { return Err(bad("the input is not a JSON object".into())) };
+    only(&input, &["summary", "steps"]).map_err(bad)?;
+    let summary = required_str(&input, "summary").map_err(bad)?;
+    let Some(Value::Array(raw)) = input.get("steps") else { return Err(bad("`steps` must be an array".into())) };
+    if raw.is_empty() {
+        return Err(bad("a plan needs at least one step".into()));
+    }
+    let mut steps = Vec::with_capacity(raw.len());
+    for (n, step) in raw.iter().enumerate() {
+        let at = |why: String| bad(format!("step {}: {why}", n + 1));
+        let Value::Object(step) = step else { return Err(at("not an object".into())) };
+        let id = required_str(step, "id").map_err(at)?;
+        let expect = optional_str(step, "expect").map_err(at)?;
+        match required_str(step, "kind").map_err(at)?.as_str() {
+            "patch" => {
+                only(step, &["kind", "id", "path", "edits", "hash", "expect"]).map_err(at)?;
+                let Some(Value::Array(raw_edits)) = step.get("edits") else {
+                    return Err(at("`edits` must be an array".into()));
+                };
+                let mut edits = Vec::with_capacity(raw_edits.len());
+                for edit in raw_edits {
+                    let Value::Object(edit) = edit else { return Err(at("an edit is not an object".into())) };
+                    only(edit, &["search", "replace"]).map_err(at)?;
+                    edits.push(Edit {
+                        search: required_str(edit, "search").map_err(at)?,
+                        // Replacing with nothing deletes.
+                        replace: optional_str(edit, "replace")
+                            .map_err(at)?
+                            .ok_or_else(|| at("`replace` is missing".into()))?,
+                    });
+                }
+                if edits.is_empty() {
+                    return Err(at("a patch needs at least one edit".into()));
+                }
+                let path = required_str(step, "path").map_err(at)?;
+                let expected_hash = required_str(step, "hash").map_err(at)?;
+                steps.push(PlanStep::Patch { id, path, edits, expected_hash, expect });
+            }
+            "exec" => {
+                only(step, &["kind", "id", "command", "cwd", "timeout_ms", "expect", "expect_failure"]).map_err(at)?;
+                let timeout_ms = match step.get("timeout_ms") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        Some(value.as_u64().ok_or_else(|| at("`timeout_ms` must be a positive integer".into()))?)
+                    }
+                };
+                let expect_failure = match step.get("expect_failure") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Err(at("`expect_failure` must be true or false".into())),
+                };
+                steps.push(PlanStep::Exec {
+                    id,
+                    command: required_str(step, "command").map_err(at)?,
+                    cwd: optional_str(step, "cwd").map_err(at)?,
+                    timeout_ms,
+                    expect,
+                    expect_failure,
+                });
+            }
+            other => return Err(at(format!("unknown kind `{}`", printable(other)))),
+        }
+    }
+    Ok(Plan { summary, steps })
+}
+
+fn only(object: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
+    match object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Some(key) => Err(format!("unexpected key `{}`", printable(key))),
+        None => Ok(()),
+    }
+}
+
+fn required_str(object: &Map<String, Value>, key: &str) -> Result<String, String> {
+    match object.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.clone()),
+        Some(Value::String(_)) => Err(format!("`{key}` is empty")),
+        Some(_) => Err(format!("`{key}` must be a string")),
+        None => Err(format!("`{key}` is missing")),
+    }
+}
+
+fn optional_str(object: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("`{key}` must be a string")),
+    }
 }
 
 /// Checks a knowledge tool's input against the top level of its JSON Schema: required keys,
@@ -469,6 +599,7 @@ mod tests {
             messages: Vec::new(),
             sandbox_actions: kinds,
             knowledge_tools: tools,
+            planning: false,
             limits: Limits::default(),
         }
     }
@@ -493,10 +624,60 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_is_offered_only_while_planning_and_read_strictly() {
+        let read = vec![SandboxActionKind::ReadFile, SandboxActionKind::ListDir];
+        let (definitions, outside) = build(&context(read.clone(), vec![]));
+        assert!(definitions.iter().all(|d| d["name"] != PROPOSE_PLAN));
+        let call = json!({ "summary": "s", "steps": [{ "kind": "exec", "id": "s1", "command": "cargo test" }] });
+        let refused = to_intent(&outside, PROPOSE_PLAN, "t1".into(), call.clone()).unwrap_err();
+        assert!(refused.to_string().contains("not offered"), "{refused}");
+        let mut planning = context(read, vec![]);
+        planning.planning = true;
+        let (definitions, map) = build(&planning);
+        assert_eq!(definitions.last().unwrap()["name"], PROPOSE_PLAN);
+        let Intent::Plan { plan } = to_intent(&map, PROPOSE_PLAN, "t1".into(), call).unwrap() else { panic!() };
+        assert_eq!(plan.steps[0].id(), "s1");
+        let patch = json!({ "summary": "s", "steps": [{
+            "kind": "patch", "id": "s1", "path": "a.rs", "hash": "ab",
+            "edits": [{ "search": "x", "replace": "" }], "expect": "x goes"
+        }] });
+        let Intent::Plan { plan } = to_intent(&map, PROPOSE_PLAN, "t1".into(), patch).unwrap() else { panic!() };
+        assert!(matches!(&plan.steps[0], PlanStep::Patch { edits, .. } if edits[0].replace.is_empty()), "deleting");
+        for (bad, why) in [
+            (json!({ "summary": "s", "steps": [] }), "at least one step"),
+            (json!({ "summary": "s", "steps": [{ "kind": "exec", "id": "s1" }] }), "`command` is missing"),
+            (
+                json!({ "summary": "s", "steps": [{ "kind": "exec", "id": "s1", "command": "ls", "background": true }] }),
+                "unexpected key `background`",
+            ),
+            (
+                json!({ "summary": "s", "steps": [{ "kind": "patch", "id": "s1", "path": "a", "edits": [{ "search": "x", "replace": "y" }] }] }),
+                "`hash` is missing",
+            ),
+            (
+                json!({ "summary": "s", "steps": [{ "kind": "patch", "id": "s1", "path": "a", "hash": "h", "edits": [] }] }),
+                "at least one edit",
+            ),
+            (json!({ "summary": "s", "steps": [{ "kind": "rm", "id": "s1" }] }), "unknown kind"),
+            (
+                json!({ "summary": "", "steps": [{ "kind": "exec", "id": "s1", "command": "ls" }] }),
+                "`summary` is empty",
+            ),
+            (
+                json!({ "summary": "s", "steps": [{ "kind": "exec", "id": "s1", "command": "ls", "expect_failure": "yes" }] }),
+                "true or false",
+            ),
+        ] {
+            let err = to_intent(&map, PROPOSE_PLAN, "t1".into(), bad.clone()).unwrap_err().to_string();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
     fn only_tools_in_the_context_are_offered() {
         let (definitions, _) = build(&context(vec![SandboxActionKind::Exec, SandboxActionKind::ReadFile], vec![]));
         let names: Vec<_> = definitions.iter().map(|d| d["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["exec", "read_file", "propose_plan"]);
+        assert_eq!(names, vec!["exec", "read_file"], "no plan outside plan mode");
         assert!(build(&context(vec![], vec![])).0.is_empty());
     }
 

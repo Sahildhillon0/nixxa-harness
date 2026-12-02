@@ -142,3 +142,9 @@ ignored. Run it by hand (costs a few tokens):
 ANTHROPIC_API_KEY=… cargo test -p nixxa-brain -- --ignored live_conformance
 ANTHROPIC_API_KEY=… cargo test -p nixxa-brain -- --ignored live_tool_loop   # request 1 calls a tool, request 2 replays it
 ```
+
+**Plan mode (Stage 8, D-082, D-083):** when `Context.planning` is set, both providers offer
+`propose_plan` (and only then); its input is checked strictly in `providers/common/tools.rs`
+(`to_intent`, shared by both streams) and becomes `Intent::Plan`. A stored `Content::Plan` is sent
+back as the agent's own text (`history::plan_text`). `ScriptedBrain` acts only with the tools it
+is offered and, while planning, proposes a one-step plan.
