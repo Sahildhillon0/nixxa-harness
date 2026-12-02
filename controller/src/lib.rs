@@ -21,8 +21,10 @@
 
 #![warn(missing_docs)]
 
+mod checks;
 mod jobs;
 mod network;
+mod plan;
 mod policy;
 mod project;
 pub mod scrub;
@@ -36,12 +38,14 @@ use futures::StreamExt;
 use tokio::sync::{mpsc, watch};
 
 use nixxa_contracts::{
-    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalPort, Brain, BrainEvent, CheckpointId, Content,
-    Context, Event, EventSink, Intent, JobId, Knowledge, KnowledgeAction, Limits, Message, NewSession, Observation,
-    Outcome, Primer, ProjectPolicy, RedactionSource, Role, Sandbox, SandboxAction, SandboxError, SandboxEvent,
-    SessionId, SessionInfo, Store, StoreError, Timestamp, TurnId, Verdict, WorkspaceDiff, WorkspaceInfo,
+    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalMode, ApprovalPort, Asking, Brain, BrainEvent,
+    CheckpointId, ChecksOutcome, Content, Context, Event, EventSink, Intent, JobId, Knowledge, KnowledgeAction, Limits,
+    Message, NewSession, Observation, Outcome, Plan, PlanOutcome, PlanVerdict, Primer, ProjectPolicy, RedactionSource,
+    Role, Sandbox, SandboxAction, SandboxError, SandboxEvent, SessionId, SessionInfo, Store, StoreError, Timestamp,
+    TurnId, Verdict, WorkspaceDiff, WorkspaceInfo,
 };
 
+pub use checks::CheckBudget;
 use scrub::Scrubber;
 
 /// The default hard cap on brain steps per turn.
@@ -60,6 +64,13 @@ const WAKE: &str = "This turn started without a message from the user: backgroun
 const INTERRUPTED: &str = "interrupted by the user";
 /// What an action that never ran is told when the turn stopped before it.
 const NOT_RUN: &str = "not run: the turn stopped before this action";
+
+/// The result of an action proposed in the same step as a plan (D-084).
+const BESIDE_A_PLAN: &str = "not run: it was proposed in the same step as a plan. Read first, then propose the \
+     plan in a step of its own; put changes in the plan";
+
+/// Told when a plan comes outside plan mode, or a second one in a step.
+const PLAN_IGNORED: &str = "A plan was ignored: plans are proposed only in plan mode, one per step.";
 
 /// Told when a message can't be checked for secrets: it isn't kept rather than kept unchecked.
 const UNCHECKED: &str = "a message was not kept: Nixxa could not check it for secrets";
@@ -125,6 +136,27 @@ pub enum Command {
     /// The user accepted a new project policy (#5, D-079): it replaces the one in force, and
     /// the agent is told what changed. Between turns only, like [`Command::Note`].
     Policy(Box<ProjectPolicy>),
+    /// The approval mode changed (shift-tab). Takes effect at once, from the running turn's next
+    /// step: Plan offers the agent only reading and a plan (D-083).
+    Mode(ApprovalMode),
+    /// The project's checks the user confirmed (D-085), as command lines: they run after a turn
+    /// that changed files. Empty: none run. Only confirmed checks are ever sent.
+    Checks(Vec<String>),
+}
+
+/// Whether the user's confirmation still covers these checks, as the project's files say now
+/// (D-085). Given by the harness, which keeps the confirmations.
+#[derive(Clone)]
+pub struct StillConfirmed(pub Arc<ConfirmationCheck>);
+
+/// The check behind [`StillConfirmed`]: given the commands about to run, whether they are
+/// still confirmed.
+pub type ConfirmationCheck = dyn Fn(&[String]) -> bool + Send + Sync;
+
+impl std::fmt::Debug for StillConfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StillConfirmed")
+    }
 }
 
 /// Tunables for the agent loop.
@@ -150,6 +182,15 @@ pub struct ControllerConfig {
     /// The project policy in force (#5): the user's and the project's rules, layered by the
     /// harness. Enforced at the gate; its prose goes into the instructions, scrubbed.
     pub policy: ProjectPolicy,
+    /// The project's checks the user confirmed (D-085); none until they do.
+    pub checks: Vec<String>,
+    /// Asked right before the checks run: whether the user's confirmation still covers them.
+    /// The commands can stay the same while what they run changes (the agent rewrote the
+    /// `package.json` script behind `npm test` in the turn that just ended), and the harness
+    /// only finds that out after the turn, too late. `None`: no such check (tests, `--fake`).
+    pub checks_still_confirmed: Option<StillConfirmed>,
+    /// How much a loop of checks and fix turns may take (D-086).
+    pub check_budget: CheckBudget,
 }
 
 impl ControllerConfig {
@@ -170,6 +211,9 @@ impl ControllerConfig {
             wake_delay: DEFAULT_WAKE_DELAY,
             scrubber,
             policy: ProjectPolicy::default(),
+            checks: Vec::new(),
+            check_budget: CheckBudget::default(),
+            checks_still_confirmed: None,
         }
     }
 }
@@ -202,6 +246,8 @@ enum Opening {
     User(UserMessage),
     /// Jobs the agent was waiting on ended; these woke it.
     Wake(Vec<JobId>),
+    /// The project's checks failed after the last turn: the note for the agent (D-086).
+    Fix(String),
 }
 
 /// What the idle loop hands back.
@@ -260,6 +306,23 @@ pub struct Controller {
     newest: Option<CheckpointId>,
     /// The policy's section of the instructions, its prose scrubbed (#5).
     project_rules: String,
+    /// The approval mode, shared with [`Controller::run`] so a change reaches a running turn.
+    mode: Arc<std::sync::Mutex<ApprovalMode>>,
+    /// Whether a plan was approved and ran in this turn: anything after it asks (D-084).
+    plan_ran: bool,
+    /// Whether an action that changes files ran in this turn: what decides the checks when the
+    /// sandbox keeps no checkpoints (D-086).
+    files_changed: bool,
+    /// The checkpoint at the start of this turn: its diff to now decides the checks.
+    turn_start: Option<CheckpointId>,
+    /// The loop of checks and fix turns so far (D-086).
+    spend: checks::Spend,
+    /// Whether this turn is a fix turn.
+    fixing: bool,
+    /// The failing checks the last fix turn was for.
+    failing: Vec<String>,
+    /// Plans proposed so far in the session: each plan's steps get ids of their own.
+    plans: u64,
 }
 
 impl Controller {
@@ -288,6 +351,14 @@ impl Controller {
             notes: Vec::new(),
             newest: None,
             project_rules: String::new(),
+            mode: Arc::new(std::sync::Mutex::new(ApprovalMode::Ask)),
+            plan_ran: false,
+            files_changed: false,
+            turn_start: None,
+            spend: checks::Spend::default(),
+            fixing: false,
+            failing: Vec::new(),
+            plans: 0,
         }
     }
 
@@ -364,6 +435,9 @@ impl Controller {
                     }
                     self.emit(Event::Message { turn: turn.clone(), message: message.clone() });
                 }
+                Content::Plan { .. } => {
+                    self.emit(Event::Message { turn: turn.clone(), message: message.clone() });
+                }
                 Content::Action { request } => {
                     unanswered.push(request.clone());
                     self.emit(Event::ActionProposed { turn: turn.clone(), request: request.clone() });
@@ -412,6 +486,7 @@ impl Controller {
         let content = match message.content {
             Content::Text { text } => Content::Text { text: clean(&text) },
             Content::Summary { text } => Content::Summary { text: clean(&text) },
+            Content::Plan { plan } => Content::Plan { plan: self.checked(scrub_strings(&plan, &mut clean))? },
             Content::Action { request } => {
                 Content::Action { request: self.checked(scrub_strings(&request, &mut clean))? }
             }
@@ -455,6 +530,313 @@ impl Controller {
             changes.join("; ")
         );
         self.note(text).await;
+    }
+
+    /// The approval mode now.
+    fn mode(&self) -> ApprovalMode {
+        *self.mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_mode(&self, mode: ApprovalMode) {
+        *self.mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    }
+
+    /// A plan the agent proposed (D-084): checked before the user sees it, then approved,
+    /// changed or turned down by the user, then run step by step through the ordinary action
+    /// path, so each step is recorded, scrubbed and answered like any action.
+    async fn run_plan(&mut self, turn: &TurnId, proposed: Plan) -> Flow {
+        self.plans += 1;
+        let ids = format!("plan{}", self.plans);
+        let reasons = self.plan_problems(&ids, &proposed).await;
+        if !reasons.is_empty() {
+            // Back to the agent, never shown to the user.
+            let text = format!(
+                "Your plan wasn't shown to the user: it can't run as it is.\n- {}\nFix it and propose it again.",
+                reasons.join("\n- ")
+            );
+            self.notes.push(text);
+            self.emit(Event::PlanEnded { turn: turn.clone(), outcome: PlanOutcome::Invalid { reasons } });
+            return Flow::Continue;
+        }
+        self.emit(Event::PlanProposed { turn: turn.clone(), plan: proposed.clone() });
+        let verdict = match cancellable(&self.cancel, self.approvals.ask_plan(&proposed)).await {
+            Some(verdict) => verdict,
+            None => {
+                self.emit(Event::PlanEnded { turn: turn.clone(), outcome: PlanOutcome::Interrupted });
+                return Flow::Cancelled;
+            }
+        };
+        let approved = match verdict {
+            PlanVerdict::Approved(approved) => approved,
+            PlanVerdict::Rejected => {
+                self.notes.push("The user rejected your plan; nothing in it ran.".into());
+                self.give_notes(turn).await;
+                self.emit(Event::PlanEnded { turn: turn.clone(), outcome: PlanOutcome::Rejected });
+                return Flow::Finish;
+            }
+            PlanVerdict::Feedback(text) => {
+                self.emit(Event::PlanEnded { turn: turn.clone(), outcome: PlanOutcome::Feedback });
+                // The user's own words, so scrubbed and recorded like any message.
+                let text = format!("About your plan: {text}");
+                self.record_user(turn, UserMessage::from(text)).await;
+                return Flow::Continue;
+            }
+        };
+        // What the user approved may differ from what was shown only by removed steps and edited
+        // commands; an edited command is gated again.
+        let changes = match plan::approved_changes(&proposed, &approved) {
+            Ok(changes) => changes,
+            Err(why) => return self.plan_refused(turn, format!("the approved plan can't run: {why}")),
+        };
+        for step in &approved.steps {
+            let request = plan::request(&ids, step);
+            if let (Verdict::Deny(why), _) = policy::gate(&request, &self.config.policy, &self.config.workspace.root) {
+                return self.plan_refused(turn, format!("step `{}` as approved is refused: {why}", step.id()));
+            }
+        }
+        let note = changes.note();
+        if !note.is_empty() {
+            self.notes.push(note);
+            self.give_notes(turn).await;
+        }
+        // "Undo the plan" goes back to here, in one step.
+        let cancel = self.cancel.clone();
+        if cancellable(&cancel, self.checkpoint(turn, None)).await.is_none() {
+            self.emit(Event::PlanEnded { turn: turn.clone(), outcome: PlanOutcome::Interrupted });
+            return Flow::Cancelled;
+        }
+        self.plan_ran = true;
+        for step in &approved.steps {
+            if *self.cancel.borrow() {
+                self.emit(Event::PlanEnded { turn: turn.clone(), outcome: PlanOutcome::Interrupted });
+                return Flow::Cancelled;
+            }
+            self.emit(Event::PlanStepStarted { turn: turn.clone(), step: step.id().to_string() });
+            let request = plan::request(&ids, step);
+            self.propose(turn, &request).await;
+            let (flow, outcome) = self.run_action(turn, request, true).await;
+            match flow {
+                Flow::Continue => {}
+                Flow::Cancelled => {
+                    self.emit(Event::PlanEnded { turn: turn.clone(), outcome: PlanOutcome::Interrupted });
+                    return Flow::Cancelled;
+                }
+                Flow::Finish => {
+                    let why = "the sandbox failed".to_string();
+                    let outcome = PlanOutcome::Stopped { step: step.id().to_string(), why };
+                    self.emit(Event::PlanEnded { turn: turn.clone(), outcome });
+                    return Flow::Finish;
+                }
+            }
+            if let Some(why) = plan::stops(step, &outcome) {
+                self.notes.push(format!(
+                    "Your plan stopped at step {}: {why}. The steps after it didn't run. Read what changed and \
+                     propose a new plan.",
+                    step.id()
+                ));
+                let outcome = PlanOutcome::Stopped { step: step.id().to_string(), why };
+                self.emit(Event::PlanEnded { turn: turn.clone(), outcome });
+                return Flow::Continue;
+            }
+        }
+        self.notes.push("Your plan ran: every step as expected.".into());
+        self.emit(Event::PlanEnded { turn: turn.clone(), outcome: PlanOutcome::Finished });
+        Flow::Continue
+    }
+
+    /// Why `plan` can't be shown: its shape, a step the gate refuses, a patch whose file can't be
+    /// read or has changed since the agent read it.
+    async fn plan_problems(&self, ids: &str, plan: &Plan) -> Vec<String> {
+        let mut reasons = plan::shape(plan, self.max_steps());
+        for step in &plan.steps {
+            let request = plan::request(ids, step);
+            if let (Verdict::Deny(why), _) = policy::gate(&request, &self.config.policy, &self.config.workspace.root) {
+                reasons.push(format!("step `{}`: {why}", step.id()));
+                continue;
+            }
+            if let nixxa_contracts::PlanStep::Patch { path, expected_hash, .. } = step {
+                let id = ActionId::new(format!("{}-hash", request.id));
+                let read = SandboxAction::ReadFile { path: path.clone() };
+                match self.sandbox.execute(id, read).await.map(|observation| observation.outcome) {
+                    Ok(Outcome::File { hash, .. }) if hash == *expected_hash => {}
+                    Ok(Outcome::File { hash, .. }) => reasons.push(format!(
+                        "step `{}`: `{path}` has changed since you read it (its hash is now {hash}): read it again",
+                        step.id()
+                    )),
+                    Ok(other) => {
+                        reasons.push(format!("step `{}`: `{path}` can't be read: {}", step.id(), words(&other)))
+                    }
+                    Err(err) => reasons.push(format!("step `{}`: `{path}` can't be read: {err}", step.id())),
+                }
+            }
+        }
+        reasons
+    }
+
+    /// An approved plan that can't run as approved: nothing runs, and the user and the agent are
+    /// told.
+    fn plan_refused(&mut self, turn: &TurnId, why: String) -> Flow {
+        self.emit(Event::Error { turn: Some(turn.clone()), message: format!("the plan didn't run: {why}") });
+        self.notes.push(format!("Your plan didn't run: {why}."));
+        self.emit(Event::PlanEnded { turn: turn.clone(), outcome: PlanOutcome::Invalid { reasons: vec![why] } });
+        Flow::Continue
+    }
+
+    /// After a turn (D-086): when the project has confirmed checks and the turn changed files,
+    /// runs them; returns the note for a fix turn when they fail and the budget allows one.
+    async fn after_turn(&mut self, turn: &TurnId) -> Option<String> {
+        let fixing = std::mem::take(&mut self.fixing);
+        if self.config.checks.is_empty() || self.session.is_none() {
+            return None;
+        }
+        if !self.changed().await {
+            if fixing {
+                // The agent gave up, or found nothing to change.
+                let why = "the agent ended its fix turn without changing a file".to_string();
+                let failing = std::mem::take(&mut self.failing);
+                self.emit(Event::ChecksEnded {
+                    turn: turn.clone(),
+                    outcome: ChecksOutcome::StillFailing { failing, why },
+                });
+                self.spend = checks::Spend::default();
+            }
+            return None;
+        }
+        if let Some(still) = &self.config.checks_still_confirmed {
+            if !(still.0)(&self.config.checks) {
+                // Off until the user confirms them again; the harness finds the change after
+                // this turn and asks.
+                self.config.checks.clear();
+                self.spend = checks::Spend::default();
+                self.failing.clear();
+                self.emit(Event::Error {
+                    turn: Some(turn.clone()),
+                    message: "The checks didn't run: they, or the scripts they run, changed since you confirmed them. \
+                              Confirm them again in ctrl+p."
+                        .into(),
+                });
+                return None;
+            }
+        }
+        let now = std::time::Instant::now();
+        self.spend.started.get_or_insert(now);
+        let ran = self.run_checks(turn).await;
+        let failing = checks::failing(&ran);
+        if failing.is_empty() {
+            let commands: Vec<&str> = ran.iter().map(|check| check.command.as_str()).collect();
+            self.note(format!(
+                "Nixxa ran the project's checks after the changes, and all passed: {}.",
+                commands.join(", ")
+            ))
+            .await;
+            self.emit(Event::ChecksEnded { turn: turn.clone(), outcome: ChecksOutcome::Green });
+            self.spend = checks::Spend::default();
+            self.failing.clear();
+            return None;
+        }
+        let failures = checks::failures(&ran);
+        if let Some(why) = self.spend.spent(&self.config.check_budget, now) {
+            self.note(format!(
+                "Nixxa ran the project's checks after the changes, and some still fail:{failures}\n\nNo fix turn \
+                 follows: {why}."
+            ))
+            .await;
+            self.emit(Event::ChecksEnded { turn: turn.clone(), outcome: ChecksOutcome::StillFailing { failing, why } });
+            self.spend = checks::Spend::default();
+            self.failing.clear();
+            return None;
+        }
+        self.spend.fix_turns += 1;
+        let (n, max) = (self.spend.fix_turns, self.config.check_budget.fix_turns);
+        self.emit(Event::ChecksEnded {
+            turn: turn.clone(),
+            outcome: ChecksOutcome::Fixing { failing: failing.clone(), left: max - n + 1 },
+        });
+        self.failing = failing;
+        Some(format!(
+            "Nixxa ran the project's checks after the changes, and these failed:{failures}\n\nFix them; the checks \
+             run again after your changes. This is fix turn {n} of at most {max}. If you can't fix them, say why and \
+             stop without changing files."
+        ))
+    }
+
+    /// Whether this turn changed files: its start checkpoint's diff to now, or, without
+    /// checkpoints, whether an action that changes files ran (D-086).
+    async fn changed(&self) -> bool {
+        match &self.turn_start {
+            Some(start) => match self.sandbox.diff(start, None).await {
+                Ok(diff) => !diff.is_empty(),
+                Err(_) => self.files_changed,
+            },
+            None => self.files_changed,
+        }
+    }
+
+    /// Runs the confirmed checks, each through the gate (D-085): a refused one doesn't run, one
+    /// the policy asks about asks, the rest run without asking because the user confirmed them.
+    async fn run_checks(&mut self, turn: &TurnId) -> Vec<checks::Ran> {
+        let mut ran = Vec::new();
+        for (n, command) in self.config.checks.clone().into_iter().enumerate() {
+            let action =
+                SandboxAction::Exec { command: command.clone(), cwd: None, timeout_ms: None, background: false };
+            let request = ActionRequest {
+                id: ActionId::new(format!("check-{turn}-{}", n + 1)),
+                action: Action::Sandbox { action: action.clone() },
+                reason: Some("one of the project's checks".into()),
+            };
+            let refused = match policy::gate(&request, &self.config.policy, &self.config.workspace.root) {
+                (Verdict::Deny(why), _) => Some(why),
+                (Verdict::Ask(reason), Asking::Always) => {
+                    self.emit(Event::ApprovalNeeded {
+                        turn: turn.clone(),
+                        request: request.clone(),
+                        reason: reason.clone(),
+                    });
+                    match self.approvals.ask(&request, &reason, Asking::Always).await {
+                        Verdict::Allow => None,
+                        Verdict::Deny(why) | Verdict::Ask(why) => Some(why),
+                    }
+                }
+                _ => None,
+            };
+            let started = std::time::Instant::now();
+            let source = RedactionSource::CheckOutput { command: command.clone() };
+            let (exit_code, output) = match refused {
+                Some(why) => (None, format!("not run: {why}")),
+                None => match self.sandbox.execute(request.id.clone(), action).await {
+                    Ok(observation) => match observation.outcome {
+                        Outcome::Exec { exit_code, stdout, stderr } => {
+                            let both = [stdout, stderr].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>();
+                            (exit_code, self.scrubbed(Some(turn), &both.join("\n"), &source))
+                        }
+                        other => (None, self.scrubbed(Some(turn), &words(&other), &source)),
+                    },
+                    Err(err) => (None, format!("it couldn't run: {err}")),
+                },
+            };
+            let output = checks::cut(&output);
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.emit(Event::CheckRun {
+                turn: turn.clone(),
+                command: command.clone(),
+                exit_code,
+                duration_ms,
+                output: output.clone(),
+            });
+            ran.push(checks::Ran { command, exit_code, output, passed: exit_code == Some(0) });
+        }
+        ran
+    }
+
+    /// The user wrote before a fix turn started: none starts, and the agent gets the failures
+    /// before the user's message (D-086).
+    async fn fix_cancelled(&mut self, note: String) {
+        let turn = TurnId::new(format!("note-{}", self.next_turn));
+        let failing = std::mem::take(&mut self.failing);
+        self.note(format!("{note}\n\n(No fix turn started: the user wrote first.)")).await;
+        let why = "you wrote before the fix turn started".to_string();
+        self.emit(Event::ChecksEnded { turn, outcome: ChecksOutcome::StillFailing { failing, why } });
+        self.spend = checks::Spend::default();
     }
 
     /// The most steps a turn may take: the controller's cap, or the policy's if lower.
@@ -509,34 +891,63 @@ impl Controller {
         let mut shutting_down = false;
         // Turns started for ended jobs since the user last wrote.
         let mut wakes = 0u32;
+        // A fix turn waiting to start after failed checks (D-086).
+        let mut fix: Option<String> = None;
         while !shutting_down {
-            let next = match queued.pop_front() {
-                Some(command) => Next::Command(command),
-                None => self.idle(&mut commands, &mut sandbox, wakes).await,
-            };
-            let opening = match next {
-                Next::Command(Command::UserMessage(message)) => {
-                    jobs::lock(&self.jobs).user_spoke();
-                    wakes = 0;
-                    Opening::User(message)
+            // A message the user sent meanwhile goes first, and cancels the fix turn.
+            if fix.is_some() {
+                while let Ok(command) = commands.try_recv() {
+                    queued.push_back(command);
                 }
-                Next::Command(Command::Note(text)) => {
-                    self.note(text).await;
-                    continue;
+                if queued.iter().any(|command| matches!(command, Command::UserMessage(_))) {
+                    if let Some(note) = fix.take() {
+                        self.fix_cancelled(note).await;
+                    }
                 }
-                Next::Command(Command::Undo { to, seen }) => {
-                    self.undo(to, seen).await;
-                    continue;
-                }
-                Next::Command(Command::Policy(policy)) => {
-                    self.set_policy(*policy).await;
-                    continue;
-                }
-                Next::Command(Command::Interrupt) => continue,
-                Next::Command(Command::Shutdown) => break,
-                Next::Wake => {
-                    wakes += 1;
-                    Opening::Wake(jobs::lock(&self.jobs).waking())
+            }
+            let opening = if let Some(note) = fix.take() {
+                // A fix turn starts without the user, like a wake-up: it counts toward the same cap.
+                wakes += 1;
+                Opening::Fix(note)
+            } else {
+                let next = match queued.pop_front() {
+                    Some(command) => Next::Command(command),
+                    None => self.idle(&mut commands, &mut sandbox, wakes).await,
+                };
+                match next {
+                    Next::Command(Command::UserMessage(message)) => {
+                        jobs::lock(&self.jobs).user_spoke();
+                        wakes = 0;
+                        // The user leads again: a new loop of checks starts from scratch.
+                        self.spend = checks::Spend::default();
+                        Opening::User(message)
+                    }
+                    Next::Command(Command::Note(text)) => {
+                        self.note(text).await;
+                        continue;
+                    }
+                    Next::Command(Command::Undo { to, seen }) => {
+                        self.undo(to, seen).await;
+                        continue;
+                    }
+                    Next::Command(Command::Policy(policy)) => {
+                        self.set_policy(*policy).await;
+                        continue;
+                    }
+                    Next::Command(Command::Mode(mode)) => {
+                        self.set_mode(mode);
+                        continue;
+                    }
+                    Next::Command(Command::Checks(checks)) => {
+                        self.config.checks = checks;
+                        continue;
+                    }
+                    Next::Command(Command::Interrupt) => continue,
+                    Next::Command(Command::Shutdown) => break,
+                    Next::Wake => {
+                        wakes += 1;
+                        Opening::Wake(jobs::lock(&self.jobs).waking())
+                    }
                 }
             };
             if self.session.is_none() {
@@ -547,6 +958,7 @@ impl Controller {
             self.next_turn += 1;
             cancel_tx.send_replace(false);
             let (watch, sink, scrubber) = (self.jobs.clone(), self.events.clone(), self.config.scrubber.clone());
+            let mode = self.mode.clone();
             {
                 let turn_future = self.run_turn(opening, &turn);
                 tokio::pin!(turn_future);
@@ -555,11 +967,16 @@ impl Controller {
                     tokio::select! {
                         () = &mut turn_future => break,
                         command = commands.recv(), if listening => match command {
+                            // From the running turn's next step.
+                            Some(Command::Mode(new)) => {
+                                *mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = new;
+                            }
                             Some(
                                 command @ (Command::UserMessage(_)
                                 | Command::Note(_)
                                 | Command::Undo { .. }
-                                | Command::Policy(_)),
+                                | Command::Policy(_)
+                                | Command::Checks(_)),
                             ) => {
                                 queued.push_back(command)
                             }
@@ -576,7 +993,10 @@ impl Controller {
                     }
                 }
             }
-            self.emit(Event::TurnDone { turn });
+            self.emit(Event::TurnDone { turn: turn.clone() });
+            if !shutting_down {
+                fix = self.after_turn(&turn).await;
+            }
         }
         if let Some(session) = self.session.take() {
             self.emit(Event::SessionEnded { session: session.id });
@@ -595,12 +1015,23 @@ impl Controller {
         let mut wake_at: Option<tokio::time::Instant> = None;
         loop {
             let due = jobs::lock(&self.jobs).wake_due();
-            if due && wakes < self.config.max_wakes {
+            // Planning is the user's to start: a job's end never starts a planning turn (D-084).
+            let planning = self.mode() == ApprovalMode::Plan;
+            if due && !planning && wakes < self.config.max_wakes {
                 // Wait a moment for others ending close behind: one turn for all of them.
                 wake_at.get_or_insert_with(|| tokio::time::Instant::now() + self.config.wake_delay);
             } else {
-                let capped = due.then_some(self.config.max_wakes);
-                self.give_ended(None, capped).await;
+                let why = due.then(|| {
+                    if planning {
+                        "No turn was started for this: in plan mode the user starts every turn.".to_string()
+                    } else {
+                        format!(
+                            "No turn was started for this: {} already were in a row without a message from the user.",
+                            self.config.max_wakes
+                        )
+                    }
+                });
+                self.give_ended(None, why).await;
             }
             let timer = async {
                 match wake_at {
@@ -617,18 +1048,17 @@ impl Controller {
     }
 
     /// Gives the agent the job ends it hasn't been told about, as one system message: within a
-    /// turn at a step, or between turns (`turn` is `None`). `capped` says no turn was started
-    /// for them because this many already were in a row.
-    async fn give_ended(&mut self, turn: Option<&TurnId>, capped: Option<u32>) {
+    /// turn at a step, or between turns (`turn` is `None`). `unwoken` says why no turn was
+    /// started for them.
+    async fn give_ended(&mut self, turn: Option<&TurnId>, unwoken: Option<String>) {
         let ended = jobs::lock(&self.jobs).take_ended();
         if ended.is_empty() {
             return;
         }
         let mut text = ended.iter().map(|ended| ended.note.as_str()).collect::<Vec<_>>().join("\n");
-        if let Some(cap) = capped {
-            text.push_str(&format!(
-                "\nNo turn was started for this: {cap} already were in a row without a message from the user."
-            ));
+        if let Some(why) = unwoken {
+            text.push('\n');
+            text.push_str(&why);
         }
         let turn = turn.cloned().unwrap_or_else(|| TurnId::new(format!("note-{}", self.next_turn)));
         let message = Message::text(Role::System, text, self.now());
@@ -738,6 +1168,10 @@ impl Controller {
     /// system message saying so (recorded, so a resumed session reads naturally); the job notes
     /// follow at its first step.
     async fn run_turn(&mut self, opening: Opening, turn: &TurnId) {
+        self.files_changed = false;
+        self.plan_ran = false;
+        self.fixing = matches!(opening, Opening::Fix(_));
+        self.turn_start = None;
         match opening {
             Opening::User(message) => {
                 self.emit(Event::TurnStarted { turn: turn.clone() });
@@ -749,13 +1183,21 @@ impl Controller {
                 let message = Message::text(Role::System, WAKE, self.now());
                 self.record_message(turn, message, true).await;
             }
+            Opening::Fix(note) => {
+                self.emit(Event::TurnStarted { turn: turn.clone() });
+                let message = Message::text(Role::System, note, self.now());
+                self.record_message(turn, message, true).await;
+            }
         }
-        // "Undo this turn" goes back to here.
+        // "Undo this turn" goes back to here, and the checks compare against it.
         let cancel = self.cancel.clone();
-        if cancellable(&cancel, self.checkpoint(turn, None)).await.is_none() {
-            let message = Message::text(Role::System, INTERRUPTED, self.now());
-            self.record_message(turn, message, true).await;
-            return;
+        match cancellable(&cancel, self.checkpoint(turn, None)).await {
+            Some(start) => self.turn_start = start,
+            None => {
+                let message = Message::text(Role::System, INTERRUPTED, self.now());
+                self.record_message(turn, message, true).await;
+                return;
+            }
         }
         for _ in 0..self.max_steps() {
             match self.step(turn).await {
@@ -794,6 +1236,7 @@ impl Controller {
             }
         };
         let mut pending: VecDeque<ActionRequest> = VecDeque::new();
+        let mut proposed: Option<Plan> = None;
         let mut done = false;
         let mut saw_intent = false;
         loop {
@@ -805,6 +1248,9 @@ impl Controller {
             match item {
                 // Usage is always reported, even after the turn has finished, so it is never lost.
                 Ok(BrainEvent::Usage { usage }) => {
+                    if self.fixing {
+                        self.spend.tokens += usage.input_tokens + usage.output_tokens;
+                    }
                     self.emit(Event::Usage { account: self.config.account.clone(), usage });
                 }
                 Ok(_) if done => {}
@@ -834,6 +1280,22 @@ impl Controller {
                             self.store_message(turn, &message).await;
                             done = true;
                         }
+                        // One plan a step, and only while planning: the brain offers it only
+                        // then, but the mode can change while the model answers.
+                        Intent::Plan { plan } if proposed.is_none() && self.mode() == ApprovalMode::Plan => {
+                            let content = Content::Plan { plan: plan.clone() };
+                            let message = Message { role: Role::Agent, content, at: self.now() };
+                            self.record_message(turn, message, false).await;
+                            proposed = Some(plan);
+                        }
+                        Intent::Plan { .. } => self.notes.push(PLAN_IGNORED.into()),
+                        // The agent can fix it: told why, at its next step (D-084).
+                        Intent::InvalidPlan { why } if self.mode() == ApprovalMode::Plan => {
+                            self.notes.push(format!("Your plan couldn't be read: {why}. Fix it and propose it again."));
+                            let outcome = PlanOutcome::Invalid { reasons: vec![why] };
+                            self.emit(Event::PlanEnded { turn: turn.clone(), outcome });
+                        }
+                        Intent::InvalidPlan { .. } => self.notes.push(PLAN_IGNORED.into()),
                     }
                 }
                 Err(err) => {
@@ -849,6 +1311,12 @@ impl Controller {
                 message: "the brain ended its step without an intent".into(),
             });
             return Flow::Finish;
+        }
+        // A plan stands for the whole step: actions proposed beside it don't run (the model can't
+        // have seen their results), and each gets a result saying so.
+        if let Some(plan) = proposed {
+            self.close_unrun(turn, pending, BESIDE_A_PLAN).await;
+            return self.run_plan(turn, plan).await;
         }
         while let Some(request) = pending.pop_front() {
             match self.act(turn, request).await {
@@ -887,7 +1355,21 @@ impl Controller {
     /// interrupt while asking or running still closes the action with an observation, so the
     /// history never holds a proposal without its result.
     async fn act(&mut self, turn: &TurnId, request: ActionRequest) -> Flow {
+        self.run_action(turn, request, false).await.0
+    }
+
+    /// [`Self::act`], and the action's outcome. `approved`: a step of a plan the user approved
+    /// as a whole (D-084), so nothing asks; the gate's refusals still stand.
+    async fn run_action(&mut self, turn: &TurnId, request: ActionRequest, approved: bool) -> (Flow, Outcome) {
         let (verdict, asking) = policy::gate(&request, &self.config.policy, &self.config.workspace.root);
+        let (verdict, asking) = if approved {
+            match verdict {
+                Verdict::Ask(_) => (Verdict::Allow, asking),
+                verdict => (verdict, asking),
+            }
+        } else {
+            self.mode_rule(&request, verdict, asking).await
+        };
         let verdict = match verdict {
             Verdict::Ask(reason) => {
                 self.emit(Event::ApprovalNeeded {
@@ -901,8 +1383,9 @@ impl Controller {
                     Some(Verdict::Deny(reason) | Verdict::Ask(reason)) => Verdict::Deny(reason),
                     None => {
                         let observation = Observation::denied(request.id.clone(), INTERRUPTED);
+                        let outcome = observation.outcome.clone();
                         self.finish_action(turn, request, Verdict::Deny(INTERRUPTED.into()), observation, None).await;
-                        return Flow::Cancelled;
+                        return (Flow::Cancelled, outcome);
                     }
                 }
             }
@@ -914,14 +1397,16 @@ impl Controller {
         if verdict == Verdict::Allow {
             if let Action::Sandbox { action } = &request.action {
                 if action.changes_files() {
+                    self.files_changed = true;
                     let cancel = self.cancel.clone();
                     match cancellable(&cancel, self.checkpoint(turn, Some(&request))).await {
                         Some(taken) => checkpoint = taken,
                         None => {
                             let observation = Observation::denied(request.id.clone(), INTERRUPTED);
+                            let outcome = observation.outcome.clone();
                             let verdict = Verdict::Deny(INTERRUPTED.into());
                             self.finish_action(turn, request, verdict, observation, None).await;
-                            return Flow::Cancelled;
+                            return (Flow::Cancelled, outcome);
                         }
                     }
                 }
@@ -953,8 +1438,30 @@ impl Controller {
                 (Observation::denied(request.id.clone(), reason.clone()), Flow::Continue)
             }
         };
+        let outcome = observation.outcome.clone();
         self.finish_action(turn, request, verdict, observation, checkpoint).await;
-        flow
+        (flow, outcome)
+    }
+
+    /// The approval mode's say on an action the gate would ask about (D-083, D-084). While
+    /// planning, reading needs no approval and anything else is refused, to be put in a plan; once
+    /// a plan has run in this turn, anything else asks, even in Auto.
+    async fn mode_rule(&self, request: &ActionRequest, verdict: Verdict, asking: Asking) -> (Verdict, Asking) {
+        if matches!(verdict, Verdict::Deny(_) | Verdict::Allow) {
+            return (verdict, asking);
+        }
+        let planning = self.mode() == ApprovalMode::Plan;
+        let reads = planning && plan::reads_only(&request.action, &self.knowledge.tools().await);
+        match verdict {
+            // A read the policy asks about (D-076, `ask_read`) still asks.
+            Verdict::Ask(_) if reads && asking == Asking::ByMode => (Verdict::Allow, asking),
+            Verdict::Ask(reason) if self.plan_ran => (
+                Verdict::Ask(format!("{reason} (asked even in Auto: it isn't part of the plan approved in this turn)")),
+                Asking::Always,
+            ),
+            _ if planning && !reads => (Verdict::Deny(plan::PLAN_IT.into()), Asking::ByMode),
+            verdict => (verdict, asking),
+        }
     }
 
     /// Watches a background job the agent just started (D-068); if it has already ended, its
@@ -1149,6 +1656,10 @@ impl Controller {
         let content = match &message.content {
             Content::Text { text } => Content::Text { text: scrubber.scrub(text).text },
             Content::Summary { text } => Content::Summary { text: scrubber.scrub(text).text },
+            Content::Plan { plan } => {
+                let plan = scrub_strings(plan, |text| scrubber.scrub(text).text);
+                Content::Plan { plan: self.checked(plan)? }
+            }
             Content::Action { request } => Content::Action { request: self.request_for_record(request)? },
             Content::Observation { observation } => {
                 let observation = scrub_strings(observation, |text| scrubber.scrub(text).text);
@@ -1180,7 +1691,14 @@ impl Controller {
 
     /// Everything the brain needs for one think step.
     async fn build_context(&self) -> Context {
-        let knowledge_tools = self.knowledge.tools().await;
+        let mut knowledge_tools = self.knowledge.tools().await;
+        let mut sandbox_actions = self.sandbox.capabilities().actions;
+        // While planning, only what reads is offered, and a way to propose the plan (D-083).
+        let planning = self.mode() == ApprovalMode::Plan;
+        if planning {
+            sandbox_actions.retain(|kind| plan::READ_ONLY.contains(kind));
+            knowledge_tools.retain(|tool| !tool.mutating);
+        }
         let (session, primer, messages) = match &self.session {
             Some(s) => (s.id.clone(), s.primer.clone(), s.conversation.clone()),
             None => (SessionId::new(""), Primer::default(), Vec::new()),
@@ -1201,8 +1719,9 @@ impl Controller {
             .join("\n\n"),
             primer,
             messages,
-            sandbox_actions: self.sandbox.capabilities().actions,
+            sandbox_actions,
             knowledge_tools,
+            planning,
             limits: Limits::default(),
         }
     }
@@ -1301,6 +1820,16 @@ fn observation_source(request: &ActionRequest) -> RedactionSource {
             RedactionSource::Knowledge { source: source.clone() }
         }
         Action::Sandbox { .. } => RedactionSource::ActionResult { action },
+    }
+}
+
+/// An outcome that isn't the one expected, in a few words.
+fn words(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Failed { message } => message.clone(),
+        Outcome::Denied { reason } => format!("refused: {reason}"),
+        Outcome::Exec { exit_code, .. } => format!("it exited with {exit_code:?}"),
+        _ => "an unexpected result".into(),
     }
 }
 

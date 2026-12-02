@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use nixxa_contracts::RedactionSource;
 use nixxa_contracts::{
-    AccountRef, ActionRequest, ApprovalMode, BrainInfo, Content, Event, Observation, Outcome, Role,
-    SandboxCapabilities, SessionId, SourceInfo, Verdict,
+    AccountRef, Action, ActionRequest, ApprovalMode, BrainInfo, ChecksOutcome, Content, Event, Observation, Outcome,
+    PlanOutcome, Role, SandboxAction, SandboxCapabilities, SessionId, SourceInfo, Verdict,
 };
 use nixxa_controller::scrub::{Found, Scrubber};
 use nixxa_controller::{Command, UserMessage};
 
-use crate::ports::{AutoApprove, PendingApproval};
+use crate::plan_view::PlanView;
+use crate::ports::{AutoApprove, PendingApproval, PendingPlanApproval};
 use nixxa_accounts::methods::openrouter::KEYS_PAGE;
 use nixxa_brain::ModelInfo;
 use nixxa_contracts::{AccountInfo, AuthMethod, NetworkAccess, NetworkPolicy, SandboxEvent, Secret};
@@ -108,6 +109,26 @@ pub(crate) enum Happening {
     /// A secret was replaced before it reached the agent, or sent as it is at the user's choice
     /// (D-077).
     Redacted { kind: String, from: String, placeholder: String, sent: bool },
+    /// The agent proposed a plan; its steps follow as actions (D-087).
+    Plan { summary: String, steps: usize },
+    /// A plan ended.
+    PlanEnded { what: String, how: String, ok: bool },
+    /// A run of the project's checks ended (D-086).
+    Checks { text: String, ok: bool },
+}
+
+/// How a plan ended, in words for the activity pane: what happened, and a short word for it.
+fn plan_words(outcome: &PlanOutcome) -> (String, String) {
+    match outcome {
+        PlanOutcome::Finished => ("every step ran as expected".into(), "done".into()),
+        PlanOutcome::Stopped { step, why } => (format!("stopped at {step}: {why}"), "stopped".into()),
+        PlanOutcome::Invalid { reasons } => {
+            (format!("sent back to the agent: {}", reasons.join("; ")), "invalid".into())
+        }
+        PlanOutcome::Rejected => ("you rejected it".into(), "rejected".into()),
+        PlanOutcome::Feedback => ("you asked for another plan".into(), "feedback".into()),
+        PlanOutcome::Interrupted => ("interrupted".into(), "stopped".into()),
+    }
 }
 
 /// Where a redacted secret was, in words.
@@ -126,6 +147,7 @@ fn redaction_from(source: &RedactionSource) -> String {
         RedactionSource::Notice => "a note from Nixxa".into(),
         RedactionSource::ResumedHistory => "the resumed session's history".into(),
         RedactionSource::ProjectRules { file } => format!("the project rules in `{file}`"),
+        RedactionSource::CheckOutput { command } => format!("the output of the check `{command}`"),
     }
 }
 
@@ -185,6 +207,8 @@ pub(crate) enum Effect {
     UndoDiff(nixxa_contracts::CheckpointId),
     /// Read the policy files again, to see whether they changed (#5).
     ReadPolicy,
+    /// Keep the user's confirmation of the project's checks, and send them to the session.
+    ConfirmChecks,
     /// Put the policy change the user accepted in force: tell the controller and, when the
     /// protected paths changed (`remount`), the sandbox.
     AcceptPolicy {
@@ -223,6 +247,12 @@ pub(crate) struct App {
     pub(crate) input: String,
     pub(crate) focus: Focus,
     approvals: VecDeque<PendingApproval>,
+    /// A plan waiting for the user (plan mode, #2), and its view.
+    pub(crate) plan: Option<(PendingPlanApproval, PlanView)>,
+    /// The project's checks (D-085): found, and whether the user confirmed them.
+    pub(crate) checks: Option<(crate::checks::Checks, bool)>,
+    /// The checks loop, for the status bar: `checks: green`, `checks: fixing (3 left)`…
+    pub(crate) checks_status: Option<(String, bool)>,
     pub(crate) busy: bool,
     pub(crate) notice: Option<String>,
     pub(crate) ended: bool,
@@ -290,6 +320,9 @@ impl App {
             input: String::new(),
             focus: Focus::Input,
             approvals: VecDeque::new(),
+            plan: None,
+            checks: None,
+            checks_status: None,
             busy: false,
             notice: None,
             ended: false,
@@ -346,31 +379,44 @@ impl App {
         self.confirm_auto_until.is_some_and(|until| now < until)
     }
 
-    /// Shift-tab: Ask ↔ Auto. In This directory, switching to Auto takes a second press within
-    /// [`CONFIRM_AUTO_WINDOW`]. Switching to Auto also approves any prompt already open.
+    /// Shift-tab: Ask → Plan → Auto → Ask. In This directory, switching to Auto takes a second
+    /// press within [`CONFIRM_AUTO_WINDOW`]. Switching to Auto also approves any prompt already
+    /// open. LOCKED (Stage 14) is a mode the user can't leave this way.
     pub(crate) fn toggle_mode(&mut self, now: Instant) {
-        if self.mode == ApprovalMode::Auto {
-            self.set_auto(false);
-            self.notice = Some("Ask mode: every action asks first.".into());
-            return;
-        }
-        if self.here && !self.confirming_auto(now) {
-            self.confirm_auto_until = Some(now + CONFIRM_AUTO_WINDOW);
-            self.notice = Some("Auto in your real files, without isolation? Press shift-tab again to confirm.".into());
-            return;
-        }
-        self.set_auto(true);
-        self.notice = Some("Auto mode: actions run without asking. shift-tab goes back to Ask.".into());
-        while let Some(prompt) = self.approvals.pop_front() {
-            let id = prompt.request.id.clone();
-            prompt.answer(Verdict::Allow);
-            self.auto_approved(&id);
+        match self.mode {
+            ApprovalMode::Ask => {
+                self.set_mode(ApprovalMode::Plan);
+                self.notice = Some(
+                    "Plan mode: the agent only reads, then proposes one plan for you to approve. shift-tab: Auto."
+                        .into(),
+                );
+            }
+            ApprovalMode::Plan => {
+                if self.here && !self.confirming_auto(now) {
+                    self.confirm_auto_until = Some(now + CONFIRM_AUTO_WINDOW);
+                    self.notice =
+                        Some("Auto in your real files, without isolation? Press shift-tab again to confirm.".into());
+                    return;
+                }
+                self.set_mode(ApprovalMode::Auto);
+                self.notice = Some("Auto mode: actions run without asking. shift-tab goes back to Ask.".into());
+                while let Some(prompt) = self.approvals.pop_front() {
+                    let id = prompt.request.id.clone();
+                    prompt.answer(Verdict::Allow);
+                    self.auto_approved(&id);
+                }
+            }
+            ApprovalMode::Auto => {
+                self.set_mode(ApprovalMode::Ask);
+                self.notice = Some("Ask mode: every action asks first.".into());
+            }
+            ApprovalMode::Locked => self.notice = Some("LOCKED can't be changed here.".into()),
         }
     }
 
-    fn set_auto(&mut self, on: bool) {
-        self.mode = if on { ApprovalMode::Auto } else { ApprovalMode::Ask };
-        self.auto.set(on);
+    fn set_mode(&mut self, mode: ApprovalMode) {
+        self.mode = mode;
+        self.auto.set(mode == ApprovalMode::Auto);
         self.confirm_auto_until = None;
     }
 
@@ -535,6 +581,63 @@ impl App {
         self.approvals.front()
     }
 
+    /// A plan waits for the user: the plan view opens.
+    pub(crate) fn ask_plan(&mut self, prompt: PendingPlanApproval) {
+        let view = PlanView::new(prompt.plan.clone());
+        self.plan = Some((prompt, view));
+    }
+
+    /// The checks found for this project, and whether the user confirmed them (D-085). Said once
+    /// when found, again when they change.
+    pub(crate) fn checks_found(&mut self, found: Option<crate::checks::Checks>, confirmed: bool) -> Vec<Effect> {
+        let before = self.checks.as_ref().map(|(checks, ok)| (checks.fingerprint.clone(), *ok));
+        let now = found.as_ref().map(|checks| (checks.fingerprint.clone(), confirmed));
+        if before == now {
+            return Vec::new();
+        }
+        let was_known = self.checks.is_some();
+        self.checks = found.clone().map(|checks| (checks, confirmed));
+        let Some(checks) = found else {
+            return if was_known { vec![Effect::Send(Command::Checks(Vec::new()))] } else { Vec::new() };
+        };
+        let list = checks.commands.join(", ");
+        if confirmed {
+            self.note(format!(
+                "The project's checks ({list}, from {}) run after every turn that changes files.",
+                checks.from
+            ));
+            return vec![Effect::Send(Command::Checks(checks.commands))];
+        }
+        let real = if self.here { " In This directory they run on your real machine." } else { "" };
+        let changed = if was_known { "The project's checks changed" } else { "This project has checks" };
+        self.note(format!(
+            "{changed}: {list} (from {}). They would run after every turn that changes files, without asking each \
+             time, so they run only once you confirm them: ctrl+p, then c.{real}",
+            checks.from
+        ));
+        vec![Effect::Send(Command::Checks(Vec::new()))]
+    }
+
+    /// The user confirmed the checks, and the confirmation was kept (or not).
+    pub(crate) fn checks_confirmed(&mut self, result: Result<(), String>) -> Vec<Effect> {
+        let Some((checks, confirmed)) = self.checks.as_mut() else { return Vec::new() };
+        match result {
+            Ok(()) => {
+                *confirmed = true;
+                let commands = checks.commands.clone();
+                self.note(format!(
+                    "Checks confirmed: {} run after every turn that changes files.",
+                    commands.join(", ")
+                ));
+                vec![Effect::Send(Command::Checks(commands))]
+            }
+            Err(why) => {
+                self.note(format!("The checks couldn't be confirmed ({why}): they don't run."));
+                Vec::new()
+            }
+        }
+    }
+
     /// The stored sessions arrived for the session list.
     pub(crate) fn sessions_listed(&mut self, result: Result<Vec<nixxa_contracts::SessionInfo>, String>) {
         if let Some(list) = self.sessions.as_mut() {
@@ -608,6 +711,11 @@ impl App {
                 self.scroll_back = 0;
             }
             Event::TextDelta { text, .. } => self.streaming.get_or_insert_with(String::new).push_str(&text),
+            // A stored plan, shown when a session is resumed (a live one comes as PlanProposed).
+            Event::Message { message: nixxa_contracts::Message { content: Content::Plan { plan }, .. }, .. } => {
+                let steps = plan.steps.len();
+                self.happenings.push((self.activity.len(), Happening::Plan { summary: plan.summary, steps }));
+            }
             Event::Message { message, .. } => {
                 let Content::Text { text } = message.content else { return };
                 let speaker = match message.role {
@@ -715,6 +823,52 @@ impl App {
                 self.happenings.push((self.activity.len(), Happening::Redacted { kind, from, placeholder, sent }));
             }
             Event::SessionEnded { .. } => self.ended = true,
+            Event::PlanProposed { plan, .. } => {
+                let steps = plan.steps.len();
+                self.happenings.push((self.activity.len(), Happening::Plan { summary: plan.summary, steps }));
+            }
+            Event::PlanStepStarted { .. } => {}
+            Event::PlanEnded { outcome, .. } => {
+                let ok = matches!(outcome, PlanOutcome::Finished);
+                let (what, how) = plan_words(&outcome);
+                self.happenings.push((self.activity.len(), Happening::PlanEnded { what, how, ok }));
+                if !matches!(outcome, PlanOutcome::Invalid { .. } | PlanOutcome::Feedback) {
+                    self.finished(Finished::Plan { finished: ok });
+                }
+            }
+            Event::CheckRun { turn, command, exit_code, duration_ms, output } => {
+                let request = ActionRequest {
+                    id: nixxa_contracts::ActionId::new(format!("check-{turn}-{}", self.activity.len())),
+                    action: Action::Sandbox {
+                        action: SandboxAction::Exec { command, cwd: None, timeout_ms: None, background: false },
+                    },
+                    reason: Some("one of the project's checks".into()),
+                };
+                let outcome = Outcome::Exec { exit_code, stdout: output, stderr: String::new() };
+                let mut observation = Observation::new(request.id.clone(), outcome);
+                observation.duration_ms = duration_ms;
+                let state = if exit_code == Some(0) { ActivityState::Done } else { ActivityState::Failed };
+                self.activity.push(Activity { request, state, observation: Some(observation), auto_approved: false });
+                self.checks_status = Some(("checks: running".into(), true));
+            }
+            Event::ChecksEnded { outcome, .. } => {
+                let (status, ok, text) = match &outcome {
+                    ChecksOutcome::Green => ("checks: green".to_string(), true, "the checks pass".to_string()),
+                    ChecksOutcome::Fixing { failing, left } => (
+                        format!("checks: fixing ({left} left)"),
+                        false,
+                        format!("{} failing: the agent gets a turn to fix them", failing.len()),
+                    ),
+                    ChecksOutcome::StillFailing { failing, why } => {
+                        ("checks: failing".to_string(), false, format!("{} still failing: {why}", failing.len()))
+                    }
+                };
+                self.happenings.push((self.activity.len(), Happening::Checks { text, ok }));
+                if !matches!(outcome, ChecksOutcome::Fixing { .. }) {
+                    self.finished(Finished::Checks { green: ok });
+                }
+                self.checks_status = Some((status, ok));
+            }
         }
     }
 
@@ -869,9 +1023,18 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t') {
             return self.toggle_terminal();
         }
+        if let Some((_, view)) = self.plan.as_mut() {
+            if let Some(verdict) = view.key(key) {
+                if let Some((prompt, _)) = self.plan.take() {
+                    prompt.answer(verdict);
+                }
+            }
+            return Vec::new();
+        }
         if self.approval().is_some() {
             if key.code == KeyCode::BackTab {
                 self.toggle_mode(Instant::now());
+                return vec![Effect::Send(nixxa_controller::Command::Mode(self.mode))];
             } else {
                 self.answer_approval(key.code);
             }
@@ -893,7 +1056,10 @@ impl App {
                     self.terminal.typing = false;
                 }
             }
-            KeyCode::BackTab => self.toggle_mode(Instant::now()),
+            KeyCode::BackTab => {
+                self.toggle_mode(Instant::now());
+                return vec![Effect::Send(nixxa_controller::Command::Mode(self.mode))];
+            }
             _ => match self.focus {
                 Focus::Input => return self.edit_input(key),
                 Focus::Conversation => self.scroll_conversation(key.code),
@@ -935,6 +1101,10 @@ impl App {
     }
 
     fn policy_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        // `c`: confirm the project's checks (D-085).
+        if key.code == KeyCode::Char('c') && self.checks.as_ref().is_some_and(|(_, confirmed)| !confirmed) {
+            return vec![Effect::ConfirmChecks];
+        }
         let before: Vec<String> = self.policy.policy.protect.iter().map(|r| r.pattern.clone()).collect();
         match self.policy.key(key) {
             PolicyKey::Accept => match self.policy.accept() {
@@ -1865,11 +2035,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn shift_tab_switches_between_ask_and_auto() {
+    fn shift_tab_cycles_ask_plan_auto() {
         let mut app = App::new(true);
         assert_eq!(app.mode, ApprovalMode::Ask, "every launch starts in Ask");
         assert!(!app.auto.is_on());
         app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.mode, ApprovalMode::Plan);
+        assert!(!app.auto.is_on());
+        app.handle_key(key(KeyCode::BackTab));
+        // in non-here (sandboxed) place, Plan -> Auto directly
         assert_eq!(app.mode, ApprovalMode::Auto);
         assert!(app.auto.is_on(), "the approval port sees it");
         assert_eq!(app.focus, Focus::Input, "shift-tab no longer moves focus");
@@ -1884,21 +2058,144 @@ pub(crate) mod tests {
         app.here = true;
         let now = Instant::now();
         app.toggle_mode(now);
-        assert_eq!(app.mode, ApprovalMode::Ask, "the first press only asks");
+        assert_eq!(app.mode, ApprovalMode::Plan, "Plan needs no confirmation: it only reads");
+        app.toggle_mode(now);
+        assert_eq!(app.mode, ApprovalMode::Plan, "the first press only asks");
         assert!(app.notice.as_deref().unwrap().contains("confirm"));
         app.toggle_mode(now + CONFIRM_AUTO_WINDOW + Duration::from_millis(1));
-        assert_eq!(app.mode, ApprovalMode::Ask, "too late: that press asks again");
+        assert_eq!(app.mode, ApprovalMode::Plan, "too late: that press asks again");
         app.toggle_mode(now + CONFIRM_AUTO_WINDOW + Duration::from_secs(1));
         assert_eq!(app.mode, ApprovalMode::Auto, "confirmed in time");
         assert!(app.auto.is_on());
 
         // Another key in between cancels the confirmation.
         app.toggle_mode(now);
+        app.toggle_mode(now);
+        assert_eq!(app.mode, ApprovalMode::Plan);
         app.handle_key(key(KeyCode::BackTab));
-        assert_eq!(app.mode, ApprovalMode::Ask);
+        assert_eq!(app.mode, ApprovalMode::Plan, "asks");
         app.handle_key(key(KeyCode::Char('x')));
         app.handle_key(key(KeyCode::BackTab));
-        assert_eq!(app.mode, ApprovalMode::Ask, "the confirmation was cancelled by the other key");
+        assert_eq!(app.mode, ApprovalMode::Plan, "the confirmation was cancelled by the other key");
+        assert!(!app.auto.is_on());
+    }
+
+    #[test]
+    fn locked_stays_locked_and_every_switch_tells_the_controller() {
+        let mut app = App::new(true);
+        app.mode = ApprovalMode::Locked;
+        app.toggle_mode(Instant::now());
+        assert_eq!(app.mode, ApprovalMode::Locked);
+        assert!(app.notice.as_deref().unwrap().contains("LOCKED"));
+        let mut app = App::new(true);
+        assert_eq!(
+            app.handle_key(key(KeyCode::BackTab)),
+            vec![Effect::Send(Command::Mode(ApprovalMode::Plan))],
+            "the controller offers only reading from the next step"
+        );
+    }
+
+    fn a_plan() -> nixxa_contracts::Plan {
+        nixxa_contracts::Plan {
+            summary: "Fix the test".into(),
+            steps: vec![nixxa_contracts::PlanStep::Exec {
+                id: "s1".into(),
+                command: "cargo test".into(),
+                cwd: None,
+                timeout_ms: None,
+                expect: None,
+                expect_failure: false,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_is_answered_from_its_view_never_by_auto() {
+        use crate::ports::{TuiApprovals, UiEvent};
+        use nixxa_contracts::{ApprovalPort, PlanVerdict};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(true);
+        app.auto.set(true);
+        let approvals = std::sync::Arc::new(TuiApprovals::new(tx, app.auto.clone()));
+        let asking = {
+            let approvals = approvals.clone();
+            tokio::spawn(async move { approvals.ask_plan(&a_plan()).await })
+        };
+        let Some(UiEvent::PlanApproval(prompt)) = rx.recv().await else { panic!("Auto doesn't answer a plan") };
+        app.ask_plan(prompt);
+        // Typing goes to the view, not the message input.
+        app.handle_key(key(KeyCode::Char('f')));
+        for c in "smaller".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(asking.await.unwrap(), PlanVerdict::Feedback("smaller".into()));
+        assert!(app.plan.is_none() && app.input.is_empty());
+    }
+
+    #[test]
+    fn plan_and_check_events_are_shown_and_notified_when_away() {
+        let mut app = App::new(true);
+        app.notifications.channels = crate::notify::Channels::Bell;
+        app.focus_changed(false);
+        app.apply(Event::PlanProposed { turn: turn(), plan: a_plan() });
+        app.apply(Event::PlanEnded {
+            turn: turn(),
+            outcome: nixxa_contracts::PlanOutcome::Stopped {
+                step: "s1".into(),
+                why: "`cargo test` exited with 101".into(),
+            },
+        });
+        app.apply(Event::CheckRun {
+            turn: turn(),
+            command: "cargo test".into(),
+            exit_code: Some(101),
+            duration_ms: 40,
+            output: "test x ... FAILED".into(),
+        });
+        app.apply(Event::ChecksEnded {
+            turn: turn(),
+            outcome: ChecksOutcome::StillFailing {
+                failing: vec!["cargo test".into()],
+                why: "the budget is spent".into(),
+            },
+        });
+        let shown: Vec<String> = app.happenings.iter().map(|(_, h)| format!("{h:?}")).collect();
+        assert!(shown[0].contains("Fix the test") && shown[1].contains("stopped at s1"), "{shown:?}");
+        assert!(shown[2].contains("still failing: the budget is spent"), "{shown:?}");
+        let check = app.activity.last().unwrap();
+        assert!(check.request.id.as_str().starts_with("check-") && check.state == ActivityState::Failed);
+        assert_eq!(app.checks_status, Some(("checks: failing".into(), false)));
+        assert_eq!(app.take_alerts().len(), 2, "the plan's end and the checks' end, while away");
+    }
+
+    #[test]
+    fn checks_run_only_once_confirmed_and_ask_again_when_they_change() {
+        let checks = |command: &str| crate::checks::Checks {
+            commands: vec![command.to_string()],
+            from: "Cargo.toml".into(),
+            fingerprint: command.to_string(),
+        };
+        let mut app = App::new(true);
+        assert_eq!(
+            app.checks_found(Some(checks("cargo test")), false),
+            vec![Effect::Send(Command::Checks(Vec::new()))]
+        );
+        assert!(app.conversation.last().unwrap().text.contains("only once you confirm them"));
+        assert_eq!(app.checks_found(Some(checks("cargo test")), false), Vec::new(), "said once");
+        app.policy.open = true;
+        assert_eq!(app.handle_key(key(KeyCode::Char('c'))), vec![Effect::ConfirmChecks]);
+        assert_eq!(app.checks_confirmed(Ok(())), vec![Effect::Send(Command::Checks(vec!["cargo test".into()]))]);
+        // Changed (an agent edited the script): off again until confirmed.
+        assert_eq!(
+            app.checks_found(Some(checks("cargo test --all")), false),
+            vec![Effect::Send(Command::Checks(Vec::new()))]
+        );
+        assert!(app.conversation.last().unwrap().text.contains("checks changed"));
+        app.here = true;
+        app.checks_found(Some(checks("make")), false);
+        assert!(app.conversation.last().unwrap().text.contains("real machine"));
     }
 
     #[tokio::test]
@@ -1916,7 +2213,8 @@ pub(crate) mod tests {
         };
         let Some(UiEvent::Approval(prompt)) = rx.recv().await else { panic!("expected a prompt") };
         app.ask(prompt);
-        app.handle_key(key(KeyCode::BackTab));
+        app.handle_key(key(KeyCode::BackTab)); // Ask -> Plan
+        app.handle_key(key(KeyCode::BackTab)); // Plan -> Auto (approves open prompt)
         assert_eq!(asking.await.unwrap(), Verdict::Allow);
         assert!(app.approval().is_none());
         assert_eq!(app.mode, ApprovalMode::Auto);

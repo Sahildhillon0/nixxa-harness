@@ -137,6 +137,7 @@ fn context(messages: Vec<Message>) -> Context {
             input_schema: json!({ "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] }),
             mutating: false,
         }],
+        planning: false,
         limits: Limits::default(),
     }
 }

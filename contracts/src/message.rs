@@ -53,6 +53,13 @@ pub enum Content {
         /// The summary.
         text: String,
     },
+    /// A plan the agent proposed (plan mode, #2, role [`Role::Agent`]). Sent back to the brain
+    /// as the agent's own words, so it knows what it proposed; the steps that ran follow as
+    /// ordinary actions.
+    Plan {
+        /// The plan.
+        plan: crate::Plan,
+    },
 }
 
 /// One conversation entry.

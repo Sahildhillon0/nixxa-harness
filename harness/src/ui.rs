@@ -110,6 +110,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     if prompt_over.area() > 0 {
         draw_approval(frame, app, theme, prompt_over);
     }
+    draw_plan(frame, app, theme, body);
     draw_setup(frame, app, theme, body);
     draw_sessions(frame, app, theme, body);
     draw_network(frame, app, theme, body);
@@ -156,6 +157,9 @@ fn status_line(app: &App, theme: Theme) -> Line<'static> {
     }
     if let Some((text, tone)) = app.policy.status() {
         part(&mut spans, text, tone_style(tone, theme));
+    }
+    if let Some((text, ok)) = &app.checks_status {
+        part(&mut spans, text.clone(), if *ok { theme.ok() } else { theme.bad() });
     }
     if app.notifications.unseen > 0 {
         part(&mut spans, format!("● {} new", app.notifications.unseen), theme.pending().add_modifier(Modifier::BOLD));
@@ -290,6 +294,17 @@ fn happening_line(happening: &Happening, theme: Theme, width: usize) -> Line<'st
         Happening::Redacted { kind, from, sent: true, .. } => {
             ("⚠", theme.bad(), "secret", format!("a {kind} in {from}"), "sent as is".to_string())
         }
+        Happening::Plan { summary, steps } => {
+            ("▸", theme.accent(), "plan", format!("proposed: {summary}"), format!("{steps} steps"))
+        }
+        Happening::PlanEnded { what, how, ok } => {
+            let style = if *ok { theme.ok() } else { theme.pending() };
+            ("▪", style, "plan", what.clone(), how.clone())
+        }
+        Happening::Checks { text, ok } => {
+            let (icon, style) = if *ok { ("✓", theme.ok()) } else { ("✗", theme.bad()) };
+            (icon, style, "checks", text.clone(), String::new())
+        }
     };
     let target = safe::line(&target);
     let room = width.saturating_sub(2 + 7 + 1 + how.chars().count());
@@ -323,6 +338,15 @@ fn activity_line(activity: &Activity, theme: Theme, width: usize) -> Line<'stati
         _ => timing,
     };
     let (kind, target) = describe(&activity.request);
+    // The project's checks and an approved plan's steps say so.
+    let id = activity.request.id.as_str();
+    let kind = if id.starts_with("check-") {
+        "check".to_string()
+    } else if id.starts_with("plan") && id.contains('-') {
+        format!("·{kind}")
+    } else {
+        kind
+    };
     let room = width.saturating_sub(2 + 7 + 1 + timing.chars().count());
     Line::from(vec![
         Span::styled(format!("{icon} "), style),
@@ -559,6 +583,8 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
         "1 off · 2 allow · 3 open · ↑/↓ choose · space preset on/off · a add host · d remove · esc close".to_string()
     } else if app.policy.open && app.policy.pending.is_some() {
         "y accept the change · n keep the policy in force · esc close".to_string()
+    } else if app.policy.open && app.checks.as_ref().is_some_and(|(_, confirmed)| !confirmed) {
+        "c confirm the checks · esc close".to_string()
     } else if app.policy.open {
         "esc close".to_string()
     } else if let Some(view) = &app.undo {
@@ -575,6 +601,15 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
         }
     } else if app.focus == Focus::Terminal && app.terminal.share.is_some() {
         "↑/↓ first line · shift-↑/↓ last line · a all · enter put in the message · esc cancel".to_string()
+    } else if let Some((_, view)) = &app.plan {
+        match &view.typing {
+            Some(crate::plan_view::Typing::Command(_)) => "type the command · enter keep it · esc cancel".to_string(),
+            Some(crate::plan_view::Typing::Feedback(_)) => {
+                "type what should change · enter send · esc cancel".to_string()
+            }
+            None => "a approve · ↑/↓ step · d remove/restore · e edit command · f feedback · r reject · pgup/pgdn"
+                .to_string(),
+        }
     } else if app.approval().is_some() {
         match &app.notice {
             Some(notice) if app.confirming_auto(std::time::Instant::now()) => safe::line(notice),
@@ -590,16 +625,22 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
     } else {
         let key = if app.setup_available { " · ctrl-a model setup" } else { "" };
         format!(
-            "enter send · tab focus · shift-tab ask/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
+            "enter send · tab focus · shift-tab ask/plan/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
         )
     };
+    let mode = match app.mode {
+        ApprovalMode::Auto => "mode: AUTO ".to_string(),
+        ApprovalMode::Plan => "mode: plan ".to_string(),
+        ApprovalMode::Locked => "mode: LOCKED ".to_string(),
+        ApprovalMode::Ask => "mode: ask ".to_string(),
+    };
     let auto = app.mode == ApprovalMode::Auto;
-    let mode = if auto { "mode: AUTO ".to_string() } else { "mode: ask ".to_string() };
     let urgent = app.place.is_some()
         || app.setup.is_some()
         || app.sessions.is_some()
         || app.network.open
         || app.policy.open
+        || app.plan.is_some()
         || app.undo.is_some()
         || app.approval().is_some()
         || app.notice.is_some();
@@ -1127,9 +1168,26 @@ fn draw_policy(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     }
     let width = over.width.min(110);
     let inner = usize::from(width.saturating_sub(2));
-    let lines: Vec<Line> = app
-        .policy
-        .lines()
+    let mut shown = app.policy.lines();
+    // The project's checks (D-085): what runs after a turn that changes files, and whether the
+    // user confirmed it.
+    if let Some((checks, confirmed)) = &app.checks {
+        shown.push((Tone::Plain, String::new()));
+        shown.push((Tone::Heading, format!("Checks, after every turn that changes files (from {})", checks.from)));
+        shown.extend(checks.commands.iter().map(|command| (Tone::Plain, format!("  {command}"))));
+        if *confirmed {
+            shown.push((Tone::Ok, "  confirmed for this project".into()));
+        } else {
+            shown.push((
+                Tone::Pending,
+                "  not confirmed, so they don't run: c to let them run without asking each time".into(),
+            ));
+        }
+        if app.here {
+            shown.push((Tone::Bad, "  In This directory they run on your real machine, not in a sandbox.".into()));
+        }
+    }
+    let lines: Vec<Line> = shown
         .into_iter()
         .map(|(tone, text)| Line::styled(truncate(&safe::line(&text), inner), tone_style(tone, theme)))
         .collect();
@@ -1166,6 +1224,94 @@ fn state_line(state: &SetupState, idle: &str, checking: &str, theme: Theme) -> L
         SetupState::Checking => Line::styled(format!("● {checking}"), theme.pending()),
         SetupState::Failed(message) => Line::styled(format!("✗ {}", safe::line(message)), theme.bad()),
     }
+}
+
+/// The plan view (D-087), over the panes: the summary, then each step (a patch as its diff, a
+/// command as its text), with what the user removed or edited. Everything in it is the agent's:
+/// every string goes through `safe::line`.
+fn draw_plan(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
+    let Some((_, view)) = &app.plan else { return };
+    let width = over.width.min(120);
+    let inner = usize::from(width.saturating_sub(2));
+    let mut lines: Vec<Line> = vec![
+        Line::styled(truncate(&safe::line(&view.plan.summary), inner), Style::new().add_modifier(Modifier::BOLD)),
+        Line::styled(
+            "Approved, these steps run in order without asking again; anything else the agent does after asks.",
+            theme.dim(),
+        ),
+        Line::default(),
+    ];
+    for (n, step) in view.plan.steps.iter().enumerate() {
+        let chosen = n == view.selected;
+        let removed = view.removed.iter().any(|id| id == step.id());
+        let mark = if chosen { "› " } else { "  " };
+        let style = if removed {
+            theme.dim().add_modifier(Modifier::CROSSED_OUT)
+        } else if chosen {
+            theme.accent().add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        let id = safe::line(step.id());
+        match step {
+            nixxa_contracts::PlanStep::Patch { path, edits, expect, .. } => {
+                lines.push(Line::styled(truncate(&format!("{mark}{id}  edit {}", safe::line(path)), inner), style));
+                if let Some(expect) = expect {
+                    lines.push(Line::styled(truncate(&format!("      {}", safe::line(expect)), inner), theme.dim()));
+                }
+                if !removed {
+                    for edit in edits {
+                        for line in edit.search.lines() {
+                            lines.push(Line::styled(
+                                truncate(&format!("      - {}", safe::line(line)), inner),
+                                theme.bad(),
+                            ));
+                        }
+                        for line in edit.replace.lines() {
+                            lines.push(Line::styled(
+                                truncate(&format!("      + {}", safe::line(line)), inner),
+                                theme.ok(),
+                            ));
+                        }
+                    }
+                }
+            }
+            nixxa_contracts::PlanStep::Exec { expect, expect_failure, .. } => {
+                let command = view.command(step).unwrap_or_default();
+                let edited = view.edited.iter().any(|(edited, _)| edited == step.id());
+                let note = match (edited, expect_failure) {
+                    (true, _) => "  (edited)",
+                    (false, true) => "  (expected to fail)",
+                    _ => "",
+                };
+                lines.push(Line::styled(
+                    truncate(&format!("{mark}{id}  run {}{note}", safe::line(command)), inner),
+                    style,
+                ));
+                if let Some(expect) = expect {
+                    lines.push(Line::styled(truncate(&format!("      {}", safe::line(expect)), inner), theme.dim()));
+                }
+            }
+        }
+    }
+    match &view.typing {
+        Some(crate::plan_view::Typing::Command(text)) => {
+            lines.push(Line::default());
+            lines.push(Line::styled(format!("Command: {}▌", safe::line(text)), theme.accent()));
+        }
+        Some(crate::plan_view::Typing::Feedback(text)) => {
+            lines.push(Line::default());
+            lines.push(Line::styled(format!("Feedback: {}▌", safe::line(text)), theme.accent()));
+        }
+        None => {}
+    }
+    if let Some(error) = &view.error {
+        lines.push(Line::styled(format!("✗ {}", safe::line(error)), theme.bad()));
+    }
+    let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height: over.height };
+    let block = Block::bordered().title(" Plan: approve, change or reject ").border_style(theme.pending());
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }).scroll((view.scroll, 0)), area);
 }
 
 fn draw_approval(frame: &mut Frame, app: &mut App, theme: Theme, over: Rect) {
@@ -1392,6 +1538,7 @@ pub(crate) mod tests {
     fn the_status_line_shows_the_approval_mode() {
         let mut app = App::new(false);
         assert!(screen(&mut app, 120, 24).lines().last().unwrap().contains("mode: ask"));
+        app.handle_key(key(KeyCode::BackTab));
         app.handle_key(key(KeyCode::BackTab));
         assert!(screen(&mut app, 120, 24).lines().last().unwrap().contains("mode: AUTO"));
     }

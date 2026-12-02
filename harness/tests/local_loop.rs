@@ -24,6 +24,10 @@ impl ApprovalPort for AllowAll {
     async fn ask(&self, _request: &ActionRequest, _reason: &str, _asking: nixxa_contracts::Asking) -> Verdict {
         Verdict::Allow
     }
+
+    async fn ask_plan(&self, plan: &nixxa_contracts::Plan) -> nixxa_contracts::PlanVerdict {
+        nixxa_contracts::PlanVerdict::Approved(plan.clone())
+    }
 }
 
 #[derive(Default)]

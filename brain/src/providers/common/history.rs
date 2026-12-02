@@ -38,6 +38,31 @@ fn attribute(text: &str) -> String {
     neutralise(text).replace('"', "'").replace(['\n', '\r'], " ")
 }
 
+/// A plan the agent proposed (#2), as its own words: the steps that ran follow as ordinary tool
+/// calls, so the model needs the plan itself only to know what it proposed (and what a "removed
+/// step" was).
+pub(crate) fn plan_text(plan: &nixxa_contracts::Plan) -> String {
+    let mut text = format!("I proposed this plan: {}", plan.summary);
+    for step in &plan.steps {
+        let expect = |expect: &Option<String>| expect.as_ref().map(|e| format!(" (expect: {e})")).unwrap_or_default();
+        match step {
+            nixxa_contracts::PlanStep::Patch { id, path, edits, expect: e, .. } => {
+                let n = edits.len();
+                text.push_str(&format!(
+                    "\n- {id}: edit `{path}` ({n} change{}){}",
+                    if n == 1 { "" } else { "s" },
+                    expect(e)
+                ));
+            }
+            nixxa_contracts::PlanStep::Exec { id, command, expect_failure, expect: e, .. } => {
+                let fails = if *expect_failure { ", expected to fail" } else { "" };
+                text.push_str(&format!("\n- {id}: run `{command}`{fails}{}", expect(e)));
+            }
+        }
+    }
+    text
+}
+
 /// What the model sees of an observation, and whether it is an error.
 pub(crate) fn observation_text(observation: &Observation) -> (String, bool) {
     let (mut text, is_error) = match &observation.outcome {

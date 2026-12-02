@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use nixxa_contracts::{Content, Message, Role};
 use serde_json::{Value, json};
 
-use crate::providers::common::history::{TRIMMED_NOTE, observation_text};
+use crate::providers::common::history::{TRIMMED_NOTE, observation_text, plan_text};
 use crate::providers::common::tools::tool_use_for;
 
 /// A tool definition `{name, description, input_schema}` in the OpenAI function format.
@@ -59,6 +59,7 @@ pub(crate) fn messages(system: &str, conversation: &[Message], trimmed: bool) ->
                 let content = if is_error { format!("Error: {content}") } else { content };
                 turns.push(Turn::Tool { id: observation.action_id.as_str().to_string(), content });
             }
+            (_, Content::Plan { plan }) => assistant(&mut turns).0.push(plan_text(plan)),
             // Never part of the model's message (D-029).
             (_, Content::Reasoning { .. } | Content::Summary { .. }) => {}
         }
@@ -141,6 +142,27 @@ mod tests {
     use super::*;
 
     const T: Timestamp = Timestamp(0);
+
+    #[test]
+    fn a_proposed_plan_is_sent_back_as_the_agents_own_words() {
+        let plan = nixxa_contracts::Plan {
+            summary: "Fix it".into(),
+            steps: vec![nixxa_contracts::PlanStep::Patch {
+                id: "s1".into(),
+                path: "a.rs".into(),
+                edits: vec![nixxa_contracts::Edit { search: "a".into(), replace: "b".into() }],
+                expected_hash: "h".into(),
+                expect: None,
+            }],
+        };
+        let conversation = [
+            Message::text(Role::User, "fix it", T),
+            Message { role: Role::Agent, content: Content::Plan { plan }, at: T },
+        ];
+        let sent = messages("sys", &conversation, false);
+        assert_eq!(sent[2]["role"], "assistant");
+        assert!(sent[2]["content"].as_str().unwrap().contains("s1: edit `a.rs` (1 change)"), "{}", sent[2]);
+    }
 
     fn user_msg(text: &str) -> Message {
         Message::text(Role::User, text, T)

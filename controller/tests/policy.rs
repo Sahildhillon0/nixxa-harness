@@ -208,6 +208,10 @@ impl ApprovalPort for AutoApprovals {
             Asking::Always => Verdict::Deny("the user said no".into()),
         }
     }
+
+    async fn ask_plan(&self, plan: &nixxa_contracts::Plan) -> nixxa_contracts::PlanVerdict {
+        nixxa_contracts::PlanVerdict::Approved(plan.clone())
+    }
 }
 
 #[derive(Default)]

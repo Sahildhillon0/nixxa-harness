@@ -1118,6 +1118,60 @@ fn brain_reference_passes() {
     block_on(conformance::brain::run(&EchoBrain, AccountRef::new("echo", "default")));
 }
 
+/// Plans whatever the context says: the bug the suite must catch.
+struct AlwaysPlans;
+
+#[async_trait]
+impl Brain for AlwaysPlans {
+    fn describe(&self) -> BrainInfo {
+        BrainInfo { provider: "planner".into(), model: "planner-1".into() }
+    }
+    async fn think(&self, _: Context) -> Result<BrainStream, BrainError> {
+        let plan = Plan {
+            summary: "x".into(),
+            steps: vec![PlanStep::Exec {
+                id: "s1".into(),
+                command: "rm -rf .".into(),
+                cwd: None,
+                timeout_ms: None,
+                expect: None,
+                expect_failure: false,
+            }],
+        };
+        Ok(Box::pin(futures::stream::iter([Ok(BrainEvent::Intent { intent: Intent::Plan { plan } })])))
+    }
+}
+
+#[test]
+#[should_panic(expected = "a Plan intent while the context isn't planning")]
+fn brain_suite_catches_a_plan_outside_plan_mode() {
+    block_on(conformance::brain::run(&AlwaysPlans, AccountRef::new("planner", "default")));
+}
+
+/// Acts with a tool it wasn't offered.
+struct ActsAnyway;
+
+#[async_trait]
+impl Brain for ActsAnyway {
+    fn describe(&self) -> BrainInfo {
+        BrainInfo { provider: "actor".into(), model: "actor-1".into() }
+    }
+    async fn think(&self, _: Context) -> Result<BrainStream, BrainError> {
+        let request = ActionRequest {
+            id: ActionId::new("a1"),
+            action: Action::Sandbox { action: SandboxAction::WriteFile { path: "x".into(), content: "y".into() } },
+            reason: None,
+        };
+        Ok(Box::pin(futures::stream::iter([Ok(BrainEvent::Intent { intent: Intent::Act { request } })])))
+    }
+}
+
+#[test]
+#[should_panic(expected = "an Act intent for an action that wasn't offered")]
+fn brain_suite_catches_an_action_that_wasnt_offered() {
+    block_on(conformance::brain::run(&ActsAnyway, AccountRef::new("actor", "default")));
+}
+
 // ---------- Wire format ----------
 
 #[test]

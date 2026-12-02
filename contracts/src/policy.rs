@@ -25,4 +25,6 @@ pub enum ApprovalMode {
     Ask,
     /// Everything within budget allowed, still logged.
     Auto,
+    /// Investigate read-only, then propose one plan for approval.
+    Plan,
 }

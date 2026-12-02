@@ -24,6 +24,19 @@ pub enum Intent {
         /// Short summary of what was done.
         summary: String,
     },
+    /// Propose a plan to be approved as a whole (plan mode, #2). Only when the context says
+    /// the agent is [`planning`](crate::Context::planning).
+    Plan {
+        /// The plan.
+        plan: crate::Plan,
+    },
+    /// The model tried to propose a plan, but its input couldn't be read (a step without its
+    /// edits, a value of the wrong type). The controller tells the agent why, and it may try
+    /// again; other malformed tool calls end the step as a [`BrainError`](crate::BrainError).
+    InvalidPlan {
+        /// What was wrong, for the agent.
+        why: String,
+    },
 }
 
 /// Token usage and cost of one think step.

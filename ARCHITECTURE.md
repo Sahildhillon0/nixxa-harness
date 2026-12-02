@@ -302,6 +302,21 @@ removes what was created since; an older checkpoint restores after a newer one; 
   The sandbox suite checks a protected file against writes and patches however its path is
   spelt, commands on a mounting backend, a restore, and clearing the rules (D-078 to D-081).
 
+### Contract changes made in Stage 8
+- **Plan mode (#2):** `ApprovalMode::Plan`; `Context.planning` (serde default), which tells the
+  brain to offer `propose_plan` (only then); `Intent::Plan { plan }` and `Content::Plan { plan }`,
+  `Intent::InvalidPlan { why }` (a plan the brain couldn't read, sent back to the agent)
+  (sent back as the agent's own words); `Plan { summary, steps }`, `PlanStep::Patch { id, path,
+  edits, expected_hash, expect }` and `PlanStep::Exec { id, command, cwd, timeout_ms, expect,
+  expect_failure }` with `PlanStep::action()`; `ApprovalPort::ask_plan(&Plan)` → `PlanVerdict::
+  Approved(Plan) | Rejected | Feedback(String)` (an approved plan may only drop steps and edit
+  commands); events `PlanProposed { turn, plan }`, `PlanStepStarted { turn, step }`, `PlanEnded {
+  turn, outcome: PlanOutcome }`. The brain suite now checks that a brain acts only with what was
+  offered and plans only while planning, with two buggy fakes it catches (D-083, D-084).
+- **The verify loop (#7):** `Event::CheckRun { turn, command, exit_code, duration_ms, output }`,
+  `Event::ChecksEnded { turn, outcome: ChecksOutcome::Green | Fixing | StillFailing }`,
+  `RedactionSource::CheckOutput { command }` (D-085, D-086).
+
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
 `feat(contracts)` commit with conformance tests.
@@ -309,9 +324,8 @@ These aren't in `contracts` yet. Each lands with the stage that needs it, as its
 | Change | For |
 |---|---|
 | `SandboxAction::{Diagnostics, Definition, References, RepoMap}` | LSP and repo map (#8) |
-| `Intent::Plan(Plan)`, `Content::Plan`, `Event::PlanProposed`, `ApprovalPort::ask_plan(plan)` → `PlanVerdict` | plan mode (#2) |
 | `Verdict` provenance (`user`, `auto`, `plan`, `policy:<rule>`, `ci`) on every `ActionRecord` | audit (#4), CI (#12) |
-| `Event::CheckResult`, `Event::NetworkRequest` | test loop (#7), network log (#1) |
+| `Event::NetworkRequest` | network log (#1) |
 
 ---
 
@@ -364,7 +378,9 @@ sandbox action or knowledge call and records the interruption.
     in Ask, Auto and wake-up turns, with the rule and its source; `ask_read` and `ask_commands`
     ask even in Auto; while a policy file can't be read, everything asks;
   - in plan mode, **"is this in the approved plan?"** (#2). Anything outside the plan falls
-    back to Ask.
+    back to Ask. *Done in Stage 8 (D-083, D-084):* while planning, reads need no approval and
+    anything else is refused; an approved plan's steps run without asking (the gate still
+    refuses); after a plan, anything else asks, even in Auto.
 - **Before step 4:** a **checkpoint** is taken before any action that can change files (#15).
   *Done in Stage 7 (D-072):* before every patch, write and command (foreground or background)
   that passed the gate, and at the start of every turn; recorded on the action's record. When
@@ -374,10 +390,14 @@ sandbox action or knowledge call and records the interruption.
   turns, which files went back.
 - **After a turn that changed files:** the **verify loop** runs the project's checks (#7) and
   LSP diagnostics (#8). Failures go back to step 2, until they pass or the loop budget runs out.
+  *Done in Stage 8 (D-085, D-086) for the checks:* only the ones the user confirmed, after a turn
+  whose checkpoint diff shows a change; a failure starts a fix turn within the budget, which
+  counts toward the wake-up cap; the user writing cancels a pending one. LSP comes with Stage 10.
 - **Plan mode** inserts a phase before execution. The agent investigates read-only (reads,
   lists and LSP queries need no approval), then returns `Intent::Plan`: ordered edits (as
   diffs) and commands. The user approves, edits or rejects the plan as a whole; the approved
-  steps then run without per-step prompts.
+  steps then run without per-step prompts. *Done in Stage 8 (D-084):* the plan is checked before
+  it is shown, and each approved step runs through steps 3 to 5 like any action.
 
 ---
 
@@ -808,6 +828,13 @@ their stage.
   - A step whose file changed since the plan was made (hash mismatch) stops for re-planning.
   - Any action outside the plan falls back to Ask.
   - The verify loop (#7) runs at the end.
+- **Done (D-083, D-084, D-087):** investigation offers only reads (commands are refused until
+  there is a read-only exec layer); `propose_plan` only while planning; the plan checked before
+  it is shown (gate, protected paths, hashes, ids, the step budget) and sent back to the agent
+  when it can't run; approval whole, with steps removed or commands edited (gated again); steps
+  run as ordinary actions after one checkpoint; a stale hash, an unexpected failure or an
+  interrupt stops the run; anything after a plan asks, even in Auto; no wake-up starts a
+  planning turn. The plan view in the harness; `plan` lines and notifications.
 
 ### #7 Test/lint loop (controller)
 - **The checks** come from `AGENTS.md`, or are detected (`Cargo.toml` → `cargo test` and
@@ -820,6 +847,12 @@ their stage.
   last result is reported either way.
 - **Approval:** the checks run without per-run approval because the user configured them, but
   each run is shown.
+- **Done (D-085, D-086):** the policy's checks or the detected ones, run only once the user
+  confirms them for the project (a fingerprint of the commands and the `package.json` scripts
+  behind them, in `<config dir>/nixxa/checks-confirmed`; any change asks again); through the
+  gate; after a turn whose checkpoint diff shows a change; output scrubbed and cut; a fix turn
+  per failure within 5 fix turns, 15 minutes and 500,000 tokens, sharing the wake-up cap; the
+  last result always reported and notified. LSP diagnostics join with #8.
 
 ### #8 LSP diagnostics and a repo map (sandbox)
 - **Language servers run inside the sandbox** as long-running services. rust-analyzer, for
@@ -1080,6 +1113,11 @@ Every stage ends with something that runs and a checklist that must be true befo
 - **Exit:** in Plan, the agent investigates read-only, proposes edits and commands as one plan,
   which is approved once and executed. The checks then run, and failures are fixed within the
   budget. It ends green, or says why not.
+- **PR #31 (D-083 to D-087):** plan mode and the verify loop, in review. The exit criterion is
+  `controller/tests/checks.rs` `stage_eight_plan_approved_once_then_checks_fixed_within_the_budget_end_green`:
+  in Plan the agent reads, one plan is approved and runs, the checks fail, the fix turn plans and
+  is approved, and the checks end green; `tests/plan.rs` covers each plan rule and
+  `tests/checks.rs` each loop rule, with break-to-fail for every one.
 
 ### Stage 9 — Accounts, providers and local-model profiles
 - Provider adapters: Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, any

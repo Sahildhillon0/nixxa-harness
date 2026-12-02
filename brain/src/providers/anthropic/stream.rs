@@ -238,15 +238,10 @@ impl Decoder {
                     let Ok(input) = input else {
                         return vec![Ok(self.usage()), Err(malformed("a tool call's input is not valid JSON"))];
                     };
-                    match tools::to_action(&self.tools, &name, input) {
-                        Ok(action) => {
+                    match tools::to_intent(&self.tools, &name, id, input) {
+                        Ok(found) => {
                             acted = true;
-                            let request = nixxa_contracts::ActionRequest {
-                                id: nixxa_contracts::ActionId::new(id),
-                                action,
-                                reason: None,
-                            };
-                            items.push(Ok(intent(Intent::Act { request })));
+                            items.push(Ok(intent(found)));
                         }
                         Err(err) => return vec![Ok(self.usage()), Err(err)],
                     }

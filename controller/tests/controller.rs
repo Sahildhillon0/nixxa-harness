@@ -379,6 +379,11 @@ impl ApprovalPort for ScriptedApprovals {
         }
         self.decisions.lock().unwrap().pop_front().unwrap_or(Verdict::Allow)
     }
+
+    async fn ask_plan(&self, plan: &nixxa_contracts::Plan) -> nixxa_contracts::PlanVerdict {
+        self.asked.lock().unwrap().push("plan".to_string());
+        nixxa_contracts::PlanVerdict::Approved(plan.clone())
+    }
 }
 
 /// Collects every event.

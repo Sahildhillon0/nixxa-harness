@@ -54,6 +54,10 @@ pub(crate) enum Finished {
     Job { job: String, exit_code: Option<i32>, command: String },
     /// A turn ended; `woken` when the controller had started it for ended jobs.
     Turn { woken: bool },
+    /// An approved plan ran to its end, or stopped (D-087).
+    Plan { finished: bool },
+    /// A run of the project's checks ended: green, or still failing (D-086).
+    Checks { green: bool },
 }
 
 /// What to do about it, for the notifier.
@@ -156,6 +160,10 @@ pub(crate) fn text(what: &Finished) -> String {
         }
         Finished::Turn { woken: false } => "the agent finished its turn".into(),
         Finished::Turn { woken: true } => "the agent finished the turn a job woke it for".into(),
+        Finished::Plan { finished: true } => "the approved plan ran".into(),
+        Finished::Plan { finished: false } => "the plan stopped before its end".into(),
+        Finished::Checks { green: true } => "the project's checks pass".into(),
+        Finished::Checks { green: false } => "the project's checks still fail".into(),
     }
 }
 

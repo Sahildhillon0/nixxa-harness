@@ -298,6 +298,10 @@ impl ApprovalPort for Approvals {
         self.asked.lock().unwrap().push((reason.to_string(), asking));
         Verdict::Allow
     }
+
+    async fn ask_plan(&self, plan: &nixxa_contracts::Plan) -> nixxa_contracts::PlanVerdict {
+        nixxa_contracts::PlanVerdict::Approved(plan.clone())
+    }
 }
 
 #[derive(Default)]

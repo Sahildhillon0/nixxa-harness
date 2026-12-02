@@ -97,6 +97,9 @@ pub(crate) struct Workplace {
     /// The policy in force here (#5): every session this workplace starts gets it, and a change
     /// the user accepts reaches the next ones too.
     policy: Arc<std::sync::Mutex<ProjectPolicy>>,
+    /// The project's checks the user confirmed (D-085): every session this workplace starts
+    /// runs them; none until confirmed.
+    checks: Arc<std::sync::Mutex<Vec<String>>>,
     fake: bool,
 }
 
@@ -109,6 +112,7 @@ impl Workplace {
             copy: None,
             undo_off: None,
             policy: Arc::default(),
+            checks: Arc::default(),
             fake: true,
         }
     }
@@ -170,6 +174,16 @@ impl Workplace {
         (sources, protection)
     }
 
+    /// The confirmed checks.
+    pub(crate) fn checks(&self) -> Vec<String> {
+        self.checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Puts `checks` in force for the sessions started from now on (empty: none run).
+    pub(crate) fn set_checks(&self, checks: Vec<String>) {
+        *self.checks.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = checks;
+    }
+
     /// Whether this is the in-memory demo sandbox (`--fake`).
     pub(crate) fn is_fake(&self) -> bool {
         self.fake
@@ -206,6 +220,7 @@ fn here(workspace: &WorkspaceInfo, checkpoints: Option<CheckpointConfig>) -> Res
         copy: None,
         undo_off: None,
         policy: Arc::default(),
+        checks: Arc::default(),
         fake: false,
     })
 }
@@ -314,7 +329,7 @@ pub(crate) fn sandboxed_with(
             let _ = std::fs::remove_dir_all(&dir);
         }
     })?;
-    Ok(Workplace { place, sandbox, copy, undo_off: None, policy: Arc::default(), fake: false })
+    Ok(Workplace { place, sandbox, copy, undo_off: None, policy: Arc::default(), checks: Arc::default(), fake: false })
 }
 
 #[cfg(target_os = "linux")]

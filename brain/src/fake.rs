@@ -5,14 +5,16 @@ use serde_json::json;
 
 use nixxa_contracts::{
     Action, ActionId, ActionRequest, Brain, BrainError, BrainEvent, BrainInfo, BrainStream, Context, Intent,
-    KnowledgeAction, Outcome, Role, SandboxAction, SourceId, Usage,
+    KnowledgeAction, Outcome, Role, SandboxAction, SandboxActionKind, SourceId, Usage,
 };
 
 /// A deterministic, stateless brain fake.
 ///
 /// It decides from the last message in the [`Context`]: a user message triggers a scripted
 /// knowledge lookup, the resulting knowledge observation triggers a scripted sandbox exec, the
-/// sandbox result closes the turn, and a denial short-circuits with a skip.
+/// sandbox result closes the turn, and a denial short-circuits with a skip. While planning (plan
+/// mode, #2), the knowledge observation is followed by a one-step plan running that exec
+/// instead, which the user approves.
 pub struct ScriptedBrain;
 
 impl ScriptedBrain {
@@ -26,6 +28,12 @@ impl ScriptedBrain {
                 nixxa_contracts::Content::Text { text } => text.clone(),
                 _ => "the user".into(),
             };
+            // Only what is offered (the brain contract): without the notes search, go straight
+            // to the command, or the plan, or just answer.
+            let offered = context.knowledge_tools.iter().any(|t| t.source.as_str() == "notes" && t.name == "search");
+            if !offered {
+                return Self::after_lookup(context, "I can't look anything up here.");
+            }
             return vec![Intent::Act {
                 request: ActionRequest {
                     id: ActionId::new(format!("act-{}-{}", context.session, context.messages.len())),
@@ -65,11 +73,8 @@ impl ScriptedBrain {
                 if let Action::Sandbox { action: SandboxAction::Exec { command, .. } } = &request.action {
                     return Self::after_exec(&observation.outcome, command);
                 }
-                // The knowledge lookup answered; run the scripted sandbox exec.
-                return vec![
-                    Intent::Say { text: "I looked into that.".into() },
-                    Intent::Act { request: Self::exec_request(context) },
-                ];
+                // The knowledge lookup answered; run the scripted sandbox exec, or plan it.
+                return Self::after_lookup(context, "I looked into that.");
             }
             // The observation does not answer a known action; close the turn.
             return vec![Intent::Done { summary: "no matching action".into() }];
@@ -89,6 +94,36 @@ impl ScriptedBrain {
                 Intent::Say { text: format!("The command failed: {command}") },
                 Intent::Done { summary: "sandbox exec failed".into() },
             ]
+        }
+    }
+
+    /// After the lookup (or without one): plan the command while planning, run it when `exec`
+    /// is offered, else just say so.
+    fn after_lookup(context: &Context, said: &str) -> Vec<Intent> {
+        if context.planning {
+            return vec![
+                Intent::Say { text: format!("{said} Here is the plan.") },
+                Intent::Plan { plan: Self::plan() },
+            ];
+        }
+        if context.sandbox_actions.contains(&SandboxActionKind::Exec) {
+            return vec![Intent::Say { text: said.into() }, Intent::Act { request: Self::exec_request(context) }];
+        }
+        vec![Intent::Say { text: said.into() }, Intent::Done { summary: "nothing to run".into() }]
+    }
+
+    /// The plan the fake brain proposes while planning: the scripted exec, as one step.
+    fn plan() -> nixxa_contracts::Plan {
+        nixxa_contracts::Plan {
+            summary: "Run the command in the sandbox.".into(),
+            steps: vec![nixxa_contracts::PlanStep::Exec {
+                id: "s1".into(),
+                command: "echo hello from the sandbox".into(),
+                cwd: None,
+                timeout_ms: Some(5_000),
+                expect: Some("it prints a greeting".into()),
+                expect_failure: false,
+            }],
         }
     }
 
@@ -152,10 +187,51 @@ mod tests {
             instructions: "Reply with one short sentence.".into(),
             primer: Default::default(),
             messages,
-            sandbox_actions: Vec::new(),
-            knowledge_tools: Vec::new(),
+            sandbox_actions: nixxa_contracts::SandboxActionKind::ALL.to_vec(),
+            knowledge_tools: vec![nixxa_contracts::ToolSpec {
+                source: SourceId::new("notes"),
+                name: "search".into(),
+                description: "Search notes.".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+                mutating: false,
+            }],
+            planning: false,
             limits: Default::default(),
         }
+    }
+
+    #[test]
+    fn while_planning_it_proposes_a_plan_instead_of_running_the_command() {
+        let lookup = ActionRequest {
+            id: ActionId::new("act-s1-1"),
+            action: Action::Knowledge {
+                action: KnowledgeAction::Call {
+                    source: SourceId::new("notes"),
+                    tool: "search".into(),
+                    args: serde_json::json!({ "query": "x" }),
+                },
+            },
+            reason: None,
+        };
+        let mut planning = context(vec![
+            user("x"),
+            Message { role: Role::Agent, content: Content::Action { request: lookup }, at: T },
+            Message {
+                role: Role::Observation,
+                content: Content::Observation {
+                    observation: Observation::new(ActionId::new("act-s1-1"), Outcome::Text { content: "notes".into() }),
+                },
+                at: T,
+            },
+        ]);
+        planning.planning = true;
+        let intents = ScriptedBrain.next_intents(&planning);
+        assert!(matches!(intents.last(), Some(Intent::Plan { plan }) if plan.steps.len() == 1), "{intents:?}");
+        // Offered nothing: it only answers.
+        let mut bare = context(vec![user("x")]);
+        bare.sandbox_actions.clear();
+        bare.knowledge_tools.clear();
+        assert!(matches!(ScriptedBrain.next_intents(&bare).last(), Some(Intent::Done { .. })));
     }
 
     fn user(text: &str) -> Message {

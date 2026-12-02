@@ -6,6 +6,7 @@
 
 mod app;
 mod browser;
+mod checks;
 #[cfg(target_os = "linux")]
 mod copy;
 mod logging;
@@ -13,6 +14,7 @@ mod network;
 mod notify;
 mod paths;
 mod place;
+mod plan_view;
 mod policy;
 mod policy_view;
 mod ports;

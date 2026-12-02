@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use nixxa_contracts::{ActionId, ActionRequest, BrainError, BrainEvent, Intent, Usage};
+use nixxa_contracts::{BrainError, BrainEvent, Intent, Usage};
 use serde_json::{Value, json};
 
 use super::errors;
@@ -170,13 +170,12 @@ impl Decoder {
                     items.push(Err(malformed("a tool call's arguments are not valid JSON")));
                     return items;
                 };
-                match tools::to_action(&self.tools, &call.name, input) {
-                    Ok(action) => {
+                // Some servers omit the id; an id unique to this answer is enough.
+                let id = if call.id.is_empty() { format!("call_{index}") } else { call.id };
+                match tools::to_intent(&self.tools, &call.name, id, input) {
+                    Ok(intent) => {
                         acted = true;
-                        // Some servers omit the id; an id unique to this answer is enough.
-                        let id = if call.id.is_empty() { format!("call_{index}") } else { call.id };
-                        let request = ActionRequest { id: ActionId::new(id), action, reason: None };
-                        items.push(Ok(BrainEvent::Intent { intent: Intent::Act { request } }));
+                        items.push(Ok(BrainEvent::Intent { intent }));
                     }
                     Err(err) => {
                         items.extend(self.usage());

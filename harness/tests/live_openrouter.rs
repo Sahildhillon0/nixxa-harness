@@ -45,6 +45,7 @@ async fn live_openrouter_tool_loop() {
         )],
         sandbox_actions: vec![SandboxActionKind::Exec],
         knowledge_tools: Vec::new(),
+        planning: false,
         limits: Limits::default(),
     };
     let mut proposals = Vec::new();
