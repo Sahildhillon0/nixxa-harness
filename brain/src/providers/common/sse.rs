@@ -62,6 +62,86 @@ impl SseParser {
     }
 }
 
+/// A provider's decoder: SSE events in, brain events out.
+pub(crate) trait Decode: Send + 'static {
+    /// One event's `data` (and its `event:` name, for providers that use it).
+    fn on_event(&mut self, event: &SseEvent) -> Vec<Result<nixxa_contracts::BrainEvent, nixxa_contracts::BrainError>>;
+    /// The body ended.
+    fn on_end(&mut self) -> Vec<Result<nixxa_contracts::BrainEvent, nixxa_contracts::BrainError>>;
+    /// Nothing more will come.
+    fn finished(&self) -> bool;
+}
+
+/// A response body as a stream of brain events through `decoder`. The first `Err` ends it.
+pub(crate) fn decode<D: Decode>(
+    body: futures::stream::BoxStream<'static, Result<bytes::Bytes, String>>,
+    decoder: D,
+) -> nixxa_contracts::BrainStream {
+    use futures::StreamExt;
+    use nixxa_contracts::{BrainError, BrainEvent};
+    use std::collections::VecDeque;
+
+    struct State<D> {
+        body: futures::stream::BoxStream<'static, Result<bytes::Bytes, String>>,
+        parser: SseParser,
+        decoder: D,
+        queue: VecDeque<Result<BrainEvent, BrainError>>,
+        done: bool,
+    }
+    let state = State { body, parser: SseParser::default(), decoder, queue: VecDeque::new(), done: false };
+    Box::pin(futures::stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(item) = state.queue.pop_front() {
+                if item.is_err() {
+                    state.done = true;
+                    state.queue.clear();
+                }
+                return Some((item, state));
+            }
+            if state.done {
+                return None;
+            }
+            match state.body.next().await {
+                Some(Ok(chunk)) => match state.parser.push(&chunk) {
+                    Ok(events) => {
+                        for event in events {
+                            state.queue.extend(state.decoder.on_event(&event));
+                        }
+                        if state.decoder.finished() {
+                            state.done = true;
+                        }
+                    }
+                    Err(why) => {
+                        state.queue.push_back(Err(BrainError::Provider(format!("malformed response stream: {why}"))))
+                    }
+                },
+                Some(Err(err)) => state.queue.push_back(Err(BrainError::Network(err))),
+                None => {
+                    state.queue.extend(state.decoder.on_end());
+                    state.done = true;
+                }
+            }
+        }
+    }))
+}
+
+/// Reads at most `limit` bytes of a body.
+pub(crate) async fn read_body(
+    mut body: futures::stream::BoxStream<'static, Result<bytes::Bytes, String>>,
+    limit: usize,
+) -> Vec<u8> {
+    use futures::StreamExt;
+    let mut bytes = Vec::new();
+    while let Some(Ok(chunk)) = body.next().await {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() >= limit {
+            bytes.truncate(limit);
+            break;
+        }
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
