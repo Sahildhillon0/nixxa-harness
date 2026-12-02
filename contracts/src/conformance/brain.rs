@@ -33,7 +33,9 @@ pub async fn run(brain: &dyn Brain, account: AccountRef) {
             match intent {
                 // No tools were offered: nothing may be acted on.
                 Intent::Act { request } => panic!("an Act intent for an action that wasn't offered: {request:?}"),
-                Intent::Plan { .. } => panic!("a Plan intent while the context isn't planning"),
+                Intent::Plan { .. } | Intent::InvalidPlan { .. } => {
+                    panic!("a Plan intent while the context isn't planning")
+                }
                 Intent::Say { .. } | Intent::Done { .. } => {}
             }
         }
