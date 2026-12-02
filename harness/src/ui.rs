@@ -678,7 +678,7 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                     lines.push(Line::raw("Nixxa can keep them in a file encrypted with a passphrase you choose:"));
                     lines.push(Line::styled(path, theme.accent()));
                     lines.push(Line::styled(
-                        "You type the passphrase once each session; it is never stored. Lose it and the accounts                          in the file are lost; nothing else is.",
+                        "You type the passphrase once each session; it is never stored. Lose it and the accounts in the file are lost; nothing else is.",
                         theme.dim(),
                     ));
                     lines.push(Line::default());
