@@ -727,7 +727,10 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                         (_, true) => ("Type it again:", "Again       "),
                     };
                     lines.push(Line::raw(prompt));
-                    lines.push(Line::styled(path, theme.dim()));
+                    // With a working keychain the file is already named above.
+                    if !form.keychain_works {
+                        lines.push(Line::styled(path, theme.dim()));
+                    }
                     lines.push(Line::default());
                     let masked = form.masked();
                     cursor = Some((lines.len(), label.chars().count() + masked.chars().count()));
