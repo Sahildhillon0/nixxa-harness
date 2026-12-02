@@ -1131,19 +1131,28 @@ fn credentials_suite_catches_missing_fingerprints() {
 #[test]
 #[should_panic(expected = "an expired token must not be handed out")]
 fn credentials_suite_catches_an_expired_token_handed_out() {
-    block_on(conformance::credentials::run(|| MemCredentials { bug: Some(CredBug::HandsOutExpired), ..Default::default() }));
+    block_on(conformance::credentials::run(|| MemCredentials {
+        bug: Some(CredBug::HandsOutExpired),
+        ..Default::default()
+    }));
 }
 
 #[test]
 #[should_panic(expected = "never hand out the refresh token")]
 fn credentials_suite_catches_a_leaked_refresh_token() {
-    block_on(conformance::credentials::run(|| MemCredentials { bug: Some(CredBug::LeaksRefresh), ..Default::default() }));
+    block_on(conformance::credentials::run(|| MemCredentials {
+        bug: Some(CredBug::LeaksRefresh),
+        ..Default::default()
+    }));
 }
 
 #[test]
 #[should_panic(expected = "the label is taken")]
 fn credentials_suite_catches_a_rename_over_another_account() {
-    block_on(conformance::credentials::run(|| MemCredentials { bug: Some(CredBug::RenameOverwrites), ..Default::default() }));
+    block_on(conformance::credentials::run(|| MemCredentials {
+        bug: Some(CredBug::RenameOverwrites),
+        ..Default::default()
+    }));
 }
 
 // ---------- Brain ----------

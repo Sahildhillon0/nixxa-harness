@@ -1,6 +1,8 @@
 //! Conformance suite for [`Credentials`].
 
-use crate::{AccountRef, AuthMethod, Credential, Credentials, CredentialsError, ProviderId, Revocation, Secret, Timestamp};
+use crate::{
+    AccountRef, AuthMethod, Credential, Credentials, CredentialsError, ProviderId, Revocation, Secret, Timestamp,
+};
 
 const PROVIDER: &str = "conformance-test";
 

@@ -96,7 +96,9 @@ pub enum CredentialsError {
     #[error("the sign-in for {0} has expired; sign in again")]
     Expired(AccountRef),
     /// Renewing the account's token failed. Never falls back to another account.
-    #[error("couldn't renew the sign-in for {account} ({why}); sign in again, or try once more if the network was down")]
+    #[error(
+        "couldn't renew the sign-in for {account} ({why}); sign in again, or try once more if the network was down"
+    )]
     RefreshFailed {
         /// Which account.
         account: AccountRef,
