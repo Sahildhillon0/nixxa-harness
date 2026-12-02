@@ -57,8 +57,9 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
   `FakeSandbox` is the empty sandbox only with `--fake`. D-047 to D-051.
 - **Approval modes:** `shift-tab` switches Ask ↔ Auto (`ports::AutoApprove`); in Auto,
   `TuiApprovals` approves at once and the action is marked `auto`. D-052.
-- **Start account:** the one set up last (the `active_account` setting), else the Anthropic
-  default (a stored key or `ANTHROPIC_API_KEY`), else the local default. A local account without a
+- **Start account:** the one set up last (the `active_account` setting), else the first provider
+  with a default account, in the order Anthropic, Gemini, OpenAI, Mistral, Groq, custom, local,
+  OpenRouter (a stored key or an environment key). A local account without a
   model reopens setup on its server.
 - **Setup screen (`setup.rs`):** shown when nothing is set up; `ctrl-a` reopens it, and `esc` goes
   back a step.
@@ -67,6 +68,13 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
   2. **Local model:** the server URL (LM Studio's filled in) → its models (embedding models, and
      models the server says can't use tools, are hidden; `tools ✓` when it says they can) →
      `verify` → saved as `local:default` with the model.
+  3. **OpenRouter sign-in** (below).
+  4. to 8. **Gemini, OpenAI, Mistral, Groq, another OpenAI-compatible server** (D-102,
+     `providers.rs`): the key (masked) → the provider's models listed with it (the free check of
+     the key; models that can't use tools are hidden) → the pick is checked with `verify` →
+     saved as `<provider>:default` with the model, and a custom server's URL as the account's
+     `url` setting. A custom server asks for its URL first. The brain is picked from the account's
+     provider (`wiring::Models::brain_for`).
 
   3. **Sign in with OpenRouter:** a privacy notice the user confirms (`y`) → `OpenRouterSignIn`
      starts a loopback listener → the browser opens the page (`browser.rs`: `xdg-open` / `open` /

@@ -123,7 +123,12 @@ goes through one place, and you can keep several accounts per provider (e.g. *wo
 | Cloud account | Anthropic or other models via AWS Bedrock, Google Vertex AI, Azure / Microsoft Foundry | use the cloud's own credentials/profile |
 | Sign-in (OAuth) | Providers that officially allow third-party apps to sign in | browser or device-code login, tokens refreshed automatically |
 | Local | Ollama, LM Studio, llama.cpp server | base URL, no secret |
-| Environment | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, … | picked up automatically as a read-only account |
+| Environment | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | picked up automatically as a read-only account |
+
+**Model providers so far:** Anthropic (Messages API), Google Gemini (its native API), OpenAI
+(the Responses API), Mistral, Groq, OpenRouter, any OpenAI-compatible server you name, and local
+servers (LM Studio, Ollama). Each is set up from the setup screen (`ctrl-a`): key, then a model
+from the provider's own list.
 
 Secrets live in the OS keychain (Linux Secret Service, macOS Keychain, Windows Credential
 Manager), never in plain-text config, never in logs, never in the sandbox, never in the model's

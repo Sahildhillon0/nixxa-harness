@@ -493,7 +493,7 @@ Any account, any provider, any integration — and as many per provider as the u
 | `Cloud` | Bedrock, Vertex AI, Azure / Microsoft Foundry | a reference to the cloud's own profile/credentials (Nixxa does not copy them) |
 | `SignIn` | providers that officially allow third-party OAuth sign-in. First: OpenRouter's OAuth PKCE flow (Stage 3), which issues a user-controlled key | the key or token in the OS keychain; refresh where a provider issues expiring tokens (Stage 9) |
 | `Local` | Ollama, LM Studio, llama.cpp | base URL only |
-| `Env` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, … | not stored; read at startup, shown as a read-only account |
+| `Env` | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` (not `GOOGLE_API_KEY`, D-102) | not stored; read at startup, shown as a read-only account |
 
 Each brain provider adapter and each knowledge source declares which methods it accepts. The
 accounts module stays generic; a provider-specific sign-in flow lives in
@@ -1156,9 +1156,16 @@ Every stage ends with something that runs and a checklist that must be true befo
     registry sharded per provider within Windows' entry limit and migrated from Stage 3, an OS
     lock against two instances, renewing (once per account) and revoking sign-in tokens, the
     encrypted-file fallback with its setup step. Subscription sign-in was checked per provider:
-    nothing Nixxa can build now. In review.
-  - PR B, the providers (Gemini first); PR C, the accounts screen, switching, per-account cost
-    and local-model profiles; PR D, the cloud routes.
+    nothing Nixxa can build now.
+    Merged (PR #33).
+  - **PR B, the providers (D-098 to D-102):** the transport follows no redirect and sends no key
+    over plain http except to this machine, for every provider; Gemini through its native API
+    with thought signatures sent back on their parts; OpenAI through the Responses API with
+    encrypted reasoning carried between steps; Mistral, Groq and any OpenAI-compatible server
+    through Chat Completions with their quirks in one place; price tables; env accounts and a
+    setup entry for each. In review.
+  - PR C, the accounts screen, switching, per-account cost and local-model profiles; PR D, the
+    cloud routes.
 
 ### Stage 10 — Code intelligence
 - **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and
