@@ -1,4 +1,4 @@
-//! The verify loop (#7, D-084, D-085): the confirmed checks run after a turn whose checkpoint
+//! The verify loop (#7, D-085, D-086): the confirmed checks run after a turn whose checkpoint
 //! diff shows a change (a plan's included), through the gate, with output scrubbed and cut; a
 //! failure gives the agent a fix turn, within a budget shared with wake-ups; the user writing
 //! cancels a pending fix turn; the last result is always reported.

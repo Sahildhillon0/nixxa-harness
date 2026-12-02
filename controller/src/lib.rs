@@ -65,7 +65,7 @@ const INTERRUPTED: &str = "interrupted by the user";
 /// What an action that never ran is told when the turn stopped before it.
 const NOT_RUN: &str = "not run: the turn stopped before this action";
 
-/// The result of an action proposed in the same step as a plan (D-083).
+/// The result of an action proposed in the same step as a plan (D-084).
 const BESIDE_A_PLAN: &str = "not run: it was proposed in the same step as a plan. Read first, then propose the \
      plan in a step of its own; put changes in the plan";
 
@@ -137,9 +137,9 @@ pub enum Command {
     /// the agent is told what changed. Between turns only, like [`Command::Note`].
     Policy(Box<ProjectPolicy>),
     /// The approval mode changed (shift-tab). Takes effect at once, from the running turn's next
-    /// step: Plan offers the agent only reading and a plan (D-082).
+    /// step: Plan offers the agent only reading and a plan (D-083).
     Mode(ApprovalMode),
-    /// The project's checks the user confirmed (D-084), as command lines: they run after a turn
+    /// The project's checks the user confirmed (D-085), as command lines: they run after a turn
     /// that changed files. Empty: none run. Only confirmed checks are ever sent.
     Checks(Vec<String>),
 }
@@ -167,9 +167,9 @@ pub struct ControllerConfig {
     /// The project policy in force (#5): the user's and the project's rules, layered by the
     /// harness. Enforced at the gate; its prose goes into the instructions, scrubbed.
     pub policy: ProjectPolicy,
-    /// The project's checks the user confirmed (D-084); none until they do.
+    /// The project's checks the user confirmed (D-085); none until they do.
     pub checks: Vec<String>,
-    /// How much a loop of checks and fix turns may take (D-085).
+    /// How much a loop of checks and fix turns may take (D-086).
     pub check_budget: CheckBudget,
 }
 
@@ -225,7 +225,7 @@ enum Opening {
     User(UserMessage),
     /// Jobs the agent was waiting on ended; these woke it.
     Wake(Vec<JobId>),
-    /// The project's checks failed after the last turn: the note for the agent (D-085).
+    /// The project's checks failed after the last turn: the note for the agent (D-086).
     Fix(String),
 }
 
@@ -287,14 +287,14 @@ pub struct Controller {
     project_rules: String,
     /// The approval mode, shared with [`Controller::run`] so a change reaches a running turn.
     mode: Arc<std::sync::Mutex<ApprovalMode>>,
-    /// Whether a plan was approved and ran in this turn: anything after it asks (D-083).
+    /// Whether a plan was approved and ran in this turn: anything after it asks (D-084).
     plan_ran: bool,
     /// Whether an action that changes files ran in this turn: what decides the checks when the
-    /// sandbox keeps no checkpoints (D-085).
+    /// sandbox keeps no checkpoints (D-086).
     files_changed: bool,
     /// The checkpoint at the start of this turn: its diff to now decides the checks.
     turn_start: Option<CheckpointId>,
-    /// The loop of checks and fix turns so far (D-085).
+    /// The loop of checks and fix turns so far (D-086).
     spend: checks::Spend,
     /// Whether this turn is a fix turn.
     fixing: bool,
@@ -520,7 +520,7 @@ impl Controller {
         *self.mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
     }
 
-    /// A plan the agent proposed (D-083): checked before the user sees it, then approved,
+    /// A plan the agent proposed (D-084): checked before the user sees it, then approved,
     /// changed or turned down by the user, then run step by step through the ordinary action
     /// path, so each step is recorded, scrubbed and answered like any action.
     async fn run_plan(&mut self, turn: &TurnId, proposed: Plan) -> Flow {
@@ -661,7 +661,7 @@ impl Controller {
         Flow::Continue
     }
 
-    /// After a turn (D-085): when the project has confirmed checks and the turn changed files,
+    /// After a turn (D-086): when the project has confirmed checks and the turn changed files,
     /// runs them; returns the note for a fix turn when they fail and the budget allows one.
     async fn after_turn(&mut self, turn: &TurnId) -> Option<String> {
         let fixing = std::mem::take(&mut self.fixing);
@@ -724,7 +724,7 @@ impl Controller {
     }
 
     /// Whether this turn changed files: its start checkpoint's diff to now, or, without
-    /// checkpoints, whether an action that changes files ran (D-085).
+    /// checkpoints, whether an action that changes files ran (D-086).
     async fn changed(&self) -> bool {
         match &self.turn_start {
             Some(start) => match self.sandbox.diff(start, None).await {
@@ -735,7 +735,7 @@ impl Controller {
         }
     }
 
-    /// Runs the confirmed checks, each through the gate (D-084): a refused one doesn't run, one
+    /// Runs the confirmed checks, each through the gate (D-085): a refused one doesn't run, one
     /// the policy asks about asks, the rest run without asking because the user confirmed them.
     async fn run_checks(&mut self, turn: &TurnId) -> Vec<checks::Ran> {
         let mut ran = Vec::new();
@@ -792,7 +792,7 @@ impl Controller {
     }
 
     /// The user wrote before a fix turn started: none starts, and the agent gets the failures
-    /// before the user's message (D-085).
+    /// before the user's message (D-086).
     async fn fix_cancelled(&mut self, note: String) {
         let turn = TurnId::new(format!("note-{}", self.next_turn));
         let failing = std::mem::take(&mut self.failing);
@@ -854,7 +854,7 @@ impl Controller {
         let mut shutting_down = false;
         // Turns started for ended jobs since the user last wrote.
         let mut wakes = 0u32;
-        // A fix turn waiting to start after failed checks (D-085).
+        // A fix turn waiting to start after failed checks (D-086).
         let mut fix: Option<String> = None;
         while !shutting_down {
             // A message the user sent meanwhile goes first, and cancels the fix turn.
@@ -978,7 +978,7 @@ impl Controller {
         let mut wake_at: Option<tokio::time::Instant> = None;
         loop {
             let due = jobs::lock(&self.jobs).wake_due();
-            // Planning is the user's to start: a job's end never starts a planning turn (D-083).
+            // Planning is the user's to start: a job's end never starts a planning turn (D-084).
             let planning = self.mode() == ApprovalMode::Plan;
             if due && !planning && wakes < self.config.max_wakes {
                 // Wait a moment for others ending close behind: one turn for all of them.
@@ -1252,7 +1252,7 @@ impl Controller {
                             proposed = Some(plan);
                         }
                         Intent::Plan { .. } => self.notes.push(PLAN_IGNORED.into()),
-                        // The agent can fix it: told why, at its next step (D-083).
+                        // The agent can fix it: told why, at its next step (D-084).
                         Intent::InvalidPlan { why } if self.mode() == ApprovalMode::Plan => {
                             self.notes.push(format!("Your plan couldn't be read: {why}. Fix it and propose it again."));
                             let outcome = PlanOutcome::Invalid { reasons: vec![why] };
@@ -1322,7 +1322,7 @@ impl Controller {
     }
 
     /// [`Self::act`], and the action's outcome. `approved`: a step of a plan the user approved
-    /// as a whole (D-083), so nothing asks; the gate's refusals still stand.
+    /// as a whole (D-084), so nothing asks; the gate's refusals still stand.
     async fn run_action(&mut self, turn: &TurnId, request: ActionRequest, approved: bool) -> (Flow, Outcome) {
         let (verdict, asking) = policy::gate(&request, &self.config.policy, &self.config.workspace.root);
         let (verdict, asking) = if approved {
@@ -1406,7 +1406,7 @@ impl Controller {
         (flow, outcome)
     }
 
-    /// The approval mode's say on an action the gate would ask about (D-082, D-083). While
+    /// The approval mode's say on an action the gate would ask about (D-083, D-084). While
     /// planning, reading needs no approval and anything else is refused, to be put in a plan; once
     /// a plan has run in this turn, anything else asks, even in Auto.
     async fn mode_rule(&self, request: &ActionRequest, verdict: Verdict, asking: Asking) -> (Verdict, Asking) {
@@ -1656,7 +1656,7 @@ impl Controller {
     async fn build_context(&self) -> Context {
         let mut knowledge_tools = self.knowledge.tools().await;
         let mut sandbox_actions = self.sandbox.capabilities().actions;
-        // While planning, only what reads is offered, and a way to propose the plan (D-082).
+        // While planning, only what reads is offered, and a way to propose the plan (D-083).
         let planning = self.mode() == ApprovalMode::Plan;
         if planning {
             sandbox_actions.retain(|kind| plan::READ_ONLY.contains(kind));

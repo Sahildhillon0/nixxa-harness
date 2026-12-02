@@ -18,9 +18,9 @@ Linux, macOS and Windows. See
 
 **Stage 8:** plan mode, where the agent only reads until it proposes one plan, checked before it
 is shown, approved once (whole, with steps removed or commands edited) and run as ordinary
-actions (D-082, D-083); the project's checks, run only once the user confirms them, after a turn
-that changed files, with fix turns within a budget shared with wake-ups (D-084, D-085); the plan
-view and the loop in the harness (D-086). Next: Stage 9 (LSP and repo map).
+actions (D-083, D-084); the project's checks, run only once the user confirms them, after a turn
+that changed files, with fix turns within a budget shared with wake-ups (D-085, D-086); the plan
+view and the loop in the harness (D-087). Next: Stage 9 (accounts and providers).
 
 **Stage 7:**
 - PR A, patches and undo: `SandboxAction::Patch` against the file's SHA-256 (the `edit_file`

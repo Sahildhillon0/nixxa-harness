@@ -137,7 +137,7 @@ user's terminal, other sessions' jobs).
   refused or asked, the prose labelled and scrubbed, an accepted change, the step budget, a broken
   policy); break-to-fail for the gate check, path normalisation and the broken policy.
 
-## Stage 8: plan mode and the verify loop (D-082 to D-085)
+## Stage 8: plan mode and the verify loop (D-083 to D-086)
 
 - **The mode** (`Command::Mode`, from the running turn's next step): while planning,
   `build_context` offers only the reads in `plan::READ_ONLY`, the knowledge tools that change
@@ -155,7 +155,7 @@ user's terminal, other sessions' jobs).
   (`fix_cancelled`).
 - **Tests:** `tests/plan.rs`, `tests/checks.rs` (with the Stage 8 exit test), `tests/common`.
 
-Not yet: token/time/cost budgets and LOCKED (Stage 14), retries, session write-back (Stage 10).
+Not yet: token/time/cost budgets and LOCKED (Stage 14), retries, session write-back (Stage 11).
 
 Tests: `cargo test -p nixxa-controller`. The fakes live in `tests/controller.rs` because the
 controller may depend only on `contracts`.

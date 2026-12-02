@@ -41,7 +41,7 @@ pub(crate) enum UiEvent {
     /// The policy files, read again (#5).
     PolicyRead {
         sources: crate::policy::Sources,
-        /// The checks found now, and whether the user confirmed them (D-084).
+        /// The checks found now, and whether the user confirmed them (D-085).
         checks: (Option<crate::checks::Checks>, bool),
     },
     /// The sandbox applied an accepted policy's protected paths (restarting to mount them), or

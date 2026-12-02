@@ -1,4 +1,4 @@
-//! The project's checks (#7, D-084): which commands, and the user's confirmation of them.
+//! The project's checks (#7, D-085): which commands, and the user's confirmation of them.
 //!
 //! The checks are the policy's `checks` (AGENTS.md and the user's `policy.toml`), or else
 //! detected: `Cargo.toml` → `cargo test` and `cargo clippy`; `package.json` → its `test` and

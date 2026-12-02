@@ -8,7 +8,7 @@ Turns a `Context` into a stream of brain events ending in an `Intent` (say / act
 | **Does not own** | Executing actions, policy decisions, storage |
 | **Contract** | Implements `Brain` |
 | **Depends on** | `contracts` only (gets `Credentials` from the harness) |
-| **Comes alive** | Fake in Stage 2, first provider in Stage 3, all providers and local-model profiles in Stage 13 |
+| **Comes alive** | Fake in Stage 2, first provider in Stage 3, all providers and local-model profiles in Stage 9 |
 
 See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
 
@@ -143,7 +143,7 @@ ANTHROPIC_API_KEY=… cargo test -p nixxa-brain -- --ignored live_conformance
 ANTHROPIC_API_KEY=… cargo test -p nixxa-brain -- --ignored live_tool_loop   # request 1 calls a tool, request 2 replays it
 ```
 
-**Plan mode (Stage 8, D-082, D-083):** when `Context.planning` is set, both providers offer
+**Plan mode (Stage 8, D-083, D-084):** when `Context.planning` is set, both providers offer
 `propose_plan` (and only then); its input is checked strictly in `providers/common/tools.rs`
 (`to_intent`, shared by both streams) and becomes `Intent::Plan`. A stored `Content::Plan` is sent
 back as the agent's own text (`history::plan_text`). `ScriptedBrain` acts only with the tools it

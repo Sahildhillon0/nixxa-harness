@@ -312,10 +312,10 @@ removes what was created since; an older checkpoint restores after a newer one; 
   Approved(Plan) | Rejected | Feedback(String)` (an approved plan may only drop steps and edit
   commands); events `PlanProposed { turn, plan }`, `PlanStepStarted { turn, step }`, `PlanEnded {
   turn, outcome: PlanOutcome }`. The brain suite now checks that a brain acts only with what was
-  offered and plans only while planning, with two buggy fakes it catches (D-082, D-083).
+  offered and plans only while planning, with two buggy fakes it catches (D-083, D-084).
 - **The verify loop (#7):** `Event::CheckRun { turn, command, exit_code, duration_ms, output }`,
   `Event::ChecksEnded { turn, outcome: ChecksOutcome::Green | Fixing | StillFailing }`,
-  `RedactionSource::CheckOutput { command }` (D-084, D-085).
+  `RedactionSource::CheckOutput { command }` (D-085, D-086).
 
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
@@ -378,7 +378,7 @@ sandbox action or knowledge call and records the interruption.
     in Ask, Auto and wake-up turns, with the rule and its source; `ask_read` and `ask_commands`
     ask even in Auto; while a policy file can't be read, everything asks;
   - in plan mode, **"is this in the approved plan?"** (#2). Anything outside the plan falls
-    back to Ask. *Done in Stage 8 (D-082, D-083):* while planning, reads need no approval and
+    back to Ask. *Done in Stage 8 (D-083, D-084):* while planning, reads need no approval and
     anything else is refused; an approved plan's steps run without asking (the gate still
     refuses); after a plan, anything else asks, even in Auto.
 - **Before step 4:** a **checkpoint** is taken before any action that can change files (#15).
@@ -390,13 +390,13 @@ sandbox action or knowledge call and records the interruption.
   turns, which files went back.
 - **After a turn that changed files:** the **verify loop** runs the project's checks (#7) and
   LSP diagnostics (#8). Failures go back to step 2, until they pass or the loop budget runs out.
-  *Done in Stage 8 (D-084, D-085) for the checks:* only the ones the user confirmed, after a turn
+  *Done in Stage 8 (D-085, D-086) for the checks:* only the ones the user confirmed, after a turn
   whose checkpoint diff shows a change; a failure starts a fix turn within the budget, which
-  counts toward the wake-up cap; the user writing cancels a pending one. LSP comes with Stage 9.
+  counts toward the wake-up cap; the user writing cancels a pending one. LSP comes with Stage 10.
 - **Plan mode** inserts a phase before execution. The agent investigates read-only (reads,
   lists and LSP queries need no approval), then returns `Intent::Plan`: ordered edits (as
   diffs) and commands. The user approves, edits or rejects the plan as a whole; the approved
-  steps then run without per-step prompts. *Done in Stage 8 (D-083):* the plan is checked before
+  steps then run without per-step prompts. *Done in Stage 8 (D-084):* the plan is checked before
   it is shown, and each approved step runs through steps 3 to 5 like any action.
 
 ---
@@ -419,7 +419,7 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
   flows both ways between Claude Code and Nixxa.
 - **Reached via:** claude-mem's local worker service (host/port read from claude-mem's own
   settings file in its data directory) and its MCP search server. The exact API is pinned
-  against a specific claude-mem version in Stage 10 and covered by a contract test.
+  against a specific claude-mem version in Stage 11 and covered by a contract test.
 - **Discovery (all OSs):** data directory `~/.claude-mem` (`%USERPROFILE%\.claude-mem` on
   Windows), overridable by `CLAUDE_MEM_DATA_DIR` or Nixxa config.
 
@@ -480,7 +480,7 @@ Any account, any provider, any integration — and as many per provider as the u
 |---|---|---|
 | `ApiKey` | Anthropic Console, OpenAI, Gemini, OpenRouter, Mistral, Groq, Context7, OpenAI-compatible endpoints | key in OS keychain |
 | `Cloud` | Bedrock, Vertex AI, Azure / Microsoft Foundry | a reference to the cloud's own profile/credentials (Nixxa does not copy them) |
-| `SignIn` | providers that officially allow third-party OAuth sign-in. First: OpenRouter's OAuth PKCE flow (Stage 3), which issues a user-controlled key | the key or token in the OS keychain; refresh where a provider issues expiring tokens (Stage 13) |
+| `SignIn` | providers that officially allow third-party OAuth sign-in. First: OpenRouter's OAuth PKCE flow (Stage 3), which issues a user-controlled key | the key or token in the OS keychain; refresh where a provider issues expiring tokens (Stage 9) |
 | `Local` | Ollama, LM Studio, llama.cpp | base URL only |
 | `Env` | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, … | not stored; read at startup, shown as a read-only account |
 
@@ -593,7 +593,7 @@ recorded in the DESIGN.md decision log before it is built.
 - **Stage 7:** checkpoints are taken and restored on the host, over the directory the sandbox
   mounts, through descriptor-relative calls that never follow a link (D-071). The store is
   never mounted into the sandbox. Patches stay in the daemon (protocol version 5).
-- **Stage 12:** background sessions. A long-running `nixxa` service hosts the controllers, and
+- **Stage 13:** background sessions. A long-running `nixxa` service hosts the controllers, and
   the TUI becomes a client that can detach and re-attach. Until then, background work lives
   inside a running TUI.
 - **Stage 16:** backends for macOS (Seatbelt profile) and Windows (AppContainer or
@@ -668,7 +668,7 @@ nixxa-harness/
 
 ## 11. Planned capabilities
 
-Re-planned on 2026-11-23 (D-060). Each capability fits inside the existing modules: no new
+Re-planned on 2026-11-23 (D-060); accounts and providers moved up to Stage 9 on 2026-12-02 (D-082). Each capability fits inside the existing modules: no new
 crate, and the dependency rule doesn't change. Contract changes are listed in §3 and land with
 their stage.
 
@@ -682,11 +682,11 @@ their stage.
 | 5 | Project policy file (`AGENTS.md`) | harness, controller, sandbox | 7 |
 | 2 | Plan / dry-run mode: approve the whole plan at once | contracts, brain, controller, harness | 8 |
 | 7 | Auto test/lint loop within a budget | controller | 8 |
-| 8 | LSP diagnostics and a repo map | sandbox | 9 |
-| 10 | User-added MCP servers, skills and slash commands | knowledge, harness | 11 |
-| 6 | Parallel agents: git worktrees, each in its own sandbox, with a merge review; parallel sessions on different tasks | controller, harness | 12 |
-| 9 | Background sessions (detach and re-attach) | harness | 12 |
-| 13 | Local-model profiles | brain, harness | 13 |
+| 13 | Local-model profiles | brain, harness | 9 |
+| 8 | LSP diagnostics and a repo map | sandbox | 10 |
+| 10 | User-added MCP servers, skills and slash commands | knowledge, harness | 12 |
+| 6 | Parallel agents: git worktrees, each in its own sandbox, with a merge review; parallel sessions on different tasks | controller, harness | 13 |
+| 9 | Background sessions (detach and re-attach) | harness | 13 |
 | 4 | Session replay and audit export | db, harness | 14 |
 | 11 | Editor integration through the Agent Client Protocol | harness | 15 |
 | 12 | GitHub Action / CI mode | harness | 15 |
@@ -744,7 +744,7 @@ their stage.
 - **Notifications** (desktop notification where available, the terminal bell, a status-bar
   badge) fire when a job, a turn or a test loop finishes while the user is away from the pane.
   *Done for jobs and turns (D-069); the test loop (Stage 8) adds a `Finished` kind.*
-- **Background sessions (Stage 12)** keep whole agent runs going without the TUI open. This
+- **Background sessions (Stage 13)** keep whole agent runs going without the TUI open. This
   needs the long-running `nixxa` service (§7).
 
 ### #15 Patch action and undo (contracts + sandbox + controller + harness)
@@ -828,7 +828,7 @@ their stage.
   - A step whose file changed since the plan was made (hash mismatch) stops for re-planning.
   - Any action outside the plan falls back to Ask.
   - The verify loop (#7) runs at the end.
-- **Done (D-082, D-083, D-086):** investigation offers only reads (commands are refused until
+- **Done (D-083, D-084, D-087):** investigation offers only reads (commands are refused until
   there is a read-only exec layer); `propose_plan` only while planning; the plan checked before
   it is shown (gate, protected paths, hashes, ids, the step budget) and sent back to the agent
   when it can't run; approval whole, with steps removed or commands edited (gated again); steps
@@ -847,7 +847,7 @@ their stage.
   last result is reported either way.
 - **Approval:** the checks run without per-run approval because the user configured them, but
   each run is shown.
-- **Done (D-084, D-085):** the policy's checks or the detected ones, run only once the user
+- **Done (D-085, D-086):** the policy's checks or the detected ones, run only once the user
   confirms them for the project (a fingerprint of the commands and the `package.json` scripts
   behind them, in `<config dir>/nixxa/checks-confirmed`; any change asks again); through the
   gate; after a turn whose checkpoint diff shows a change; output scrubbed and cut; a fix turn
@@ -1113,55 +1113,13 @@ Every stage ends with something that runs and a checklist that must be true befo
 - **Exit:** in Plan, the agent investigates read-only, proposes edits and commands as one plan,
   which is approved once and executed. The checks then run, and failures are fixed within the
   budget. It ends green, or says why not.
-- **PR #31 (D-082 to D-086):** plan mode and the verify loop, in review. The exit criterion is
+- **PR #31 (D-083 to D-087):** plan mode and the verify loop, in review. The exit criterion is
   `controller/tests/checks.rs` `stage_eight_plan_approved_once_then_checks_fixed_within_the_budget_end_green`:
   in Plan the agent reads, one plan is approved and runs, the checks fail, the fix turn plans and
   is approved, and the checks end green; `tests/plan.rs` covers each plan rule and
   `tests/checks.rs` each loop rule, with break-to-fail for every one.
 
-### Stage 9 — Code intelligence
-- **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and
-  hover as actions.
-- **The repo map.**
-- **CodeGraph** (detect `.codegraph/`, its tools, a user-triggered indexing command) and
-  **Context7** (resolve-library and query-docs, optional API key from `accounts`).
-- **Exit:**
-  - after an edit, the agent sees and fixes a compiler diagnostic without running a build;
-  - a session starts with a repo map;
-  - in an indexed repo, "who calls X" goes through CodeGraph;
-  - a named library's docs come from Context7.
-
-### Stage 10 — Knowledge: personal (Obsidian + claude-mem)
-- `knowledge` crate with its MCP client (stdio + HTTP) and source-status reporting.
-- Obsidian: cross-OS vault discovery, search/read/links, project-note primer, session-note
-  write-back.
-- claude-mem: discovery, primer, search/timeline/get tools, session write-back.
-- **Exit:** on a fresh machine with Obsidian and claude-mem installed, Nixxa finds both with
-  zero config on Linux, macOS and Windows; a session starts primed with memory and the
-  project note, and ends with a note in the vault and a session in claude-mem that Claude
-  Code can then find. With neither installed, Nixxa starts normally and says so.
-
-### Stage 11 — Extensibility: MCP servers, skills, slash commands
-- User-added MCP servers (#10), on the host or in the sandbox.
-- Skills (user and project).
-- Built-in and user slash commands.
-- **Exit:**
-  - a user-added stdio MCP server's tool is called through the policy gate;
-  - a skill is loaded on demand;
-  - a user command expands its template;
-  - a project skill asks before its first use.
-
-### Stage 12 — Parallel and background agents
-- **Tabs:** several sessions at once.
-- **Worktrees:** one per agent, each in its own sandbox, with the merge review screen (#6).
-- **Background sessions:** the long-running `nixxa` service, a detachable TUI, and
-  notifications (#9).
-- **Exit:**
-  - two agents work on two branches of one repo at once, each in its own sandbox;
-  - the user reviews both diffs and merges one;
-  - a session keeps running after the TUI quits, and re-attaches.
-
-### Stage 13 — Accounts, providers and local-model profiles
+### Stage 9 — Accounts, providers and local-model profiles
 - Provider adapters: Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, any
   OpenAI-compatible endpoint, local (Ollama / LM Studio), and cloud routes (Bedrock, Vertex
   AI, Azure / Microsoft Foundry).
@@ -1175,6 +1133,48 @@ Every stage ends with something that runs and a checklist that must be true befo
   single session, restart, and everything is still there — on Linux, macOS and Windows — with
   a test proving no secret appears in logs, the db, or the model's context. A local model runs
   with its profile's real context size.
+
+### Stage 10 — Code intelligence
+- **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and
+  hover as actions.
+- **The repo map.**
+- **CodeGraph** (detect `.codegraph/`, its tools, a user-triggered indexing command) and
+  **Context7** (resolve-library and query-docs, optional API key from `accounts`).
+- **Exit:**
+  - after an edit, the agent sees and fixes a compiler diagnostic without running a build;
+  - a session starts with a repo map;
+  - in an indexed repo, "who calls X" goes through CodeGraph;
+  - a named library's docs come from Context7.
+
+### Stage 11 — Knowledge: personal (Obsidian + claude-mem)
+- `knowledge` crate with its MCP client (stdio + HTTP) and source-status reporting.
+- Obsidian: cross-OS vault discovery, search/read/links, project-note primer, session-note
+  write-back.
+- claude-mem: discovery, primer, search/timeline/get tools, session write-back.
+- **Exit:** on a fresh machine with Obsidian and claude-mem installed, Nixxa finds both with
+  zero config on Linux, macOS and Windows; a session starts primed with memory and the
+  project note, and ends with a note in the vault and a session in claude-mem that Claude
+  Code can then find. With neither installed, Nixxa starts normally and says so.
+
+### Stage 12 — Extensibility: MCP servers, skills, slash commands
+- User-added MCP servers (#10), on the host or in the sandbox.
+- Skills (user and project).
+- Built-in and user slash commands.
+- **Exit:**
+  - a user-added stdio MCP server's tool is called through the policy gate;
+  - a skill is loaded on demand;
+  - a user command expands its template;
+  - a project skill asks before its first use.
+
+### Stage 13 — Parallel and background agents
+- **Tabs:** several sessions at once.
+- **Worktrees:** one per agent, each in its own sandbox, with the merge review screen (#6).
+- **Background sessions:** the long-running `nixxa` service, a detachable TUI, and
+  notifications (#9).
+- **Exit:**
+  - two agents work on two branches of one repo at once, each in its own sandbox;
+  - the user reviews both diffs and merges one;
+  - a session keeps running after the TUI quits, and re-attaches.
 
 ### Stage 14 — Policy, replay and audit
 - Approval modes (adds LOCKED), per-action and per-source rules (including "never send this

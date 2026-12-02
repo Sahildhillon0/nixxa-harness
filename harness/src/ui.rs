@@ -1169,7 +1169,7 @@ fn draw_policy(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     let width = over.width.min(110);
     let inner = usize::from(width.saturating_sub(2));
     let mut shown = app.policy.lines();
-    // The project's checks (D-084): what runs after a turn that changes files, and whether the
+    // The project's checks (D-085): what runs after a turn that changes files, and whether the
     // user confirmed it.
     if let Some((checks, confirmed)) = &app.checks {
         shown.push((Tone::Plain, String::new()));
@@ -1226,7 +1226,7 @@ fn state_line(state: &SetupState, idle: &str, checking: &str, theme: Theme) -> L
     }
 }
 
-/// The plan view (D-086), over the panes: the summary, then each step (a patch as its diff, a
+/// The plan view (D-087), over the panes: the summary, then each step (a patch as its diff, a
 /// command as its text), with what the user removed or edited. Everything in it is the agent's:
 /// every string goes through `safe::line`.
 fn draw_plan(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {

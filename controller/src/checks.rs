@@ -1,4 +1,4 @@
-//! The verify loop (#7, D-084, D-085) apart from running it: the budget, how a check's output is
+//! The verify loop (#7, D-085, D-086) apart from running it: the budget, how a check's output is
 //! cut for the agent, and what the agent is told.
 
 use std::time::{Duration, Instant};

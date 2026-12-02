@@ -97,7 +97,7 @@ pub(crate) struct Workplace {
     /// The policy in force here (#5): every session this workplace starts gets it, and a change
     /// the user accepts reaches the next ones too.
     policy: Arc<std::sync::Mutex<ProjectPolicy>>,
-    /// The project's checks the user confirmed (D-084): every session this workplace starts
+    /// The project's checks the user confirmed (D-085): every session this workplace starts
     /// runs them; none until confirmed.
     checks: Arc<std::sync::Mutex<Vec<String>>>,
     fake: bool,

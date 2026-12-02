@@ -8,7 +8,7 @@
 //! which the controller runs between turns. Everything shown that came from the workspace or
 //! the agent (paths, diffs, link targets, commands) is drawn through `safe::line`.
 //!
-//! It is a small, replaceable piece: `/undo` is the only slash command until Stage 11's command
+//! It is a small, replaceable piece: `/undo` is the only slash command until Stage 12's command
 //! system.
 
 use crossterm::event::{KeyCode, KeyEvent};

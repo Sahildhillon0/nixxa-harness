@@ -1,4 +1,4 @@
-//! Plan mode (#2, D-082, D-083): investigation only reads; a plan is checked before it is shown,
+//! Plan mode (#2, D-083, D-084): investigation only reads; a plan is checked before it is shown,
 //! approved once (whole, or with steps removed and commands edited), and run through the
 //! ordinary action path, so each step is recorded and answered; a stale hash, a failed command or
 //! an interrupt stops it; anything after it asks, even in Auto.

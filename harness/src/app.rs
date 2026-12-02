@@ -109,11 +109,11 @@ pub(crate) enum Happening {
     /// A secret was replaced before it reached the agent, or sent as it is at the user's choice
     /// (D-077).
     Redacted { kind: String, from: String, placeholder: String, sent: bool },
-    /// The agent proposed a plan; its steps follow as actions (D-086).
+    /// The agent proposed a plan; its steps follow as actions (D-087).
     Plan { summary: String, steps: usize },
     /// A plan ended.
     PlanEnded { what: String, how: String, ok: bool },
-    /// A run of the project's checks ended (D-085).
+    /// A run of the project's checks ended (D-086).
     Checks { text: String, ok: bool },
 }
 
@@ -249,7 +249,7 @@ pub(crate) struct App {
     approvals: VecDeque<PendingApproval>,
     /// A plan waiting for the user (plan mode, #2), and its view.
     pub(crate) plan: Option<(PendingPlanApproval, PlanView)>,
-    /// The project's checks (D-084): found, and whether the user confirmed them.
+    /// The project's checks (D-085): found, and whether the user confirmed them.
     pub(crate) checks: Option<(crate::checks::Checks, bool)>,
     /// The checks loop, for the status bar: `checks: green`, `checks: fixing (3 left)`…
     pub(crate) checks_status: Option<(String, bool)>,
@@ -587,7 +587,7 @@ impl App {
         self.plan = Some((prompt, view));
     }
 
-    /// The checks found for this project, and whether the user confirmed them (D-084). Said once
+    /// The checks found for this project, and whether the user confirmed them (D-085). Said once
     /// when found, again when they change.
     pub(crate) fn checks_found(&mut self, found: Option<crate::checks::Checks>, confirmed: bool) -> Vec<Effect> {
         let before = self.checks.as_ref().map(|(checks, ok)| (checks.fingerprint.clone(), *ok));
@@ -1101,7 +1101,7 @@ impl App {
     }
 
     fn policy_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        // `c`: confirm the project's checks (D-084).
+        // `c`: confirm the project's checks (D-085).
         if key.code == KeyCode::Char('c') && self.checks.as_ref().is_some_and(|(_, confirmed)| !confirmed) {
             return vec![Effect::ConfirmChecks];
         }

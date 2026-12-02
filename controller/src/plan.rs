@@ -1,4 +1,4 @@
-//! Plan mode (#2, D-082, D-083) on the controller's side, apart from the loop: which actions
+//! Plan mode (#2, D-083, D-084) on the controller's side, apart from the loop: which actions
 //! investigation allows, what a plan must be before it is shown, what an approved plan may
 //! differ in, and when a step stops the run.
 
@@ -216,7 +216,7 @@ mod tests {
             },
         };
         assert!(reads_only(&read, &tools));
-        assert!(!reads_only(&exec, &tools), "commands aren't investigation (D-082)");
+        assert!(!reads_only(&exec, &tools), "commands aren't investigation (D-083)");
         assert!(reads_only(&call("search"), &tools));
         assert!(!reads_only(&call("write"), &tools), "a mutating tool");
         assert!(!reads_only(&call("unknown"), &tools), "unknown counts as mutating");

@@ -54,9 +54,9 @@ pub(crate) enum Finished {
     Job { job: String, exit_code: Option<i32>, command: String },
     /// A turn ended; `woken` when the controller had started it for ended jobs.
     Turn { woken: bool },
-    /// An approved plan ran to its end, or stopped (D-086).
+    /// An approved plan ran to its end, or stopped (D-087).
     Plan { finished: bool },
-    /// A run of the project's checks ended: green, or still failing (D-085).
+    /// A run of the project's checks ended: green, or still failing (D-086).
     Checks { green: bool },
 }
 

@@ -1,4 +1,4 @@
-//! The plan view (plan mode, #2, D-086): the plan the agent proposed, step by step (a patch as
+//! The plan view (plan mode, #2, D-087): the plan the agent proposed, step by step (a patch as
 //! its diff, a command as its text), and the user's answer: approve it whole or with steps
 //! removed and commands edited, reject it, or send feedback for a new plan. No I/O: the answer
 //! goes back through the pending approval.
