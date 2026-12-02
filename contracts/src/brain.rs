@@ -24,12 +24,11 @@ pub enum Intent {
         /// Short summary of what was done.
         summary: String,
     },
-    /// Propose a plan to be approved as a whole (plan mode).
+    /// Propose a plan to be approved as a whole (plan mode, #2). Only when the context says
+    /// the agent is [`planning`](crate::Context::planning).
     Plan {
-        /// Short summary.
-        summary: String,
-        /// Ordered steps.
-        steps: Vec<crate::PlanStep>,
+        /// The plan.
+        plan: crate::Plan,
     },
 }
 

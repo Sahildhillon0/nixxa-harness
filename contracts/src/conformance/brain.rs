@@ -1,13 +1,13 @@
 //! Conformance suite for [`Brain`].
 
-use std::collections::HashSet;
-
 use futures::StreamExt;
 
 use super::T0;
 use crate::{AccountRef, Brain, BrainEvent, Context, Intent, Limits, Message, Primer, Role, SessionId};
 
-/// Runs one think step on `brain` with `account` and checks the stream contract.
+/// Runs one think step on `brain` with `account` and checks the stream contract: at least one
+/// intent; no action that wasn't offered (none are, here); no plan unless the context is
+/// planning (it isn't).
 /// Real providers cost money: run this against them only in opt-in tests.
 pub async fn run(brain: &dyn Brain, account: AccountRef) {
     let info = brain.describe();
@@ -22,17 +22,19 @@ pub async fn run(brain: &dyn Brain, account: AccountRef) {
         messages: vec![Message::text(Role::User, "Say hello.", T0)],
         sandbox_actions: vec![],
         knowledge_tools: vec![],
+        planning: false,
         limits: Limits { max_output_tokens: Some(64) },
     };
     let mut stream = brain.think(context).await.expect("think");
     let mut intents = 0;
-    let mut action_ids = HashSet::new();
     while let Some(event) = stream.next().await {
         if let BrainEvent::Intent { intent } = event.expect("stream item") {
             intents += 1;
-            if let Intent::Act { request } = intent {
-                assert!(!request.id.as_str().is_empty(), "Act intents need an action id");
-                assert!(action_ids.insert(request.id.clone()), "action ids must be unique per stream");
+            match intent {
+                // No tools were offered: nothing may be acted on.
+                Intent::Act { request } => panic!("an Act intent for an action that wasn't offered: {request:?}"),
+                Intent::Plan { .. } => panic!("a Plan intent while the context isn't planning"),
+                Intent::Say { .. } | Intent::Done { .. } => {}
             }
         }
     }

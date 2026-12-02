@@ -210,6 +210,11 @@ pub enum RedactionSource {
         /// The file, workspace-relative.
         file: String,
     },
+    /// The output of one of the project's checks, run after a turn (#7).
+    CheckOutput {
+        /// The check's command.
+        command: String,
+    },
 }
 
 #[cfg(test)]

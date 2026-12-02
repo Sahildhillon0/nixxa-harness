@@ -3,8 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccountRef, ActionId, ActionRequest, ApprovalMode, BrainInfo, CheckpointId, JobId, Message, Observation, PlanStep,
-    RedactionSource, SandboxCapabilities, SessionId, SourceInfo, TurnId, Usage, WorkspaceDiff,
+    AccountRef, ActionId, ActionRequest, ApprovalMode, BrainInfo, CheckpointId, ChecksOutcome, JobId, Message,
+    Observation, Plan, PlanOutcome, RedactionSource, SandboxCapabilities, SessionId, SourceInfo, TurnId, Usage,
+    WorkspaceDiff,
 };
 
 /// An event from the controller to the harness (via [`EventSink`](crate::EventSink)).
@@ -169,48 +170,48 @@ pub enum Event {
         /// value; the session's record still holds the placeholder.
         sent: bool,
     },
-    /// A plan was proposed (plan mode).
+    /// The agent proposed a plan and it passed the checks before it is shown (plan mode, #2);
+    /// the user is asked next.
     PlanProposed {
         /// The turn.
         turn: TurnId,
-        /// Short summary.
-        summary: String,
-        /// Ordered steps.
-        steps: Vec<PlanStep>,
+        /// The plan.
+        plan: Plan,
     },
-    /// A plan step started running.
+    /// An approved plan's step started. Its action follows as an ordinary
+    /// [`Event::ActionProposed`], [`Event::ActionStarted`] and [`Event::ActionFinished`].
     PlanStepStarted {
         /// The turn.
         turn: TurnId,
-        /// The step id.
+        /// The step's id.
         step: String,
     },
-    /// A plan step finished running.
-    PlanStepFinished {
+    /// A plan ended: ran, stopped, invalid, rejected, sent back with feedback, or interrupted.
+    PlanEnded {
         /// The turn.
         turn: TurnId,
-        /// The step id.
-        step: String,
+        /// How.
+        outcome: PlanOutcome,
     },
-    /// A plan run stopped.
-    PlanStopped {
-        /// Why.
-        why: String,
-    },
-    /// A check from the verify loop ran.
-    CheckResult {
-        /// The turn, if any.
-        turn: Option<TurnId>,
-        /// The check's name.
-        check: String,
-        /// The command run.
+    /// One of the project's checks ran (#7).
+    CheckRun {
+        /// The turn after which it ran.
+        turn: TurnId,
+        /// The command.
         command: String,
-        /// Exit code.
+        /// Its exit code; `None` when it didn't run to an exit (refused, killed, failed to start).
         exit_code: Option<i32>,
-        /// Duration in ms.
+        /// How long it took.
         duration_ms: u64,
-        /// Trimmed output.
+        /// Its output, scrubbed (D-074) and cut to the start and the end.
         output: String,
+    },
+    /// A run of the checks ended, after the turn they ran for.
+    ChecksEnded {
+        /// That turn.
+        turn: TurnId,
+        /// How.
+        outcome: ChecksOutcome,
     },
     /// A turn finished.
     TurnDone {

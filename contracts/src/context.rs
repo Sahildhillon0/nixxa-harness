@@ -59,6 +59,11 @@ pub struct Context {
     pub sandbox_actions: Vec<SandboxActionKind>,
     /// Knowledge tools available this step (from ready sources only).
     pub knowledge_tools: Vec<ToolSpec>,
+    /// Whether the agent is planning (plan mode, #2): the brain offers a way to propose a plan
+    /// ([`Intent::Plan`](crate::Intent::Plan)) only then, and the actions above are the
+    /// read-only ones.
+    #[serde(default)]
+    pub planning: bool,
     /// Limits.
     pub limits: Limits,
 }

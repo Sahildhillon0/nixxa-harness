@@ -25,7 +25,9 @@ pub trait ApprovalPort: Send + Sync {
     /// Shows the request and the policy's reason, and waits for a decision.
     async fn ask(&self, request: &ActionRequest, reason: &str, asking: Asking) -> Verdict;
 
-    /// Shows a plan and waits for approval, removal, editing, rejection or feedback.
+    /// Shows a plan (plan mode, #2) and waits for the human's answer: approve it whole or with
+    /// steps removed and commands edited, reject it, or send feedback. Never answered by Auto:
+    /// a plan is always the human's to approve.
     async fn ask_plan(&self, plan: &Plan) -> PlanVerdict;
 }
 
