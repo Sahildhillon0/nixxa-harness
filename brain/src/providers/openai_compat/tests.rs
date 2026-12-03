@@ -254,8 +254,6 @@ async fn broken_streams_end_in_one_clear_error() {
         ("stream_error.sse", "model unloaded"),
         ("malformed.sse", "malformed"),
         ("truncated.sse", "ended before"),
-        ("unknown_tool.sse", "not offered"),
-        ("invalid_arguments.sse", "must be a string"),
     ] {
         let fixtures = Fixtures::with(vec![fixture(name)]);
         let items = collect(&local_brain(&fixtures), hello()).await;
@@ -264,6 +262,28 @@ async fn broken_streams_end_in_one_clear_error() {
         assert!(errors[0].to_string().contains(expected), "{name}: {}", errors[0]);
         assert!(items.last().unwrap().is_err(), "{name}: the error ends the stream");
         assert!(!items.iter().any(|i| matches!(i, Ok(BrainEvent::Intent { intent: Intent::Act { .. } }))), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_call_it_cant_run_goes_back_to_the_model_as_its_error_and_the_turn_goes_on() {
+    for (name, tool, why) in [
+        ("unknown_tool.sse", "rm_everything", "isn't offered now"),
+        ("invalid_arguments.sse", "exec", "must be a string"),
+    ] {
+        let fixtures = Fixtures::with(vec![fixture(name)]);
+        let items = collect(&local_brain(&fixtures), hello()).await;
+        assert!(items.iter().all(Result::is_ok), "{name}: no error ends the turn: {items:?}");
+        let unavailable = items.iter().find_map(|i| match i {
+            Ok(BrainEvent::Intent { intent: Intent::Act { request } }) => match &request.action {
+                nixxa_contracts::Action::Unavailable { tool, why, .. } => Some((tool.clone(), why.clone())),
+                _ => None,
+            },
+            _ => None,
+        });
+        let (called, said) = unavailable.unwrap_or_else(|| panic!("{name}: {items:?}"));
+        assert_eq!(called, tool, "{name}");
+        assert!(said.contains(why), "{name}: {said}");
     }
 }
 

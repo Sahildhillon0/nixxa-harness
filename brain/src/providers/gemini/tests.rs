@@ -345,7 +345,6 @@ async fn blocked_malformed_cut_and_failing_streams_are_errors_that_never_show_th
         ("malformed.sse", "not valid JSON"),
         ("truncated.sse", "ended before the answer finished"),
         ("stream_error.sse", "overloaded"),
-        ("unknown_tool.sse", "rm_rf"),
     ] {
         let fixtures = Fixtures::with(vec![fixture(name)]);
         let items = collect(&brain(&fixtures), hello()).await;
@@ -354,6 +353,25 @@ async fn blocked_malformed_cut_and_failing_streams_are_errors_that_never_show_th
         assert!(text.contains(expect), "{name}: {text}");
         assert!(!text.contains(KEY), "{name}: the key leaked: {text}");
         assert!(items.last().unwrap().is_err(), "{name}: the error ends the stream");
+    }
+}
+
+#[tokio::test]
+async fn a_call_it_cant_run_goes_back_to_the_model_as_its_error_and_the_turn_goes_on() {
+    for (name, tool, why) in [("unknown_tool.sse", "rm_rf", "isn't offered now")] {
+        let fixtures = Fixtures::with(vec![fixture(name)]);
+        let items = collect(&brain(&fixtures), hello()).await;
+        assert!(items.iter().all(Result::is_ok), "{name}: no error ends the turn: {items:?}");
+        let unavailable = items.iter().find_map(|i| match i {
+            Ok(BrainEvent::Intent { intent: Intent::Act { request } }) => match &request.action {
+                nixxa_contracts::Action::Unavailable { tool, why, .. } => Some((tool.clone(), why.clone())),
+                _ => None,
+            },
+            _ => None,
+        });
+        let (called, said) = unavailable.unwrap_or_else(|| panic!("{name}: {items:?}"));
+        assert_eq!(called, tool, "{name}");
+        assert!(said.contains(why), "{name}: {said}");
     }
 }
 
