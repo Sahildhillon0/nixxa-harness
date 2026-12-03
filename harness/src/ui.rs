@@ -412,6 +412,8 @@ pub(crate) fn describe(request: &ActionRequest) -> (String, String) {
             KnowledgeAction::Call { source, tool, args } => (source.to_string(), format!("{tool} {args}")),
             KnowledgeAction::Record { source, entry } => (source.to_string(), format!("record {}", entry.title)),
         },
+        // The tool name is the model's: drawn safely, marked as a call that couldn't run.
+        Action::Unavailable { tool, .. } => ("✗call".into(), format!("{tool} (can't run)")),
     };
     (safe::line(&kind), safe::line(&target))
 }
@@ -2225,6 +2227,18 @@ pub(crate) mod tests {
             text.contains("-old line") && text.contains("+more^[[2J") && text.contains("new sha256 beef"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_call_that_cant_run_is_marked_and_drawn_safely() {
+        let request = ActionRequest {
+            id: nixxa_contracts::ActionId::new("u1"),
+            action: Action::Unavailable { tool: "exec\x1b[2J".into(), input: serde_json::json!({}), why: "x".into() },
+            reason: None,
+        };
+        let (kind, target) = describe(&request);
+        assert_eq!(kind, "✗call");
+        assert!(target.contains("(can't run)") && !target.contains('\x1b'), "{target}");
     }
 
     #[test]

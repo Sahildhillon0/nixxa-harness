@@ -630,6 +630,7 @@ pub(crate) mod tests {
         match &activity.request.action {
             nixxa_contracts::Action::Sandbox { .. } => "exec",
             nixxa_contracts::Action::Knowledge { .. } => "notes",
+            nixxa_contracts::Action::Unavailable { .. } => "unavailable",
         }
     }
 

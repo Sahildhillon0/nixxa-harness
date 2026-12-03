@@ -167,6 +167,7 @@ fn action_kind(action: &Action) -> &'static str {
         },
         Action::Knowledge { action: KnowledgeAction::Call { .. } } => "knowledge-call",
         Action::Knowledge { action: KnowledgeAction::Record { .. } } => "knowledge-record",
+        Action::Unavailable { .. } => "unavailable",
     }
 }
 
