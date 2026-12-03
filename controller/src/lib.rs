@@ -42,7 +42,7 @@ use nixxa_contracts::{
     CheckpointId, ChecksOutcome, Content, Context, Event, EventSink, Intent, JobId, Knowledge, KnowledgeAction, Limits,
     Message, NewSession, Observation, Outcome, Plan, PlanOutcome, PlanVerdict, Primer, ProjectPolicy, RedactionSource,
     Role, Sandbox, SandboxAction, SandboxError, SandboxEvent, SessionId, SessionInfo, Store, StoreError, Timestamp,
-    TurnId, Verdict, WorkspaceDiff, WorkspaceInfo,
+    TurnId, Usage, UsageRecord, Verdict, WorkspaceDiff, WorkspaceInfo,
 };
 
 pub use checks::CheckBudget;
@@ -142,6 +142,9 @@ pub enum Command {
     /// The project's checks the user confirmed (D-085), as command lines: they run after a turn
     /// that changed files. Empty: none run. Only confirmed checks are ever sent.
     Checks(Vec<String>),
+    /// Think with another account, maybe of another provider, from the next turn on (D-104).
+    /// Between turns only, like [`Command::Note`]; the agent is told the model changed.
+    Switch(Switch),
 }
 
 /// Whether the user's confirmation still covers these checks, as the project's files say now
@@ -158,6 +161,30 @@ impl std::fmt::Debug for StillConfirmed {
         f.write_str("StillConfirmed")
     }
 }
+
+/// The account and brain a session switches to ([`Command::Switch`]).
+#[derive(Clone)]
+pub struct Switch {
+    /// The account that pays from now on.
+    pub account: AccountRef,
+    /// Its brain.
+    pub brain: Arc<dyn Brain>,
+}
+
+impl std::fmt::Debug for Switch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Switch").field("account", &self.account).field("brain", &self.brain.describe()).finish()
+    }
+}
+
+/// The same account and the very same brain.
+impl PartialEq for Switch {
+    fn eq(&self, other: &Self) -> bool {
+        self.account == other.account && Arc::ptr_eq(&self.brain, &other.brain)
+    }
+}
+
+impl Eq for Switch {}
 
 /// Tunables for the agent loop.
 #[derive(Debug, Clone)]
@@ -942,6 +969,10 @@ impl Controller {
                         self.config.checks = checks;
                         continue;
                     }
+                    Next::Command(Command::Switch(switch)) => {
+                        self.switch(switch).await;
+                        continue;
+                    }
                     Next::Command(Command::Interrupt) => continue,
                     Next::Command(Command::Shutdown) => break,
                     Next::Wake => {
@@ -976,7 +1007,8 @@ impl Controller {
                                 | Command::Note(_)
                                 | Command::Undo { .. }
                                 | Command::Policy(_)
-                                | Command::Checks(_)),
+                                | Command::Checks(_)
+                                | Command::Switch(_)),
                             ) => {
                                 queued.push_back(command)
                             }
@@ -1154,6 +1186,24 @@ impl Controller {
     }
 
     /// Records a notice between turns. Without a session there is nothing to record it in.
+    /// Thinks with another account from now on, and tells the agent its model changed (the
+    /// account's label isn't the model's business) (D-104).
+    async fn switch(&mut self, switch: Switch) {
+        let before = self.brain.describe();
+        let after = switch.brain.describe();
+        self.brain = switch.brain;
+        self.config.account = switch.account.clone();
+        self.emit(Event::AccountChanged { account: switch.account, model: after.model.clone() });
+        if before != after {
+            self.note(format!(
+                "The user switched this session to the model `{}` ({}). Earlier replies in this conversation may \
+                 be from another model.",
+                after.model, after.provider
+            ))
+            .await;
+        }
+    }
+
     async fn note(&mut self, text: String) {
         if self.session.is_none() {
             return;
@@ -1239,8 +1289,14 @@ impl Controller {
         let mut proposed: Option<Plan> = None;
         let mut done = false;
         let mut saw_intent = false;
+        // Whether the provider said what this step used: a step cut before it did is recorded
+        // as unknown, never as free (D-103).
+        let mut usage_seen = false;
         loop {
             let Some(next) = cancellable(&self.cancel, stream.next()).await else {
+                if !usage_seen {
+                    self.record_usage(turn, None).await;
+                }
                 self.close_unrun(turn, pending, INTERRUPTED).await;
                 return Flow::Cancelled;
             };
@@ -1248,10 +1304,11 @@ impl Controller {
             match item {
                 // Usage is always reported, even after the turn has finished, so it is never lost.
                 Ok(BrainEvent::Usage { usage }) => {
+                    usage_seen = true;
                     if self.fixing {
                         self.spend.tokens += usage.input_tokens + usage.output_tokens;
                     }
-                    self.emit(Event::Usage { account: self.config.account.clone(), usage });
+                    self.record_usage(turn, Some(usage)).await;
                 }
                 Ok(_) if done => {}
                 Ok(BrainEvent::TextDelta { text }) => self.emit(Event::TextDelta { turn: turn.clone(), text }),
@@ -1299,11 +1356,17 @@ impl Controller {
                     }
                 }
                 Err(err) => {
+                    if !usage_seen {
+                        self.record_usage(turn, None).await;
+                    }
                     self.emit(Event::Error { turn: Some(turn.clone()), message: err.to_string() });
                     self.close_unrun(turn, pending, NOT_RUN).await;
                     return Flow::Finish;
                 }
             }
+        }
+        if !usage_seen {
+            self.record_usage(turn, None).await;
         }
         if !saw_intent {
             self.emit(Event::Error {
@@ -1522,6 +1585,21 @@ impl Controller {
                 let message = format!("could not save the action: {err}");
                 self.emit(Event::Error { turn: Some(turn.clone()), message });
             }
+        }
+    }
+
+    /// Announces one step's usage (`None`: unknown) on the account in use, and keeps it with
+    /// the session (D-103).
+    async fn record_usage(&mut self, turn: &TurnId, usage: Option<Usage>) {
+        let account = self.config.account.clone();
+        match usage {
+            Some(usage) => self.emit(Event::Usage { account: account.clone(), usage }),
+            None => self.emit(Event::UsageUnknown { account: account.clone() }),
+        }
+        let Some(id) = self.session_id() else { return };
+        let record = UsageRecord { account, model: self.brain.describe().model, usage, at: self.now() };
+        if let Err(err) = self.store.record_usage(&id, record).await {
+            self.emit(Event::Error { turn: Some(turn.clone()), message: format!("could not save the usage: {err}") });
         }
     }
 
