@@ -1,8 +1,8 @@
 //! Draws [`App`] with ratatui. Layout and visual language follow DESIGN.md §4.
 
 use nixxa_contracts::{
-    Action, ActionRequest, ApprovalMode, KnowledgeAction, NetResult, NetworkAccess, NetworkPolicy, Outcome,
-    SandboxAction, SourceStatus, Timestamp,
+    AccountUsage, Action, ActionRequest, ApprovalMode, AuthMethod, KnowledgeAction, NetResult, NetworkAccess,
+    NetworkPolicy, Outcome, SandboxAction, SourceStatus, Timestamp,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -115,6 +115,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     draw_plan(frame, app, theme, body);
     draw_setup(frame, app, theme, body);
     draw_sessions(frame, app, theme, body);
+    draw_accounts(frame, app, theme, body);
     draw_network(frame, app, theme, body);
     draw_policy(frame, app, theme, body);
     draw_undo(frame, app, theme, body);
@@ -183,12 +184,23 @@ fn status_line(app: &App, theme: Theme) -> Line<'static> {
             spans.push(Span::styled(icon, style));
         }
     }
-    part(
-        &mut spans,
-        format!("${}.{:02}", app.cost_micro_usd / 1_000_000, app.cost_micro_usd / 10_000 % 100),
-        Style::new(),
-    );
+    let (cost, style) = cost(app.cost_micro_usd, app.cost_unknown, theme);
+    part(&mut spans, cost, style);
     Line::from(spans)
+}
+
+/// A cost in dollars; `+?` when some of it isn't known, so it never reads as the whole (D-103).
+fn cost(micro_usd: u64, unknown: bool, theme: Theme) -> (String, Style) {
+    let dollars = dollars(micro_usd);
+    if unknown { (format!("{dollars}+?"), theme.pending()) } else { (dollars, Style::new()) }
+}
+
+/// Dollars to the cent; under a cent but not nothing is `<$0.01`, so a cost never reads as free.
+fn dollars(micro_usd: u64) -> String {
+    if (1..10_000).contains(&micro_usd) {
+        return "<$0.01".into();
+    }
+    format!("${}.{:02}", micro_usd / 1_000_000, micro_usd / 10_000 % 100)
 }
 
 fn draw_conversation(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
@@ -590,6 +602,15 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
         keys
     } else if app.sessions.is_some() {
         "type to search · ↑/↓ choose · enter resume · ctrl-u clear · esc close".to_string()
+    } else if let Some(view) = &app.accounts {
+        match view.mode {
+            crate::accounts_view::Mode::Renaming(_) => "type the new name · enter rename · ctrl-u clear · esc cancel",
+            crate::accounts_view::Mode::ConfirmRemove => "y remove it · any other key keeps it",
+            crate::accounts_view::Mode::List => {
+                "↑/↓ choose · enter use in this session · d default · p pin here · r rename · x remove · a add · esc close"
+            }
+        }
+        .to_string()
     } else if app.network.open && app.network.adding.is_some() {
         "type a host, *.domain or an IP, with :port if not 443/80 · enter add · esc cancel".to_string()
     } else if app.network.open && !app.network.requested.is_empty() {
@@ -638,7 +659,7 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
         "i type · ↑/↓ pgup/pgdn scroll · s share with the agent · ctrl-t details · tab focus · ctrl+] twice sends ctrl+]"
             .to_string()
     } else {
-        let key = if app.setup_available { " · ctrl-a model setup" } else { "" };
+        let key = if app.setup_available { " · ctrl-a accounts" } else { "" };
         format!(
             "enter send · tab focus · shift-tab ask/plan/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
         )
@@ -1093,6 +1114,136 @@ fn draw_sessions(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     let block = Block::bordered().title(" Sessions ").border_style(theme.accent());
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// How an account signs in, in a word or two.
+fn method_words(method: AuthMethod) -> &'static str {
+    match method {
+        AuthMethod::ApiKey => "API key",
+        AuthMethod::Cloud => "cloud",
+        AuthMethod::SignIn => "signed in",
+        AuthMethod::Local => "local server",
+        AuthMethod::Env => "environment",
+    }
+}
+
+/// What an account has used, in one line; an unknown cost is never shown as the whole (D-103).
+pub(crate) fn usage_words(usage: Option<&AccountUsage>) -> String {
+    let Some(usage) = usage.filter(|u| u.steps + u.unknown_steps > 0) else { return "nothing used yet".into() };
+    let tokens = |n: u64| if n >= 1_000 { format!("{:.1}k", n as f64 / 1_000.0) } else { n.to_string() };
+    let unknown = usage.unpriced_steps + usage.unknown_steps > 0;
+    let dollars = dollars(usage.cost_micro_usd);
+    let mut words = format!(
+        "{dollars}{} · {} step{} · {} in / {} out",
+        if unknown { "+?" } else { "" },
+        usage.steps,
+        if usage.steps == 1 { "" } else { "s" },
+        tokens(usage.input_tokens),
+        tokens(usage.output_tokens)
+    );
+    if usage.unpriced_steps > 0 {
+        words.push_str(&format!(" · {} unpriced", usage.unpriced_steps));
+    }
+    if usage.unknown_steps > 0 {
+        words.push_str(&format!(" · {} cut short (unknown)", usage.unknown_steps));
+    }
+    words
+}
+
+/// The accounts screen (`ctrl-a`, D-106), over the panes. Labels, hints and models are the
+/// user's or a server's: every one goes through `safe::line`.
+fn draw_accounts(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
+    let Some(view) = app.accounts.as_ref() else { return };
+    let width = over.width.min(120);
+    let inner = usize::from(width.saturating_sub(2));
+    let mut lines: Vec<Line> = Vec::new();
+    if view.loading() {
+        lines.push(Line::styled("Loading…", theme.dim()));
+    }
+    if let Some(why) = view.error() {
+        lines.push(Line::styled(format!("✗ {}", truncate(&safe::line(why), inner.saturating_sub(2))), theme.bad()));
+    }
+    let rows = view.rows();
+    if rows.is_empty() && !view.loading() && view.error().is_none() {
+        lines.push(Line::styled("No accounts yet: a adds one.", theme.dim()));
+    }
+    let mut selected_line = 0;
+    for (i, row) in rows.iter().enumerate() {
+        let chosen = i == view.selected;
+        if chosen {
+            selected_line = lines.len();
+        }
+        let style = if chosen { theme.accent().add_modifier(Modifier::BOLD) } else { Style::new() };
+        let in_use = view.in_use.as_ref() == Some(&row.info.account);
+        let mut spans = vec![
+            Span::styled(if chosen { "› " } else { "  " }, style),
+            Span::styled(if in_use { "● " } else { "  " }, theme.ok()),
+            Span::styled(truncate(&safe::line(&row.info.account.to_string()), 28), style),
+        ];
+        let model = row.model.as_deref().unwrap_or("no model chosen");
+        spans.push(Span::styled(format!("  {}", truncate(&safe::line(model), 28)), theme.dim()));
+        let hint = row.info.hint.as_deref().map(|h| format!(" …{}", safe::line(h))).unwrap_or_default();
+        spans.push(Span::styled(format!("  {}{hint}", method_words(row.info.method)), theme.dim()));
+        for (on, tag, tone) in [
+            (in_use, "in use", theme.ok()),
+            (row.default, "default", theme.accent()),
+            (row.pinned_here, "pinned here", theme.pending()),
+            (row.env, "from the environment", theme.dim()),
+        ] {
+            if on {
+                spans.push(Span::styled(format!("  {tag}"), tone));
+            }
+        }
+        lines.push(Line::from(spans));
+        lines.push(Line::styled(
+            format!("      {}", truncate(&usage_words(row.usage.as_ref()), inner.saturating_sub(6))),
+            theme.dim(),
+        ));
+    }
+    if let Some(overview) = view.overview() {
+        if !overview.gone.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::styled("Earlier names and removed accounts", theme.dim().add_modifier(Modifier::BOLD)));
+            for usage in &overview.gone {
+                let name = truncate(&safe::line(&usage.account.to_string()), 28);
+                lines.push(Line::styled(format!("    {name}  {}", usage_words(Some(usage))), theme.dim()));
+            }
+        }
+        for problem in &overview.problems {
+            lines.push(Line::styled(
+                format!("✗ {}", truncate(&safe::line(problem), inner.saturating_sub(2))),
+                theme.bad(),
+            ));
+        }
+    }
+    let selected = rows.get(view.selected).map(|r| safe::line(&r.info.account.to_string())).unwrap_or_default();
+    let mut foot: Vec<Line> = Vec::new();
+    match &view.mode {
+        crate::accounts_view::Mode::Renaming(label) => foot.push(Line::from(vec![
+            Span::styled(format!("New name for {selected}: "), theme.dim()),
+            Span::styled(format!("{}▌", safe::line(label)), theme.accent()),
+        ])),
+        crate::accounts_view::Mode::ConfirmRemove => foot.push(Line::styled(
+            format!("Remove {selected}? Its key or sign-in leaves this machine; what it used stays in the totals."),
+            theme.pending(),
+        )),
+        crate::accounts_view::Mode::List => {}
+    }
+    if let Some((message, ok)) = &view.message {
+        foot.push(Line::styled(truncate(&safe::line(message), inner), if *ok { theme.ok() } else { theme.bad() }));
+    }
+    let room =
+        usize::from(over.height.saturating_sub(2)).saturating_sub(foot.len() + usize::from(!foot.is_empty())).max(1);
+    let skip = (selected_line + 2).saturating_sub(room);
+    let mut shown: Vec<Line> = lines.into_iter().skip(skip).take(room).collect();
+    if !foot.is_empty() {
+        shown.push(Line::default());
+        shown.extend(foot);
+    }
+    let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height: over.height };
+    let block = Block::bordered().title(" Accounts ").border_style(theme.accent());
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(shown).block(block), area);
 }
 
 /// The undo view (`/undo`, `ctrl+z`), over the panes: which checkpoint, what going back to it
@@ -2137,9 +2288,9 @@ pub(crate) mod tests {
     #[test]
     fn the_hint_bar_offers_the_key_setup_when_available() {
         let mut app = started();
-        assert!(!screen(&mut app, 140, 20).contains("ctrl-a model setup"));
+        assert!(!screen(&mut app, 140, 20).contains("ctrl-a accounts"));
         app.setup_available = true;
-        assert!(screen(&mut app, 140, 20).contains("ctrl-a model setup"));
+        assert!(screen(&mut app, 140, 20).contains("ctrl-a accounts"));
     }
 
     fn screen_of(app: &mut App) -> String {
@@ -2239,6 +2390,63 @@ pub(crate) mod tests {
         let (kind, target) = describe(&request);
         assert_eq!(kind, "✗call");
         assert!(target.contains("(can't run)") && !target.contains('\x1b'), "{target}");
+    }
+
+    #[test]
+    fn the_accounts_screen_shows_each_account_safely_with_a_cost_that_is_a_floor_when_unknown() {
+        use crossterm::event::KeyCode;
+        use nixxa_contracts::{AccountInfo, AccountRef};
+        let mut app = started();
+        app.setup_available = true;
+        app.account = Some(AccountRef::new("gemini", "work"));
+        app.handle_key(crate::app::tests::ctrl('a'));
+        assert!(screen(&mut app, 140, 30).contains("Loading…"));
+        let row = |label: &str, usage: Option<AccountUsage>| crate::wiring::AccountRow {
+            info: AccountInfo {
+                account: AccountRef::new("gemini", label),
+                method: AuthMethod::ApiKey,
+                is_default: false,
+                hint: Some("6789".into()),
+            },
+            model: Some("gemini-3.8-flash".into()),
+            usage,
+            default: label == "work",
+            pinned_here: label != "work",
+            env: false,
+        };
+        let mut used = AccountUsage::new(AccountRef::new("gemini", "work"));
+        used.add(Some(&nixxa_contracts::Usage {
+            input_tokens: 12_000,
+            output_tokens: 300,
+            cost_micro_usd: Some(1_230_000),
+        }));
+        used.add(None);
+        app.accounts_listed(Ok(crate::wiring::Overview {
+            rows: vec![row("work", Some(used)), row("home\x1b[2J", None)],
+            gone: vec![],
+            problems: vec!["pins.json isn't a pins file Nixxa can read".into()],
+        }));
+        let shown = screen(&mut app, 140, 30);
+        assert!(shown.contains("gemini:work") && shown.contains("in use") && shown.contains("default"), "{shown}");
+        assert!(shown.contains("$1.23+? · 1 step · 12.0k in / 300 out · 1 cut short (unknown)"), "{shown}");
+        assert!(
+            shown.contains("pinned here") && shown.contains("nothing used yet") && shown.contains("…6789"),
+            "{shown}"
+        );
+        assert!(shown.contains("✗ pins.json") && !shown.contains('\x1b'), "{shown}");
+        assert!(shown.contains("enter use in this session · d default · p pin here"), "{shown}");
+        app.handle_key(crate::app::tests::key(KeyCode::Down));
+        app.handle_key(crate::app::tests::key(KeyCode::Char('x')));
+        assert!(screen(&mut app, 140, 30).contains("Remove gemini:home"), "asks first");
+    }
+
+    #[test]
+    fn a_cost_under_a_cent_never_reads_as_free() {
+        assert_eq!(dollars(0), "$0.00");
+        assert_eq!(dollars(9_000), "<$0.01");
+        assert_eq!(dollars(1_230_000), "$1.23");
+        let theme = Theme { color: false };
+        assert_eq!(cost(9_000, true, theme).0, "<$0.01+?");
     }
 
     #[test]

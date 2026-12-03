@@ -21,6 +21,7 @@ use nixxa_accounts::methods::openrouter::KEYS_PAGE;
 use nixxa_brain::ModelInfo;
 use nixxa_contracts::{AccountInfo, AuthMethod, NetworkAccess, NetworkPolicy, SandboxEvent, Secret};
 
+use crate::accounts_view::{AccountsKey, AccountsView};
 use crate::network::{self, Mode, NetworkPanel, PanelKey};
 use crate::notify::{Alert, Channels, Finished, Notifications};
 use crate::place::{Place, PlacePicker};
@@ -223,6 +224,19 @@ pub(crate) enum Effect {
     },
     /// The user chose where the agent works (the start-up question).
     ChoosePlace(Place),
+    /// Read the accounts, with their models, usage, default and pin, for the accounts screen.
+    ListAccounts,
+    /// Think with this account in the open session, from its next turn on (D-104).
+    SwitchAccount(AccountRef),
+    /// Start sessions with this account.
+    DefaultAccount(AccountRef),
+    /// Pin this account to the directory Nixxa runs in, or (`None`) unpin it (D-105).
+    PinAccount(Option<AccountRef>),
+    RenameAccount {
+        account: AccountRef,
+        label: String,
+    },
+    RemoveAccount(AccountRef),
     /// Read the stored sessions for the session list.
     ListSessions,
     /// Search stored transcripts for the session list.
@@ -267,6 +281,9 @@ pub(crate) struct App {
     /// Whether the agent works in This directory (not isolated): Auto needs a confirmation.
     pub(crate) here: bool,
     pub(crate) cost_micro_usd: u64,
+    /// Some step's cost isn't known (no price for its model, or its stream was cut before the
+    /// provider said): the total is a floor (D-103).
+    pub(crate) cost_unknown: bool,
     pub(crate) conversation: Vec<Entry>,
     /// Text streamed for the agent message being written; replaced by the final message.
     pub(crate) streaming: Option<String>,
@@ -303,6 +320,8 @@ pub(crate) struct App {
     pub(crate) root: PathBuf,
     /// The session list (`ctrl-s`), when open.
     pub(crate) sessions: Option<SessionList>,
+    /// The accounts screen (`ctrl-a`, D-106).
+    pub(crate) accounts: Option<AccountsView>,
     /// The network settings (`ctrl+n`) and the recent requests.
     pub(crate) network: NetworkPanel,
     /// The policy in force and where each rule came from (`ctrl+p`, #5).
@@ -344,6 +363,7 @@ impl App {
             confirm_auto_until: None,
             here: false,
             cost_micro_usd: 0,
+            cost_unknown: false,
             conversation: Vec::new(),
             streaming: None,
             queued: VecDeque::new(),
@@ -366,6 +386,7 @@ impl App {
             directory: String::new(),
             root: PathBuf::new(),
             sessions: None,
+            accounts: None,
             network: NetworkPanel::default(),
             policy: PolicyView::default(),
             terminal: TerminalPane::default(),
@@ -736,7 +757,10 @@ impl App {
                 None => self.sources.push(source),
             },
             Event::ModeChanged { mode } => self.mode = mode,
-            Event::AccountChanged { account } => self.account = Some(account),
+            Event::AccountChanged { account, model } => {
+                self.brain = Some(BrainInfo { provider: account.provider.clone(), model });
+                self.account = Some(account);
+            }
             Event::TurnStarted { .. } => {
                 self.close_undo("a turn started while /undo was open: open it again once it is over");
                 self.busy = true;
@@ -790,7 +814,12 @@ impl App {
                     activity.observation = Some(observation);
                 }
             }
-            Event::Usage { usage, .. } => self.cost_micro_usd += usage.cost_micro_usd.unwrap_or(0),
+            // A cost the provider didn't give is never counted as nothing: the total says so.
+            Event::Usage { usage, .. } => match usage.cost_micro_usd {
+                Some(cost) => self.cost_micro_usd += cost,
+                None => self.cost_unknown = true,
+            },
+            Event::UsageUnknown { .. } => self.cost_unknown = true,
             Event::Error { turn, message } => {
                 // A turn that failed (or was refused) leaves no half-written answer behind.
                 if turn.is_some() {
@@ -1028,6 +1057,9 @@ impl App {
         if self.sessions.is_some() {
             return self.sessions_key(key);
         }
+        if self.accounts.is_some() {
+            return self.accounts_key(key);
+        }
         if self.network.open {
             return self.network_key(key);
         }
@@ -1075,8 +1107,8 @@ impl App {
         }
         self.notice = None;
         if self.setup_available && key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
-            self.open_setup(false);
-            return Vec::new();
+            self.accounts = Some(AccountsView::new(self.account.clone()));
+            return vec![Effect::ListAccounts];
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
             self.sessions = Some(SessionList::new(&self.root, self.session.clone()));
@@ -1110,6 +1142,50 @@ impl App {
             self.setup = None;
         }
         outcome.effects
+    }
+
+    fn accounts_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(view) = self.accounts.as_mut() else { return Vec::new() };
+        let effect = match view.key(key) {
+            AccountsKey::Nothing => return Vec::new(),
+            AccountsKey::Close => {
+                self.accounts = None;
+                return Vec::new();
+            }
+            AccountsKey::Add => {
+                self.accounts = None;
+                self.open_setup(false);
+                return Vec::new();
+            }
+            AccountsKey::Switch(account) => {
+                let when = if self.busy { "after the running turn" } else { "from the next message" };
+                view.message = Some((format!("Switching to {account} {when}…"), true));
+                Effect::SwitchAccount(account)
+            }
+            AccountsKey::MakeDefault(account) => Effect::DefaultAccount(account),
+            AccountsKey::Pin(account) => Effect::PinAccount(account),
+            AccountsKey::Rename { account, label } => Effect::RenameAccount { account, label },
+            AccountsKey::Remove(account) => Effect::RemoveAccount(account),
+        };
+        vec![effect]
+    }
+
+    /// The accounts arrived for the accounts screen, or why not.
+    pub(crate) fn accounts_listed(&mut self, result: Result<crate::wiring::Overview, String>) {
+        if let Some(view) = self.accounts.as_mut() {
+            view.listed(result);
+        }
+    }
+
+    /// A change on the accounts screen was made (what it did) or not (why); the list is read
+    /// again either way.
+    pub(crate) fn accounts_changed(&mut self, result: Result<String, String>) -> Vec<Effect> {
+        let Some(view) = self.accounts.as_mut() else { return Vec::new() };
+        view.message = Some(match result {
+            Ok(done) => (done, true),
+            Err(why) => (why, false),
+        });
+        vec![Effect::ListAccounts]
     }
 
     fn sessions_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -1400,7 +1476,7 @@ pub(crate) mod tests {
 
     const KEY: &str = "sk-ant-api03-SECRETSECRET-wxyz";
 
-    fn ctrl(c: char) -> KeyEvent {
+    pub(crate) fn ctrl(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
@@ -1700,13 +1776,46 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ctrl_a_opens_setup_only_when_available() {
+    fn ctrl_a_opens_the_accounts_only_when_available_and_a_there_adds_one() {
         let mut app = App::new(true);
-        app.handle_key(ctrl('a'));
-        assert!(app.setup.is_none(), "not with --fake");
+        assert!(app.handle_key(ctrl('a')).is_empty());
+        assert!(app.accounts.is_none(), "not with --fake");
+        app.setup_available = true;
+        app.account = Some(AccountRef::new("anthropic", "default"));
+        assert_eq!(app.handle_key(ctrl('a')), vec![Effect::ListAccounts]);
+        assert!(app.accounts.as_ref().is_some_and(|v| v.in_use == app.account));
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(app.accounts.is_none() && app.setup.as_ref().is_some_and(|f| !f.first_run), "a opens the setup");
+    }
+
+    #[test]
+    fn a_change_on_the_accounts_screen_is_said_and_the_list_read_again() {
+        let mut app = App::new(true);
         app.setup_available = true;
         app.handle_key(ctrl('a'));
-        assert!(app.setup.as_ref().is_some_and(|f| !f.first_run));
+        assert_eq!(app.accounts_changed(Err("no".into())), vec![Effect::ListAccounts]);
+        assert_eq!(app.accounts.as_ref().unwrap().message, Some(("no".into(), false)));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.accounts.is_none());
+        assert!(app.accounts_changed(Ok("late".into())).is_empty(), "closed: nothing to read again");
+    }
+
+    #[test]
+    fn an_unknown_cost_makes_the_total_a_floor_and_a_switch_shows_the_new_account() {
+        let mut app = App::new(true);
+        let account = AccountRef::new("gemini", "work");
+        let priced = nixxa_contracts::Usage { input_tokens: 1, output_tokens: 1, cost_micro_usd: Some(10_000) };
+        app.apply(Event::Usage { account: account.clone(), usage: priced });
+        assert!(!app.cost_unknown);
+        app.apply(Event::UsageUnknown { account: account.clone() });
+        assert!(app.cost_unknown && app.cost_micro_usd == 10_000);
+        let mut app = App::new(true);
+        let unpriced = nixxa_contracts::Usage { cost_micro_usd: None, ..priced };
+        app.apply(Event::Usage { account: account.clone(), usage: unpriced });
+        assert!(app.cost_unknown, "no price is not free");
+        app.apply(Event::AccountChanged { account: account.clone(), model: "gemini-3.8-flash".into() });
+        assert_eq!(app.account, Some(account));
+        assert_eq!(app.brain.as_ref().map(|b| b.model.as_str()), Some("gemini-3.8-flash"));
     }
 
     #[test]

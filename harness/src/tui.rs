@@ -104,7 +104,19 @@ fn effect_is_keep(effect: &Effect) -> bool {
 /// The account and brain to start with, from what is stored; or the setup screen when there is
 /// none, or its brain can't be made.
 async fn choose_start(found: &Models, app: &mut App) -> Option<(Arc<dyn Brain>, AccountRef)> {
-    match found.start_account().await {
+    // The account pinned to this directory first (D-105); a pin that can't be used is said.
+    let start = match found.pinned(&app.root).await {
+        Ok(Some(account)) => {
+            app.note(format!("This directory is pinned to {account}."));
+            Some(account)
+        }
+        Ok(None) => found.start_account().await,
+        Err(why) => {
+            app.note(why);
+            found.start_account().await
+        }
+    };
+    match start {
         Some(account) => match found.brain_for(&account).await {
             Ok(brain) => {
                 tracing::info!(account = %account, "starting with the active account");
@@ -570,6 +582,19 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         UiEvent::AccountSaved(Ok(info)) if info.account.provider.as_str() == wiring::OPENROUTER => {
                             signed_in_key = None;
                         }
+                        // The user switched accounts (D-104): the open session thinks with the new
+                        // one from its next turn, the conversation going on.
+                        UiEvent::Switched(Ok(switch)) => match session.as_mut() {
+                            Some(running) => {
+                                running.account = switch.account.clone();
+                                running.brain = switch.brain.clone();
+                                drop(running.commands.send(Command::Switch(switch.clone())).await);
+                            }
+                            None => {
+                                produced.extend(app.accounts_changed(Err("No session is open to switch.".into())));
+                                continue;
+                            }
+                        },
                         _ => {}
                     }
                     let saved = match (&event, &models) {
@@ -587,13 +612,16 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         let rotation = session.as_ref().is_some_and(|s| s.account == account && account.provider.as_str() == wiring::ANTHROPIC);
                         if !rotation {
                             match found.brain_for(&account).await {
-                                Ok(brain) => {
-                                    if let Some(old) = session.take() {
-                                        link.generation.advance();
-                                        end_session(old);
-                                        app.note(format!("Switched to {account}: a new session started."));
+                                // An open session switches to it and goes on (D-104).
+                                Ok(brain) => match session.as_mut() {
+                                    Some(running) => {
+                                        running.account = account.clone();
+                                        running.brain = brain.clone();
+                                        let switch = nixxa_controller::Switch { account: account.clone(), brain };
+                                        drop(running.commands.send(Command::Switch(switch)).await);
+                                        app.note(format!("Now using {account}; the conversation goes on."));
                                     }
-                                    match &workplace {
+                                    None => match &workplace {
                                         Some(place) => {
                                             let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
                                             if let Some(scrubber) = session_scrubber(models.as_deref(), &mut app).await {
@@ -601,8 +629,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                                             }
                                         }
                                         None => waiting = Some((brain, account)),
-                                    }
-                                }
+                                    },
+                                },
                                 Err(why) => app.note(why),
                             }
                         }
@@ -838,6 +866,77 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         }
                     }
                 }
+                Effect::ListAccounts => {
+                    if let Some(found) = models.clone() {
+                        let (store, ui_tx, here) = (store.clone(), ui_tx.clone(), app.root.clone());
+                        tokio::spawn(async move {
+                            let result = found.overview(&*store, &here).await;
+                            let _ = ui_tx.send(UiEvent::AccountsListed(result));
+                        });
+                    }
+                }
+                Effect::SwitchAccount(account) => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found
+                                .brain_for(&account)
+                                .await
+                                .map(|brain| nixxa_controller::Switch { account: account.clone(), brain })
+                                .map_err(|why| format!("Couldn't switch to {account}: {why}"));
+                            let _ = ui_tx.send(UiEvent::Switched(result));
+                        });
+                    }
+                }
+                Effect::DefaultAccount(account) => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.make_default(&account).await.map(|()| {
+                                format!(
+                                    "New sessions start with {account} (unless this directory is pinned to another)."
+                                )
+                            });
+                            let _ = ui_tx.send(UiEvent::AccountsChanged(result));
+                        });
+                    }
+                }
+                Effect::PinAccount(account) => {
+                    if let Some(found) = models.clone() {
+                        let (ui_tx, here) = (ui_tx.clone(), app.root.clone());
+                        tokio::spawn(async move {
+                            let done = match &account {
+                                Some(account) => {
+                                    format!("Pinned {account} to this directory: sessions started here use it.")
+                                }
+                                None => "Unpinned this directory: sessions started here use the default.".to_string(),
+                            };
+                            let result = found.pin(&here, account).await.map(|()| done);
+                            let _ = ui_tx.send(UiEvent::AccountsChanged(result));
+                        });
+                    }
+                }
+                Effect::RenameAccount { account, label } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found
+                                .rename(&account, &label)
+                                .await
+                                .map(|info| format!("Renamed {account} to {}.", info.account));
+                            let _ = ui_tx.send(UiEvent::AccountsChanged(result));
+                        });
+                    }
+                }
+                Effect::RemoveAccount(account) => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.remove(&account).await;
+                            let _ = ui_tx.send(UiEvent::AccountsChanged(result));
+                        });
+                    }
+                }
                 Effect::ListSessions => {
                     let (store, ui_tx) = (store.clone(), ui_tx.clone());
                     tokio::spawn(async move {
@@ -1051,6 +1150,11 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
         // Handled in the loop, which owns the session.
         UiEvent::VaultOpened(_) => {}
         UiEvent::ModelsListed(result) => app.models_listed(result),
+        UiEvent::AccountsListed(result) => app.accounts_listed(result),
+        UiEvent::AccountsChanged(result) => return app.accounts_changed(result),
+        UiEvent::Switched(result) => {
+            return app.accounts_changed(result.map(|switch| format!("This session now uses {}.", switch.account)));
+        }
         UiEvent::SessionsListed(result) => app.sessions_listed(result),
         UiEvent::SessionsFound { query, result } => app.sessions_found(&query, result),
         UiEvent::NetworkSet(result) => return app.network_set(result),
@@ -1065,4 +1169,39 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
         UiEvent::SignInStarted(_) | UiEvent::SignedIn(_) => {}
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use nixxa_brain::Replay;
+    use nixxa_contracts::{Credential, Credentials, Secret};
+
+    use super::*;
+
+    /// A directory pinned to an account starts with it, whatever the default (D-105); a pin to
+    /// an account that is gone is said, and the default is used.
+    #[tokio::test]
+    async fn the_pinned_account_starts_here_and_a_dead_pin_is_said() {
+        let dir = std::env::temp_dir().join(format!("nixxa-tui-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut found = crate::wiring::tests::replaying(&Replay::new());
+        found.pins = Some(crate::pins::Pins::at(dir.join("pins.json")));
+        let (home, work) = (AccountRef::new("openai", "home"), AccountRef::new("openai", "work"));
+        for account in [&home, &work] {
+            found.credentials.add(account.clone(), Credential::ApiKey(Secret::new("sk-test-0000"))).await.unwrap();
+            found.credentials.set_setting(&format!("model.{account}"), Some("gpt-5.4")).await.unwrap();
+        }
+        found.make_default(&home).await.unwrap();
+        let mut app = App::new(false);
+        found.pin(&app.root, Some(work.clone())).await.unwrap();
+        let (_, started) = choose_start(&found, &mut app).await.expect("a brain");
+        assert_eq!(started, work, "the pin wins over the default");
+
+        found.credentials.remove(&work).await.unwrap();
+        let mut app = App::new(false);
+        let (_, started) = choose_start(&found, &mut app).await.expect("a brain");
+        assert_eq!(started, home);
+        assert!(app.conversation.iter().any(|e| e.text.contains("which no longer exists")), "said, not skipped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

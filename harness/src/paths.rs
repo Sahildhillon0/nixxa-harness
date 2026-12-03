@@ -46,6 +46,11 @@ pub(crate) fn accounts_lock() -> Option<PathBuf> {
     data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("accounts.lock"))
 }
 
+/// The accounts pinned to workspaces (D-105): `<data dir>/nixxa/pins.json`.
+pub(crate) fn pins_file() -> Option<PathBuf> {
+    data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("pins.json"))
+}
+
 /// The user's own policy (#5, D-079): `<config dir>/nixxa/policy.toml`.
 pub(crate) fn policy_path() -> Option<PathBuf> {
     config_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("policy.toml"))

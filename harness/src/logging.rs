@@ -89,8 +89,13 @@ pub(crate) fn event(event: &Event) {
             tracing::info!(backend = %safe::line(&capabilities.backend), isolated = capabilities.isolated, "sandbox");
         }
         Event::ModeChanged { mode } => tracing::info!(?mode, "approval mode changed"),
-        Event::AccountChanged { account } => {
-            tracing::info!(account = %safe::line(&account.to_string()), "account changed")
+        Event::AccountChanged { account, model } => tracing::info!(
+            account = %safe::line(&account.to_string()),
+            model = %safe::line(model),
+            "account changed"
+        ),
+        Event::UsageUnknown { account } => {
+            tracing::info!(account = %safe::line(&account.to_string()), "usage unknown: the step's stream was cut")
         }
         Event::Checkpoint { turn, checkpoint, before } => {
             let before = before.as_ref().map(|id| safe::line(id.as_str())).unwrap_or_default();
