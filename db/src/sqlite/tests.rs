@@ -139,6 +139,50 @@ async fn reopening_the_file_returns_everything() {
     assert_eq!(store.list_sessions().await.unwrap(), vec![loaded.info]);
 }
 
+/// A file written before usage was kept (version 1) is brought up to date with its sessions
+/// intact, and usage recorded after survives reopening.
+#[tokio::test]
+async fn a_version_1_file_gains_usage_and_keeps_its_sessions() {
+    let scratch = Scratch::new("v1");
+    std::fs::create_dir_all(scratch.db().parent().unwrap()).unwrap();
+    {
+        let mut conn = raw(&scratch.db());
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(crate::sqlite::MIGRATIONS[0]).unwrap();
+        tx.pragma_update(None, "user_version", 1).unwrap();
+        tx.execute(
+            "INSERT INTO sessions (id, workspace, account, started_at) VALUES ('old', ?1, ?2, 7)",
+            [
+                serde_json::to_string(&new_session(7).workspace).unwrap(),
+                serde_json::to_string(&new_session(7).account).unwrap(),
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let account = new_session(7).account;
+    let usage = nixxa_contracts::Usage { input_tokens: 3, output_tokens: 4, cost_micro_usd: Some(5) };
+    {
+        let store = SqliteStore::open(scratch.db()).await.unwrap();
+        assert_eq!(user_version(&scratch.db()), latest());
+        let old = nixxa_contracts::SessionId::new("old");
+        assert_eq!(store.load_session(&old).await.unwrap().info.started_at, Timestamp(7));
+        let record = |usage| nixxa_contracts::UsageRecord {
+            account: account.clone(),
+            model: "m".into(),
+            usage,
+            at: Timestamp(8),
+        };
+        store.record_usage(&old, record(Some(usage))).await.unwrap();
+        store.record_usage(&old, record(None)).await.unwrap();
+    }
+    let store = SqliteStore::open(scratch.db()).await.unwrap();
+    let mut expected = nixxa_contracts::AccountUsage::new(account);
+    expected.add(Some(&usage));
+    expected.add(None);
+    assert_eq!(store.usage_by_account().await.unwrap(), vec![expected]);
+}
+
 /// A plain connection, patient with a store thread still closing its own.
 fn raw(path: &Path) -> rusqlite::Connection {
     let conn = rusqlite::Connection::open(path).unwrap();

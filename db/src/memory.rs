@@ -4,12 +4,15 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 
-use nixxa_contracts::{Message, NewSession, SearchHit, SessionInfo, SessionRecord, Store, StoreError};
+use nixxa_contracts::{
+    AccountUsage, Message, NewSession, SearchHit, SessionInfo, SessionRecord, Store, StoreError, UsageRecord,
+};
 
 /// An in-memory [`Store`] fake.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     sessions: Mutex<Vec<SessionRecord>>,
+    usage: Mutex<Vec<UsageRecord>>,
 }
 
 #[async_trait]
@@ -74,6 +77,30 @@ impl Store for MemoryStore {
             }
         }
         Ok(hits)
+    }
+
+    async fn record_usage(&self, id: &nixxa_contracts::SessionId, record: UsageRecord) -> Result<(), StoreError> {
+        if !self.sessions.lock().unwrap().iter().any(|s| &s.info.id == id) {
+            return Err(StoreError::NotFound(id.clone()));
+        }
+        self.usage.lock().unwrap().push(record);
+        Ok(())
+    }
+
+    async fn usage_by_account(&self) -> Result<Vec<AccountUsage>, StoreError> {
+        let mut rows: Vec<AccountUsage> = Vec::new();
+        for record in self.usage.lock().unwrap().iter() {
+            let i = match rows.iter().position(|r| r.account == record.account) {
+                Some(i) => i,
+                None => {
+                    rows.push(AccountUsage::new(record.account.clone()));
+                    rows.len() - 1
+                }
+            };
+            rows[i].add(record.usage.as_ref());
+        }
+        rows.sort_by_cached_key(|row| row.account.to_string());
+        Ok(rows)
     }
 }
 
