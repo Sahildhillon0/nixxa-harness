@@ -758,6 +758,10 @@ impl App {
             },
             Event::ModeChanged { mode } => self.mode = mode,
             Event::AccountChanged { account, model } => {
+                if let Some(view) = self.accounts.as_mut() {
+                    view.in_use = Some(account.clone());
+                    view.pending = None;
+                }
                 self.brain = Some(BrainInfo { provider: account.provider.clone(), model });
                 self.account = Some(account);
             }
@@ -1158,8 +1162,7 @@ impl App {
                 return Vec::new();
             }
             AccountsKey::Switch(account) => {
-                let when = if self.busy { "after the running turn" } else { "from the next message" };
-                view.message = Some((format!("Switching to {account} {when}…"), true));
+                view.message = Some((format!("Switching to {account}…"), true));
                 Effect::SwitchAccount(account)
             }
             AccountsKey::MakeDefault(account) => Effect::DefaultAccount(account),
@@ -1175,6 +1178,24 @@ impl App {
         if let Some(view) = self.accounts.as_mut() {
             view.listed(result);
         }
+    }
+
+    /// The brain for the account switched to is ready and was sent to the session, or why not.
+    /// It applies at once between turns, or when the running turn ends (D-104); until the
+    /// session says it did (`AccountChanged`), the account counts as in use on the screen.
+    pub(crate) fn switched(&mut self, result: Result<AccountRef, String>) -> Vec<Effect> {
+        let result = result.map(|account| {
+            let done = if self.busy {
+                format!("The session switches to {account} when the running turn ends.")
+            } else {
+                format!("This session now uses {account}.")
+            };
+            if let Some(view) = self.accounts.as_mut() {
+                view.pending = Some(account);
+            }
+            done
+        });
+        self.accounts_changed(result)
     }
 
     /// A change on the accounts screen was made (what it did) or not (why); the list is read
@@ -1786,6 +1807,23 @@ pub(crate) mod tests {
         assert!(app.accounts.as_ref().is_some_and(|v| v.in_use == app.account));
         app.handle_key(key(KeyCode::Char('a')));
         assert!(app.accounts.is_none() && app.setup.as_ref().is_some_and(|f| !f.first_run), "a opens the setup");
+    }
+
+    #[test]
+    fn a_switch_mid_turn_says_when_it_applies_and_is_pending_until_the_session_confirms() {
+        let mut app = App::new(true);
+        app.setup_available = true;
+        app.account = Some(AccountRef::new("gemini", "home"));
+        app.handle_key(ctrl('a'));
+        app.busy = true;
+        let work = AccountRef::new("gemini", "work");
+        app.switched(Ok(work.clone()));
+        let view = app.accounts.as_ref().unwrap();
+        assert!(view.message.as_ref().is_some_and(|(m, _)| m.contains("when the running turn ends")));
+        assert_eq!(view.pending, Some(work.clone()));
+        app.apply(Event::AccountChanged { account: work.clone(), model: "m".into() });
+        let view = app.accounts.as_ref().unwrap();
+        assert_eq!((view.in_use.clone(), view.pending.clone()), (Some(work), None));
     }
 
     #[test]

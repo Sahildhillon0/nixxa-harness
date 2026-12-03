@@ -1152,9 +1152,7 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
         UiEvent::ModelsListed(result) => app.models_listed(result),
         UiEvent::AccountsListed(result) => app.accounts_listed(result),
         UiEvent::AccountsChanged(result) => return app.accounts_changed(result),
-        UiEvent::Switched(result) => {
-            return app.accounts_changed(result.map(|switch| format!("This session now uses {}.", switch.account)));
-        }
+        UiEvent::Switched(result) => return app.switched(result.map(|switch| switch.account)),
         UiEvent::SessionsListed(result) => app.sessions_listed(result),
         UiEvent::SessionsFound { query, result } => app.sessions_found(&query, result),
         UiEvent::NetworkSet(result) => return app.network_set(result),

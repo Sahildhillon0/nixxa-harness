@@ -48,6 +48,9 @@ pub(crate) struct AccountsView {
     pub(crate) selected: usize,
     /// The account the open session thinks with.
     pub(crate) in_use: Option<AccountRef>,
+    /// The account a switch was sent for, until the session confirms it (D-104): it is about to
+    /// be in use, so it can't be renamed or removed either.
+    pub(crate) pending: Option<AccountRef>,
     pub(crate) mode: Mode,
     /// What the last change did, or why it failed (`false`).
     pub(crate) message: Option<(String, bool)>,
@@ -55,7 +58,7 @@ pub(crate) struct AccountsView {
 
 impl AccountsView {
     pub(crate) fn new(in_use: Option<AccountRef>) -> Self {
-        Self { overview: None, selected: 0, in_use, mode: Mode::List, message: None }
+        Self { overview: None, selected: 0, in_use, pending: None, mode: Mode::List, message: None }
     }
 
     /// The accounts arrived, or why not. The selection stays on the same account if it can.
@@ -148,6 +151,7 @@ impl AccountsView {
         };
         let account = row.info.account.clone();
         let in_use = self.in_use.as_ref() == Some(&account);
+        let pending = self.pending.as_ref() == Some(&account);
         match key.code {
             KeyCode::Esc => AccountsKey::Close,
             KeyCode::Up | KeyCode::Char('k') => {
@@ -160,6 +164,10 @@ impl AccountsView {
             }
             KeyCode::Char('a') => AccountsKey::Add,
             KeyCode::Enter if in_use => self.refuse(format!("This session already uses {account}.")),
+            KeyCode::Enter if pending => self.refuse(format!("The session switches to {account} when its turn ends.")),
+            KeyCode::Char('r' | 'x') if pending => self.refuse(format!(
+                "The session switches to {account} when its turn ends: it can't be renamed or removed until then."
+            )),
             KeyCode::Enter => AccountsKey::Switch(account),
             KeyCode::Char('d') if row.default => self.refuse(format!("Sessions already start with {account}.")),
             KeyCode::Char('d') => AccountsKey::MakeDefault(account),
@@ -272,6 +280,18 @@ mod tests {
         assert_eq!(view.key(key(KeyCode::Char('x'))), AccountsKey::Nothing);
         assert!(view.message.as_ref().is_some_and(|(m, _)| m.contains("unset the variable")));
         assert_eq!(view.mode, Mode::List);
+    }
+
+    #[test]
+    fn an_account_being_switched_to_can_be_neither_renamed_nor_removed() {
+        let mut view = view(vec![row("gemini", "home"), row("gemini", "work")], &AccountRef::new("gemini", "home"));
+        view.pending = Some(AccountRef::new("gemini", "work"));
+        view.key(key(KeyCode::Down));
+        for c in ['x', 'r'] {
+            assert_eq!(view.key(key(KeyCode::Char(c))), AccountsKey::Nothing);
+            assert!(view.message.as_ref().is_some_and(|(m, _)| m.contains("when its turn ends")), "{c}");
+            assert_eq!(view.mode, Mode::List);
+        }
     }
 
     #[test]
