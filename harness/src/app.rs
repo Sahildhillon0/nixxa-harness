@@ -202,6 +202,12 @@ pub(crate) enum Effect {
         key: Secret,
         model: String,
     },
+    /// Check the provider offers this model to the key in the environment, then save the
+    /// model choice (never the key).
+    SaveEnvModel {
+        provider: crate::providers::KeyProvider,
+        model: String,
+    },
     /// Check the local server offers this model, then store the account.
     SaveLocal {
         url: String,

@@ -111,6 +111,28 @@ async fn choose_start(found: &Models, app: &mut App) -> Option<(Arc<dyn Brain>, 
                 Some((brain, account))
             }
             Err(why) => {
+                // A key from the environment with no model yet: pick one with that key (D-102).
+                if let Some(provider) = Models::env_provider(&account) {
+                    match found.list_env_models(provider).await {
+                        Ok(models) if models.iter().any(|m| m.supports_tools != Some(false)) => {
+                            app.note(format!(
+                                "Using the {} key from the environment. Choose a model; only the choice is saved.",
+                                provider.name
+                            ));
+                            app.setup = Some(Setup::env_picker(true, provider, models));
+                            return None;
+                        }
+                        Ok(_) => app.note(format!(
+                            "{} offers the environment's key no model that can use tools.",
+                            provider.name
+                        )),
+                        Err(err) => {
+                            app.note(format!("The {} key in the environment didn't work: {err}", provider.name))
+                        }
+                    }
+                    app.setup = Some(Setup::new(true));
+                    return None;
+                }
                 app.note(why);
                 app.setup = Some(match found.local_url(&account).await {
                     Some(url) => Setup::local(true, &url),
@@ -677,6 +699,15 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         let ui_tx = ui_tx.clone();
                         tokio::spawn(async move {
                             let result = found.save_key_provider(provider, key, url, &model).await;
+                            let _ = ui_tx.send(UiEvent::AccountSaved(result));
+                        });
+                    }
+                }
+                Effect::SaveEnvModel { provider, model } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.save_env_model(provider, &model).await;
                             let _ = ui_tx.send(UiEvent::AccountSaved(result));
                         });
                     }

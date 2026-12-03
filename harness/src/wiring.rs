@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nixxa_accounts::{EnvKey, KeychainConfig, KeychainCredentials, StorageStatus};
+use nixxa_accounts::{ENV_ACCOUNT, EnvKey, KeychainConfig, KeychainCredentials, StorageStatus};
 use nixxa_brain::fake::ScriptedBrain;
 use nixxa_brain::{AnthropicBrain, AnthropicConfig, ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig};
 use nixxa_contracts::{
@@ -327,6 +327,51 @@ impl Models {
         saved.await.map_err(|err| format!("Couldn't save the model choice: {err}"))?;
         tracing::info!(account = %account, "account saved");
         Ok(info)
+    }
+
+    /// The account for a provider's key from the environment (`GEMINI_API_KEY`…): read-only,
+    /// so only its model choice is ever saved (D-102).
+    fn env_account(provider: KeyProvider) -> AccountRef {
+        AccountRef::new(provider.id, ENV_ACCOUNT)
+    }
+
+    /// The models a provider offers the key in the environment, for the picker. The key is
+    /// read from the environment account; it is never typed or stored.
+    pub(crate) async fn list_env_models(&self, provider: KeyProvider) -> Result<Vec<ModelInfo>, String> {
+        let account = Self::env_account(provider);
+        let brain = (self.hosted)(self.credentials.clone(), hosting(provider, "", None)?)
+            .map_err(|err| format!("could not set up the {} client: {err}", provider.name))?;
+        brain.list_models(&account).await.map_err(|err| local_words(&err))
+    }
+
+    /// Checks that the provider offers `model` to the key in the environment, then saves the
+    /// model choice for `<provider>:env` and makes it the account sessions start with. The key
+    /// itself is never written anywhere.
+    pub(crate) async fn save_env_model(&self, provider: KeyProvider, model: &str) -> Result<AccountInfo, String> {
+        let account = Self::env_account(provider);
+        let brain = (self.hosted)(self.credentials.clone(), hosting(provider, model, None)?)
+            .map_err(|err| format!("could not set up the {} client: {err}", provider.name))?;
+        if let Err(err) = brain.verify(&account).await {
+            tracing::warn!(provider = provider.id, reason = kind(&err), "environment key or model check failed");
+            return Err(local_words(&err));
+        }
+        let saved = async {
+            self.credentials.set_setting(&model_setting(&account), Some(model)).await?;
+            self.credentials.set_setting(ACTIVE_ACCOUNT, Some(&account.to_string())).await
+        };
+        saved.await.map_err(|err| format!("Couldn't save the model choice: {err}"))?;
+        let accounts = self.credentials.list(Some(&account.provider)).await.map_err(|err| err.to_string())?;
+        let info = accounts
+            .into_iter()
+            .find(|a| a.account == account)
+            .ok_or_else(|| format!("the {} key is no longer in the environment", provider.name))?;
+        tracing::info!(account = %account, "model chosen for the environment key");
+        Ok(info)
+    }
+
+    /// The key provider whose environment key `account` is, when it has no model chosen yet.
+    pub(crate) fn env_provider(account: &AccountRef) -> Option<KeyProvider> {
+        (account.account == ENV_ACCOUNT).then(|| key_provider(account.provider.as_str())).flatten()
     }
 
     /// A brain for a signed-in key that isn't saved yet, through a throwaway in-memory account.
@@ -1351,6 +1396,71 @@ pub(crate) mod tests {
         assert_eq!(models.start_account().await, Some(account.clone()));
         let brain = models.brain_for(&account).await.unwrap();
         assert_eq!(brain.describe().model, "gemini-3.8-flash");
+        let context = nixxa_contracts::Context {
+            session: SessionId::new("s"),
+            account,
+            model: None,
+            instructions: "x".into(),
+            primer: nixxa_contracts::Primer::default(),
+            messages: vec![nixxa_contracts::Message::text(
+                nixxa_contracts::Role::User,
+                "hi",
+                nixxa_contracts::Timestamp(0),
+            )],
+            sandbox_actions: vec![],
+            knowledge_tools: vec![],
+            planning: false,
+            limits: nixxa_contracts::Limits::default(),
+        };
+        use futures::StreamExt;
+        let events: Vec<_> = brain.think(context).await.unwrap().collect().await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_key_in_the_environment_alone_goes_to_the_picker_then_starts_a_session() {
+        let replay = Replay::new();
+        // The picker's listing, then the check before saving: two pages each; then one step.
+        for _ in 0..2 {
+            replay.push_fixture("gemini/fixtures/models.json").push_fixture("gemini/fixtures/models_2.json");
+        }
+        replay.push_fixture("gemini/fixtures/text.sse");
+        let mut models = replaying(&replay);
+        let env_keys = vec![EnvKey { provider: ProviderId::new("gemini"), secret: Secret::new(GEMINI_KEY) }];
+        models.credentials =
+            Arc::new(KeychainCredentials::in_memory(KeychainConfig { env_keys, ..KeychainConfig::default() }));
+        models.hosted = crate::providers::replaying(&replay);
+
+        // `GEMINI_API_KEY` alone, nothing saved: that account starts, with no model yet.
+        let account = AccountRef::new("gemini", ENV_ACCOUNT);
+        assert_eq!(models.start_account().await, Some(account.clone()));
+        assert!(models.brain_for(&account).await.is_err());
+        let provider = Models::env_provider(&account).expect("an env key of a key provider");
+        assert_eq!(provider, crate::providers::GEMINI);
+
+        // The picker lists with the environment's key; choosing saves only the model.
+        let listed = models.list_env_models(provider).await.unwrap();
+        let mut setup = crate::setup::Setup::env_picker(true, provider, listed);
+        let outcome = setup.key(crate::app::tests::key(crossterm::event::KeyCode::Enter));
+        let [Effect::SaveEnvModel { provider: chosen, model }] = &outcome.effects[..] else {
+            panic!("the picker saves the model for the environment's key")
+        };
+        let info = models.save_env_model(*chosen, model).await.unwrap();
+        assert_eq!(info.account, account);
+
+        // The session starts with it, and the key was never stored as an account of its own.
+        assert_eq!(models.start_account().await, Some(account.clone()));
+        let brain = models.brain_for(&account).await.unwrap();
+        assert_eq!(brain.describe().model, "gemini-3.8-flash");
+        let saved: Vec<AccountRef> = models
+            .credentials
+            .list(Some(&ProviderId::new("gemini")))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.account)
+            .collect();
+        assert_eq!(saved, std::slice::from_ref(&account), "only the environment's account, no stored copy of its key");
         let context = nixxa_contracts::Context {
             session: SessionId::new("s"),
             account,

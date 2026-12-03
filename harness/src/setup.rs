@@ -128,11 +128,22 @@ pub(crate) struct ModelPicker {
     pub(crate) state: SetupState,
     /// The key the models were listed with (a key provider's picker), until it is saved.
     key: Option<Secret>,
+    /// The models were listed with the key in the environment: only the model is saved.
+    pub(crate) env: bool,
 }
 
 impl ModelPicker {
     fn new(source: Source, url: String, models: Vec<ModelInfo>) -> Self {
-        Self { source, url, models, filter: String::new(), selected: 0, state: SetupState::Editing, key: None }
+        Self {
+            source,
+            url,
+            models,
+            filter: String::new(),
+            selected: 0,
+            state: SetupState::Editing,
+            key: None,
+            env: false,
+        }
     }
 
     /// The models matching the filter.
@@ -258,6 +269,15 @@ impl Setup {
     /// The first step: choose how Nixxa thinks.
     pub(crate) fn new(first_run: bool) -> Self {
         Self { first_run, step: Step::Choose { selected: 0 } }
+    }
+
+    /// Straight to a provider's model picker for the key in the environment (D-102): the key
+    /// isn't asked for, and only the model is saved.
+    pub(crate) fn env_picker(first_run: bool, provider: KeyProvider, models: Vec<ModelInfo>) -> Self {
+        let usable: Vec<ModelInfo> = models.into_iter().filter(|m| m.supports_tools != Some(false)).collect();
+        let mut picker = ModelPicker::new(Source::Key(provider), String::new(), usable);
+        picker.env = true;
+        Self { first_run, step: Step::Pick(picker) }
     }
 
     /// Straight to the local server form (e.g. a local account whose model is unknown).
@@ -596,6 +616,7 @@ impl Setup {
                     let effect = match picker.source {
                         Source::Local => Effect::SaveLocal { url: picker.url.clone(), model },
                         Source::OpenRouter => Effect::SaveOpenRouter { model },
+                        Source::Key(provider) if picker.env => Effect::SaveEnvModel { provider, model },
                         Source::Key(provider) => {
                             let Some(key) = picker.key.clone() else {
                                 picker.state = SetupState::Failed("The key is gone; type it again.".into());
@@ -654,6 +675,11 @@ impl Setup {
             Step::LocalUrl(form) if form.custom => Step::Choose { selected: choice_of(crate::providers::CUSTOM) },
             Step::LocalUrl(_) => Step::Choose { selected: 1 },
             Step::Pick(picker) if picker.source == Source::Local => Step::LocalUrl(UrlForm::local(&picker.url)),
+            // The environment's key isn't typed: back to the choices.
+            Step::Pick(picker) if picker.env => {
+                let Source::Key(provider) = picker.source else { unreachable!("an env picker is a key provider's") };
+                Step::Choose { selected: choice_of(provider) }
+            }
             // Back to the key, which is typed again (it is never shown).
             Step::Pick(picker) if matches!(picker.source, Source::Key(_)) => {
                 let Source::Key(provider) = picker.source else { unreachable!("matched above") };

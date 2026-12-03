@@ -831,6 +831,14 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
             ];
             let hint = if form.custom { "enter: next, the key" } else { "Start the server and load a model first." };
             lines.push(state_line(&form.state, hint, "Asking the server for its models…", theme));
+            if form.custom {
+                // One `custom:default` until the accounts screen (Stage 9 PR C) names more.
+                lines.push(Line::default());
+                lines.push(Line::styled(
+                    "One such server for now: saving replaces the one set up before, if any (its URL and key).",
+                    theme.pending(),
+                ));
+            }
             (if form.custom { " OpenAI-compatible server " } else { " Local model server " }, lines)
         }
         Step::Pick(picker) => {
@@ -846,6 +854,12 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
             ];
             if openrouter {
                 lines.push(Line::styled(PRIVACY_SHORT, theme.pending()));
+            }
+            if picker.env {
+                lines.push(Line::styled(
+                    "For the key in the environment: only the model you pick is saved, never the key.",
+                    theme.dim(),
+                ));
             }
             lines.push(Line::default());
             let visible = picker.visible();
@@ -2056,6 +2070,26 @@ pub(crate) mod tests {
         assert!(screen.contains("Pick a local model") && screen.contains("› openai/gpt-oss-20b"), "{screen}");
         assert!(screen.contains("qwen3-8b  tools ✓") && !screen.contains("nomic-embed"), "{screen}");
         assert!(screen.contains("↑/↓ choose · enter select · esc back"));
+    }
+
+    #[test]
+    fn a_custom_server_says_it_replaces_the_one_before_and_an_env_picker_says_the_key_stays() {
+        use crossterm::event::KeyCode;
+        let key = crate::app::tests::key;
+        let mut app = started();
+        app.open_setup(false);
+        app.handle_key(key(KeyCode::Char('8')));
+        let screen = screen_of(&mut app);
+        assert!(
+            screen.contains("OpenAI-compatible server") && screen.contains("replaces the one set up before"),
+            "{screen}"
+        );
+
+        let mut app = started();
+        let models = vec![nixxa_brain::ModelInfo { id: "gemini-3.8-flash".into(), supports_tools: None, free: None }];
+        app.setup = Some(crate::setup::Setup::env_picker(true, crate::providers::GEMINI, models));
+        let screen = screen_of(&mut app);
+        assert!(screen.contains("Models on Google Gemini") && screen.contains("never the key"), "{screen}");
     }
 
     #[test]
