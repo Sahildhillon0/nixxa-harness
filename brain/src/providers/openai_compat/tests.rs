@@ -354,7 +354,13 @@ fn loopback_hosts_are_recognised() {
     {
         assert!(is_loopback(url), "{url}");
     }
-    for url in ["http://192.168.1.2/v1", "http://localhost.example.com/v1", "http://example.com/v1"] {
+    for url in [
+        "http://192.168.1.2/v1",
+        "http://localhost.example.com/v1",
+        "http://example.com/v1",
+        "http://127.evil.example/v1",
+        "http://[::2]/v1",
+    ] {
         assert!(!is_loopback(url), "{url}");
     }
 }

@@ -8,6 +8,7 @@
 //!   keeps every other header, so `x-api-key` or `x-goog-api-key` would go to whatever host a
 //!   redirect names. A 3xx is an error instead.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -139,7 +140,9 @@ pub(crate) fn is_loopback(url: &str) -> bool {
     } else {
         authority.rsplit_once(':').map_or(authority, |(host, _)| host)
     };
-    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+    // An address only when it parses as one: a name like `127.evil.example` is a name, sent
+    // wherever DNS says, so it is not this machine.
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The scheme and host of a URL, for messages: never its path or query, where a key could be.
@@ -229,6 +232,9 @@ mod tests {
         assert!(may_carry_key("http://localhost:1234/v1") && may_carry_key("http://127.0.0.1:8080"));
         assert!(may_carry_key("http://[::1]:11434/v1"));
         assert!(!may_carry_key("http://localhost.evil.example/v1"));
+        assert!(!may_carry_key("http://127.evil.example/v1"), "a name that starts like an address is a name");
+        assert!(!may_carry_key("http://127.0.0.1.evil.example/v1"));
+        assert!(may_carry_key("http://127.0.0.2:8080/v1"), "all of 127/8 is this machine");
         assert!(!may_carry_key("http://127.0.0.1@evil.example/v1"));
         assert!(!may_carry_key("ftp://example.com"));
     }
