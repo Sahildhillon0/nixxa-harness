@@ -142,14 +142,19 @@ impl Decoder {
             items.push(Err(BrainError::Provider("OpenAI filtered the model's answer".into())));
             return items;
         }
-        for item in std::mem::take(&mut self.reasoning) {
-            items.push(Ok(BrainEvent::Reasoning { provider: ProviderId::new(PROVIDER), data: item }));
+        let truncated = !reason.is_empty();
+        // A cut step's reasoning isn't kept: its calls are dropped below, and a reasoning item
+        // sent back without the item that followed it is rejected by the API (D-100).
+        let reasoning = std::mem::take(&mut self.reasoning);
+        if !truncated {
+            for item in reasoning {
+                items.push(Ok(BrainEvent::Reasoning { provider: ProviderId::new(PROVIDER), data: item }));
+            }
         }
         let text = std::mem::take(&mut self.text);
         if !text.trim().is_empty() {
             items.push(Ok(BrainEvent::Intent { intent: Intent::Say { text } }));
         }
-        let truncated = !reason.is_empty();
         let mut acted = false;
         if !truncated {
             for (id, name, arguments) in std::mem::take(&mut self.calls) {

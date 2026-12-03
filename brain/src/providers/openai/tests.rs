@@ -284,6 +284,12 @@ async fn the_output_limit_drops_cut_calls_and_says_why() {
         intents(&events),
         vec![Intent::Say { text: "A long".into() }, Intent::Done { summary: "stopped: output limit".into() }]
     );
+    // Its reasoning isn't kept: with the call cut, nothing would follow it, and the API
+    // rejects a reasoning item without its following item, in every later request.
+    assert!(
+        !events.iter().any(|e| matches!(e, BrainEvent::Reasoning { .. })),
+        "a cut step's reasoning is dropped: {events:?}"
+    );
 }
 
 #[tokio::test]

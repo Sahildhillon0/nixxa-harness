@@ -103,7 +103,18 @@ pub(crate) fn input(conversation: &[Message], trimmed: bool) -> Vec<Value> {
         }
     }
     close(&mut items, &mut open);
-    if items.is_empty() || items.last().is_some_and(|i| i["role"] == "assistant" || i["type"] == "reasoning") {
+    // A reasoning item must be followed by what it led to (a call, or the reply); one that
+    // isn't (a step cut off before, or history from before this rule) is left out, or the API
+    // rejects this request and every later one.
+    let keep: Vec<bool> = (0..items.len())
+        .map(|i| {
+            items[i]["type"] != "reasoning"
+                || items.get(i + 1).is_some_and(|next| next["type"] == "function_call" || next["role"] == "assistant")
+        })
+        .collect();
+    let mut keep = keep.into_iter();
+    items.retain(|_| keep.next().unwrap_or(true));
+    if items.is_empty() || items.last().is_some_and(|i| i["role"] == "assistant") {
         items.push(user("[Continue.]"));
     }
     items
@@ -195,6 +206,26 @@ mod tests {
         assert_eq!(sent[4], json!({ "role": "user", "content": "stop" }));
         assert_eq!(sent.len(), 5);
         assert!(!serde_json::to_string(&sent).unwrap().contains("gemini-only"));
+    }
+
+    #[test]
+    fn a_reasoning_item_with_nothing_after_it_is_left_out() {
+        let cut = json!({ "type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "ENC" });
+        let kept = json!({ "type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "ENC2" });
+        let conversation = vec![
+            Message::text(Role::User, "go", T),
+            reasoning("openai", cut),
+            Message::text(Role::User, "continue please", T),
+            reasoning("openai", kept.clone()),
+            Message::text(Role::Agent, "ok", T),
+            reasoning("openai", json!({ "type": "reasoning", "id": "rs_3", "summary": [] })),
+        ];
+        let sent = input(&conversation, false);
+        let text = serde_json::to_string(&sent).unwrap();
+        assert!(!text.contains("rs_1") && !text.contains("rs_3"), "{text}");
+        assert_eq!(sent[1], json!({ "role": "user", "content": "continue please" }));
+        assert_eq!(sent[2], kept, "followed by the reply, so it stays");
+        assert_eq!(sent.last().unwrap(), &json!({ "role": "user", "content": "[Continue.]" }));
     }
 
     #[test]
