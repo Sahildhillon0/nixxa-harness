@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::PROVIDER;
 use crate::providers::common::history::{TRIMMED_NOTE, observation_text, plan_text};
+use crate::providers::common::ids::wire;
 use crate::providers::common::tools::tool_use_for;
 
 /// A tool definition `{name, description, input_schema}` as a Responses function tool. Not
@@ -64,7 +65,7 @@ pub(crate) fn input(conversation: &[Message], trimmed: bool) -> Vec<Value> {
             }
             (_, Content::Action { request }) => {
                 let (name, input) = tool_use_for(&request.action);
-                let id = request.id.as_str().to_string();
+                let id = wire(request.id.as_str()).into_owned();
                 // A call after the previous step's outputs starts a new step.
                 if items.last().is_some_and(|i| i["type"] == "function_call_output") {
                     close(&mut items, &mut open);
@@ -76,7 +77,8 @@ pub(crate) fn input(conversation: &[Message], trimmed: bool) -> Vec<Value> {
                 open.push(id);
             }
             (_, Content::Observation { observation }) => {
-                let id = observation.action_id.as_str();
+                let id = wire(observation.action_id.as_str());
+                let id = id.as_ref();
                 if !open.iter().any(|o| o == id) {
                     continue; // An orphan, or answered already.
                 }

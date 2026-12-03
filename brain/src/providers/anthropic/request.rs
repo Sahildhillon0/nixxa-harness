@@ -10,6 +10,7 @@ use nixxa_contracts::{Content, Message, Observation, Role};
 use serde_json::{Value, json};
 
 use crate::providers::common::history::{TRIMMED_NOTE, observation_text, plan_text};
+use crate::providers::common::ids::wire;
 use crate::providers::common::tools::tool_use_for;
 
 /// The provider id this brain stamps on its reasoning.
@@ -49,7 +50,7 @@ fn block_for(message: &Message, keep_reasoning: bool) -> Option<(&'static str, V
         (Role::Observation, Content::Text { text }) => ("user", text_block(text)),
         (_, Content::Action { request }) => {
             let (name, input) = tool_use_for(&request.action);
-            ("assistant", json!({ "type": "tool_use", "id": request.id.as_str(), "name": name, "input": input }))
+            ("assistant", json!({ "type": "tool_use", "id": wire(request.id.as_str()), "name": name, "input": input }))
         }
         (_, Content::Observation { observation }) => ("user", tool_result(observation)),
         (_, Content::Reasoning { provider, data }) if keep_reasoning && provider.as_str() == PROVIDER => {
@@ -69,7 +70,8 @@ fn text_block(text: &str) -> Value {
 
 fn tool_result(observation: &Observation) -> Value {
     let (content, is_error) = observation_text(observation);
-    let mut block = json!({ "type": "tool_result", "tool_use_id": observation.action_id.as_str(), "content": content });
+    let mut block =
+        json!({ "type": "tool_result", "tool_use_id": wire(observation.action_id.as_str()), "content": content });
     if is_error {
         block["is_error"] = Value::Bool(true);
     }

@@ -31,6 +31,12 @@ pub(crate) enum UiEvent {
     SignedIn(Result<nixxa_contracts::Secret, String>),
     /// Auto mode approved this action without asking (D-052).
     AutoApproved(ActionId),
+    /// The accounts for the accounts screen, or why not.
+    AccountsListed(Result<crate::wiring::Overview, String>),
+    /// A change on the accounts screen: what it did, or why it didn't.
+    AccountsChanged(Result<String, String>),
+    /// The brain for the account the user switched to, ready for the session; or why not.
+    Switched(Result<nixxa_controller::Switch, String>),
     /// The stored sessions for the session list (newest first), or why not.
     SessionsListed(Result<Vec<nixxa_contracts::SessionInfo>, String>),
     /// Transcript matches for the session list's query, or why not.

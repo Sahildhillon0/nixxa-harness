@@ -13,8 +13,8 @@ use nixxa_accounts::{ENV_ACCOUNT, EnvKey, KeychainConfig, KeychainCredentials, S
 use nixxa_brain::fake::ScriptedBrain;
 use nixxa_brain::{AnthropicBrain, AnthropicConfig, ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig};
 use nixxa_contracts::{
-    AccountInfo, AccountRef, Brain, BrainError, Credential, Credentials, CredentialsError, ProviderId, Secret,
-    SessionId, Store, StoreError, WorkspaceInfo,
+    AccountInfo, AccountRef, AccountUsage, Brain, BrainError, Credential, Credentials, CredentialsError, ProviderId,
+    Revocation, Secret, SessionId, Store, StoreError, WorkspaceInfo,
 };
 use nixxa_controller::scrub::Scrubber;
 use nixxa_controller::{Controller, ControllerConfig, StillConfirmed};
@@ -22,6 +22,7 @@ use nixxa_db::SqliteStore;
 use nixxa_db::memory::MemoryStore;
 use nixxa_knowledge::fake::FakeKnowledge;
 
+use crate::pins::Pins;
 use crate::ports::{ChannelSink, TuiApprovals, UiLink};
 use crate::providers::{Hosted, HostedFactory, KEY_PROVIDERS, KeyProvider, hosting, key_provider};
 use crate::settings::Settings;
@@ -142,6 +143,35 @@ pub(crate) struct Models {
     pub(crate) credentials: Arc<KeychainCredentials>,
     local: Arc<LocalFactory>,
     hosted: Arc<HostedFactory>,
+    /// The accounts pinned to workspaces (D-105); `None` without a data directory.
+    pub(crate) pins: Option<Pins>,
+}
+
+/// One row of the accounts screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccountRow {
+    pub(crate) info: AccountInfo,
+    /// The model it thinks with, when one is chosen.
+    pub(crate) model: Option<String>,
+    /// What it has used, over every session.
+    pub(crate) usage: Option<AccountUsage>,
+    /// Sessions start with it (unless a workspace is pinned to another).
+    pub(crate) default: bool,
+    /// Pinned to the directory Nixxa runs in.
+    pub(crate) pinned_here: bool,
+    /// From an environment variable: read-only.
+    pub(crate) env: bool,
+}
+
+/// What the accounts screen shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Overview {
+    pub(crate) rows: Vec<AccountRow>,
+    /// Usage of accounts that no longer exist (removed, or renamed since: usage keeps the name it
+    /// was recorded under), so the totals aren't lost.
+    pub(crate) gone: Vec<AccountUsage>,
+    /// Why some of it couldn't be read (usage, pins), shown instead of guessing.
+    pub(crate) problems: Vec<String>,
 }
 
 impl Models {
@@ -162,6 +192,7 @@ impl Models {
             credentials,
             local: Arc::new(OpenAiCompatBrain::new),
             hosted: Arc::new(Hosted::real),
+            pins: crate::paths::pins_file().map(Pins::at),
         })
     }
 
@@ -225,7 +256,131 @@ impl Models {
         None
     }
 
-    /// The brain for an account, from its provider.
+    /// The account pinned to `here`, if it still exists (D-105). A pin to an account that is gone,
+    /// or a pins file that can't be read, is said, never skipped quietly.
+    pub(crate) async fn pinned(&self, here: &Path) -> Result<Option<AccountRef>, String> {
+        let Some(pins) = &self.pins else { return Ok(None) };
+        let pins = pins.clone();
+        let here = here.to_path_buf();
+        let pinned = tokio::task::spawn_blocking(move || pins.get(&here)).await.map_err(|err| err.to_string())??;
+        let Some(account) = pinned else { return Ok(None) };
+        let accounts = self.credentials.list(Some(&account.provider)).await.unwrap_or_default();
+        if accounts.iter().any(|a| a.account == account) {
+            Ok(Some(account))
+        } else {
+            Err(format!(
+                "This directory is pinned to {account}, which no longer exists; starting with the default. Unpin it \
+                 in the accounts screen (ctrl-a)."
+            ))
+        }
+    }
+
+    /// The model an account thinks with, when one is chosen.
+    async fn model_of(&self, account: &AccountRef) -> Option<String> {
+        if account.provider.as_str() == ANTHROPIC {
+            return Some(self.anthropic.describe().model);
+        }
+        self.credentials.setting(&model_setting(account)).await.ok().flatten()
+    }
+
+    /// Everything the accounts screen shows: each account with its model and what it has used,
+    /// which one sessions start with, and which is pinned to `here`.
+    pub(crate) async fn overview(&self, store: &dyn Store, here: &Path) -> Result<Overview, String> {
+        let accounts = self.credentials.list(None).await.map_err(|err| err.to_string())?;
+        let mut problems = Vec::new();
+        let usage = store.usage_by_account().await.unwrap_or_else(|err| {
+            problems.push(format!("what each account used couldn't be read: {err}"));
+            Vec::new()
+        });
+        let pinned = match &self.pins {
+            Some(pins) => {
+                let (pins, here) = (pins.clone(), here.to_path_buf());
+                match tokio::task::spawn_blocking(move || pins.get(&here)).await {
+                    Ok(Ok(pinned)) => pinned,
+                    Ok(Err(why)) => {
+                        problems.push(why);
+                        None
+                    }
+                    Err(err) => {
+                        problems.push(err.to_string());
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let default = self.start_account().await;
+        let mut rows = Vec::new();
+        for info in accounts {
+            let account = info.account.clone();
+            rows.push(AccountRow {
+                model: self.model_of(&account).await,
+                usage: usage.iter().find(|u| u.account == account).cloned(),
+                default: default.as_ref() == Some(&account),
+                pinned_here: pinned.as_ref() == Some(&account),
+                env: account.account == ENV_ACCOUNT,
+                info,
+            });
+        }
+        let gone = usage.into_iter().filter(|u| !rows.iter().any(|r| r.info.account == u.account)).collect();
+        Ok(Overview { rows, gone, problems })
+    }
+
+    /// Sessions start with `account` from now on (unless a workspace is pinned to another).
+    pub(crate) async fn make_default(&self, account: &AccountRef) -> Result<(), String> {
+        self.credentials.set_setting(ACTIVE_ACCOUNT, Some(&account.to_string())).await.map_err(|err| err.to_string())
+    }
+
+    /// Pins `account` to `here`, or unpins it (D-105).
+    pub(crate) async fn pin(&self, here: &Path, account: Option<AccountRef>) -> Result<(), String> {
+        let pins = self.pins.clone().ok_or("there is no data directory to keep pins in")?;
+        let here = here.to_path_buf();
+        tokio::task::spawn_blocking(move || pins.set(&here, account.as_ref())).await.map_err(|err| err.to_string())?
+    }
+
+    /// Renames an account; its pins follow it.
+    pub(crate) async fn rename(&self, account: &AccountRef, label: &str) -> Result<AccountInfo, String> {
+        let info = self.credentials.rename(account, label).await.map_err(|err| err.to_string())?;
+        if let Some(pins) = self.pins.clone() {
+            let (from, to) = (account.clone(), info.account.clone());
+            tokio::task::spawn_blocking(move || pins.renamed(&from, &to))
+                .await
+                .map_err(|err| err.to_string())?
+                .map_err(|why| format!("Renamed, but its pins couldn't follow: {why}"))?;
+        }
+        tracing::info!(from = %account, to = %info.account, "account renamed");
+        Ok(info)
+    }
+
+    /// Removes an account (revoking its sign-in where the provider can), with its pins; if
+    /// sessions started with it, they start with no account chosen. What happened, in words.
+    pub(crate) async fn remove(&self, account: &AccountRef) -> Result<String, String> {
+        let revocation = self.credentials.remove(account).await.map_err(|err| err.to_string())?;
+        tracing::info!(account = %account, "account removed");
+        let mut said = format!("Removed {account}.");
+        match revocation {
+            Revocation::NotApplicable => {}
+            Revocation::Revoked => said.push_str(" Its sign-in was revoked."),
+            Revocation::Unsupported { what_to_do } => said.push_str(&format!(" {what_to_do}")),
+            Revocation::Failed { why } => {
+                said.push_str(&format!(" Its sign-in couldn't be revoked ({why}); revoke it on the provider's site."))
+            }
+        }
+        if self.credentials.setting(ACTIVE_ACCOUNT).await.ok().flatten().as_deref() == Some(&account.to_string()) {
+            self.credentials.set_setting(ACTIVE_ACCOUNT, None).await.map_err(|err| err.to_string())?;
+        }
+        if let Some(pins) = self.pins.clone() {
+            let gone = account.clone();
+            match tokio::task::spawn_blocking(move || pins.forget(&gone)).await.map_err(|err| err.to_string())? {
+                Ok(0) => {}
+                Ok(n) => said.push_str(&format!(" Unpinned it from {n} director{}.", if n == 1 { "y" } else { "ies" })),
+                Err(why) => said.push_str(&format!(" Its pins couldn't be removed: {why}")),
+            }
+        }
+        Ok(said)
+    }
+
+    /// The brain for an account, from its provider.    /// The brain for an account, from its provider.
     pub(crate) async fn brain_for(&self, account: &AccountRef) -> Result<Arc<dyn Brain>, String> {
         match account.provider.as_str() {
             ANTHROPIC => Ok(self.anthropic.clone()),
@@ -574,7 +729,13 @@ pub(crate) mod tests {
         let local_replay = replay.clone();
         let local: Arc<LocalFactory> =
             Arc::new(move |credentials, config| Ok(OpenAiCompatBrain::replaying(credentials, config, &local_replay)));
-        Models { anthropic: Arc::new(anthropic), credentials, local, hosted: crate::providers::replaying(replay) }
+        Models {
+            anthropic: Arc::new(anthropic),
+            credentials,
+            local,
+            hosted: crate::providers::replaying(replay),
+            pins: None,
+        }
     }
 
     /// Sends `text` and drives one turn to its end, approving every prompt with `y`. Returns the
@@ -621,6 +782,9 @@ pub(crate) mod tests {
                 | UiEvent::SessionsListed(_)
                 | UiEvent::UndoDiff { .. }
                 | UiEvent::SessionsFound { .. }
+                | UiEvent::AccountsListed(_)
+                | UiEvent::AccountsChanged(_)
+                | UiEvent::Switched(_)
                 | UiEvent::PlanApproval(_) => panic!("no setup or session list in this test"),
             }
         }
@@ -630,6 +794,7 @@ pub(crate) mod tests {
         match &activity.request.action {
             nixxa_contracts::Action::Sandbox { .. } => "exec",
             nixxa_contracts::Action::Knowledge { .. } => "notes",
+            nixxa_contracts::Action::Unavailable { .. } => "unavailable",
         }
     }
 
@@ -812,7 +977,116 @@ pub(crate) mod tests {
         assert!(app.happenings.iter().any(|(_, h)| matches!(h, crate::app::Happening::Redacted { .. })));
     }
 
-    /// Proposes one queued action per step (`None`: done), and keeps every request.
+    /// Stage 9 exit criterion: two accounts for one provider and one for another; one session
+    /// switches between all three; after a restart everything is still there (accounts, their
+    /// models, the session and what each account used); and no key appears in the logs, any file
+    /// Nixxa wrote, or anything the model was sent. Accounts are kept in the encrypted file
+    /// (D-090), so the restart is real without touching the OS keychain.
+    #[tokio::test]
+    async fn stage_nine_three_accounts_one_session_a_restart_and_no_key_anywhere() {
+        const HOME: &str = "AIzaSyEXITHOME-0000000000000000000000";
+        const WORK: &str = "AIzaSyEXITWORK-1111111111111111111111";
+        const OPENAI: &str = "sk-proj-EXITOPENAI-2222222222222222222222";
+        let leaks = |text: &str| ["EXITHOME", "EXITWORK", "EXITOPENAI"].iter().find(|k| text.contains(*k)).copied();
+        let scratch = Scratch::new("e2e9-accounts");
+        crate::logging::tests::enable_every_callsite();
+        let appender = crate::logging::appender(&scratch.0.join("data").join("nixxa").join("logs")).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(appender)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let vault = scratch.0.join("data").join("nixxa").join("accounts.enc");
+        let passphrase = || Secret::new("correct horse battery staple");
+        let (home, work, openai) = (
+            AccountRef::new("gemini", "home"),
+            AccountRef::new("gemini", "work"),
+            AccountRef::new("openai", "default"),
+        );
+        let replay = Replay::new();
+        let mut models = replaying(&replay);
+        let accounts = Arc::new(KeychainCredentials::in_memory(KeychainConfig::default()));
+        accounts.use_encrypted_file(&vault, passphrase(), true).await.unwrap();
+        models.credentials = accounts.clone();
+        for (account, key, model) in
+            [(&home, HOME, "gemini-3.8-flash"), (&work, WORK, "gemini-3.8-flash"), (&openai, OPENAI, "gpt-5.4")]
+        {
+            accounts.add(account.clone(), Credential::ApiKey(Secret::new(key))).await.unwrap();
+            accounts.set_setting(&model_setting(account), Some(model)).await.unwrap();
+        }
+        models.make_default(&home).await.unwrap();
+        for fixture in ["gemini/fixtures/text.sse", "gemini/fixtures/text.sse", "openai/fixtures/text.sse"] {
+            replay.push_fixture(fixture);
+        }
+
+        // One session: home, then work, then OpenAI.
+        let (store, off) = store(false, Some(scratch.db())).await;
+        assert!(off.is_none(), "{off:?}");
+        let (ui_tx, mut ui) = mpsc::unbounded_channel();
+        let link = UiLink::new(ui_tx, AutoApprove::default());
+        let start = models.start_account().await.unwrap();
+        assert_eq!(start, home);
+        let brain = models.brain_for(&start).await.unwrap();
+        let mut controller =
+            controller(brain, start, scratch.workspace(), &sandboxed(), store.clone(), &link, test_scrubber());
+        let session = controller.start_session().await.unwrap().id;
+        let (commands, rx) = mpsc::channel(8);
+        let task = tokio::spawn(async move { controller.run(rx).await });
+        let mut app = App::new(false);
+        drive(&mut app, &mut ui, &commands, "first, at home").await;
+        for (account, text) in [(&work, "then at work"), (&openai, "and now OpenAI")] {
+            let brain = models.brain_for(account).await.unwrap();
+            commands.send(Command::Switch(nixxa_controller::Switch { account: account.clone(), brain })).await.unwrap();
+            drive(&mut app, &mut ui, &commands, text).await;
+            assert_eq!(app.account.as_ref(), Some(account), "the status bar follows the switch");
+        }
+        let screen = crate::ui::tests::screen(&mut app, 140, 30);
+        commands.send(Command::Shutdown).await.unwrap();
+        task.await.unwrap();
+        drop((store, models, accounts));
+        drop(guard);
+
+        // Restarted: the accounts, their models, the session and its usage per account.
+        let accounts = KeychainCredentials::in_memory(KeychainConfig::default());
+        accounts.use_encrypted_file(&vault, passphrase(), false).await.unwrap();
+        let mut listed: Vec<AccountRef> = accounts.list(None).await.unwrap().into_iter().map(|a| a.account).collect();
+        listed.sort_by_key(ToString::to_string);
+        assert_eq!(listed, [home.clone(), work.clone(), openai.clone()]);
+        assert_eq!(accounts.get(&work).await.unwrap(), Credential::ApiKey(Secret::new(WORK)));
+        assert_eq!(accounts.setting(&model_setting(&openai)).await.unwrap().as_deref(), Some("gpt-5.4"));
+        assert_eq!(accounts.setting(ACTIVE_ACCOUNT).await.unwrap(), Some(home.to_string()));
+        let store = nixxa_db::SqliteStore::open(scratch.db()).await.unwrap();
+        let record = store.load_session(&session).await.unwrap();
+        let said = serde_json::to_string(&record.messages).unwrap();
+        for text in ["first, at home", "then at work", "and now OpenAI", "switched this session to the model `gpt-5.4`"]
+        {
+            assert!(said.contains(text), "{text:?} is kept: {said}");
+        }
+        let used: Vec<(AccountRef, u64)> =
+            store.usage_by_account().await.unwrap().into_iter().map(|u| (u.account, u.steps)).collect();
+        assert_eq!(used, [(home, 1), (work, 1), (openai, 1)], "each step paid by the account in use");
+        drop(store);
+
+        // No key in anything the model got, on the screen, or in any file Nixxa wrote (the
+        // encrypted accounts file holds them, encrypted).
+        let sent = replay.request_bodies();
+        assert_eq!(sent.len(), 3);
+        for body in &sent {
+            assert_eq!(leaks(&body.to_string()), None, "a key went to the model: {body}");
+        }
+        assert_eq!(leaks(&screen), None, "on screen:\n{screen}");
+        let files = files_under(&scratch.0.join("data"));
+        assert!(files.iter().any(|f| f.extension().is_some_and(|e| e == "db")), "{files:?}");
+        assert!(files.iter().any(|f| f.to_string_lossy().contains("logs")), "the log was written: {files:?}");
+        for file in &files {
+            let bytes = std::fs::read(file).unwrap();
+            assert_eq!(leaks(&String::from_utf8_lossy(&bytes)), None, "a key is in {}", file.display());
+        }
+    }
+
+    /// Proposes one queued action per step (`None`: done), and keeps every request.    /// Proposes one queued action per step (`None`: done), and keeps every request.
     #[cfg(target_os = "linux")]
     #[derive(Default)]
     struct Prober {
@@ -1480,6 +1754,85 @@ pub(crate) mod tests {
         use futures::StreamExt;
         let events: Vec<_> = brain.think(context).await.unwrap().collect().await;
         assert!(events.iter().all(Result::is_ok), "{events:?}");
+    }
+
+    fn scratch_pins(name: &str) -> Pins {
+        let dir = std::env::temp_dir().join(format!("nixxa-wiring-pins-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Pins::at(dir.join("pins.json"))
+    }
+
+    #[tokio::test]
+    async fn the_accounts_screen_sees_models_usage_default_and_pins_and_changes_follow_through() {
+        let mut models = replaying(&Replay::new());
+        models.pins = Some(scratch_pins("overview"));
+        let here = std::path::Path::new("/projects/site");
+        let (home, work, openai) = (
+            AccountRef::new("gemini", "home"),
+            AccountRef::new("gemini", "work"),
+            AccountRef::new("openai", "default"),
+        );
+        for account in [&home, &work, &openai] {
+            models.credentials.add(account.clone(), Credential::ApiKey(Secret::new(GEMINI_KEY))).await.unwrap();
+            models.credentials.set_setting(&model_setting(account), Some("m-1")).await.unwrap();
+        }
+        let store = nixxa_db::memory::MemoryStore::default();
+        let session = store
+            .create_session(nixxa_contracts::NewSession {
+                workspace: workspace(here),
+                account: work.clone(),
+                started_at: nixxa_contracts::Timestamp(0),
+            })
+            .await
+            .unwrap();
+        let used = nixxa_contracts::Usage { input_tokens: 10, output_tokens: 2, cost_micro_usd: Some(30) };
+        let record = nixxa_contracts::UsageRecord {
+            account: work.clone(),
+            model: "m-1".into(),
+            usage: Some(used),
+            at: nixxa_contracts::Timestamp(1),
+        };
+        store.record_usage(&session.id, record).await.unwrap();
+
+        models.make_default(&openai).await.unwrap();
+        models.pin(here, Some(work.clone())).await.unwrap();
+        assert_eq!(models.pinned(here).await, Ok(Some(work.clone())));
+        assert_eq!(models.pinned(std::path::Path::new("/elsewhere")).await, Ok(None));
+        let overview = models.overview(&store, here).await.unwrap();
+        let row = |account: &AccountRef| overview.rows.iter().find(|r| &r.info.account == account).unwrap().clone();
+        assert_eq!(overview.rows.len(), 3);
+        assert!(row(&openai).default && !row(&work).default);
+        assert!(row(&work).pinned_here && !row(&home).pinned_here);
+        assert_eq!(row(&work).usage.map(|u| u.cost_micro_usd), Some(30));
+        assert_eq!(row(&home).model.as_deref(), Some("m-1"));
+        assert!(overview.problems.is_empty() && overview.gone.is_empty());
+
+        // A rename takes its pin along; its usage stays under the name it was recorded with.
+        let job = models.rename(&work, "job").await.unwrap().account;
+        assert_eq!(models.pinned(here).await, Ok(Some(job.clone())));
+        let overview = models.overview(&store, here).await.unwrap();
+        assert_eq!(overview.gone.iter().map(|u| u.account.clone()).collect::<Vec<_>>(), std::slice::from_ref(&work));
+
+        // Removing it takes the pin, and the default when it was the default.
+        models.make_default(&job).await.unwrap();
+        let said = models.remove(&job).await.unwrap();
+        assert!(said.contains("Removed gemini:job") && said.contains("Unpinned it from 1 directory"), "{said}");
+        assert_eq!(models.pinned(here).await, Ok(None));
+        assert_eq!(models.credentials.setting(ACTIVE_ACCOUNT).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_pin_to_an_account_that_is_gone_is_said_not_skipped() {
+        let mut models = replaying(&Replay::new());
+        models.pins = Some(scratch_pins("gone"));
+        let here = std::path::Path::new("/projects/site");
+        let work = AccountRef::new("gemini", "work");
+        models.credentials.add(work.clone(), Credential::ApiKey(Secret::new(GEMINI_KEY))).await.unwrap();
+        models.pin(here, Some(work.clone())).await.unwrap();
+        // Removed behind Nixxa's back (another tool, or an environment variable unset).
+        models.credentials.remove(&work).await.unwrap();
+        let why = models.pinned(here).await.unwrap_err();
+        assert!(why.contains("pinned to gemini:work, which no longer exists"), "{why}");
     }
 
     #[tokio::test]

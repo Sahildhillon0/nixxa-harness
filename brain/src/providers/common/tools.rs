@@ -413,8 +413,37 @@ pub(crate) fn to_intent(map: &ToolMap, name: &str, id: String, input: Value) -> 
             Err(err) => Intent::InvalidPlan { why: err.to_string() },
         });
     }
-    let action = to_action(map, name, input)?;
+    let action = match to_action(map, name, input.clone()) {
+        Ok(action) => action,
+        // A call the model can fix goes back to it as the call's error, and the turn goes on.
+        // A name that isn't a valid tool name can't be shown to the API again: still an error.
+        Err(BrainError::Provider(detail)) if valid_name(name) => {
+            let why = if map.by_name.contains_key(name) {
+                let detail = detail.split_once("was invalid: ").map_or(detail.as_str(), |(_, why)| why);
+                format!("the input for `{name}` was invalid: {detail}. Call it again with input that fits its schema")
+            } else if name == PROPOSE_PLAN {
+                format!("`{PROPOSE_PLAN}` is offered only in Plan mode: do the work with the tools you were given")
+            } else if map.by_name.values().any(|t| *t == Target::Plan) {
+                format!(
+                    "`{name}` isn't offered while planning: only reading and {PROPOSE_PLAN} are. Put commands and \
+                     edits in a plan with {PROPOSE_PLAN}"
+                )
+            } else {
+                format!("`{name}` isn't offered now: call only the tools you were given")
+            };
+            let input = if input.is_object() { input } else { json!({}) };
+            Action::Unavailable { tool: name.to_string(), input, why }
+        }
+        Err(err) => return Err(err),
+    };
     Ok(Intent::Act { request: ActionRequest { id: ActionId::new(id), action, reason: None } })
+}
+
+/// Whether `name` is a tool name every provider takes back in the history.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// A `propose_plan` call's input, checked strictly: only the keys the schema lists (a step is
@@ -590,6 +619,7 @@ fn printable(text: &str) -> String {
 /// The tool name and input for an action already in the history.
 pub(crate) fn tool_use_for(action: &Action) -> (String, Value) {
     match action {
+        Action::Unavailable { tool, input, .. } => (tool.clone(), input.clone()),
         Action::Sandbox { action } => {
             let input = match action {
                 SandboxAction::Exec { command, cwd, timeout_ms, background } => {
@@ -669,13 +699,35 @@ mod tests {
     }
 
     #[test]
+    fn a_call_that_cant_run_is_shown_again_as_sent_and_a_bad_name_stays_an_error() {
+        let (_, map) = build(&context(vec![SandboxActionKind::ReadFile], vec![]));
+        let Intent::Act { request } = to_intent(&map, "exec", "c1".into(), json!({ "command": "ls" })).unwrap() else {
+            panic!()
+        };
+        assert_eq!(tool_use_for(&request.action), ("exec".to_string(), json!({ "command": "ls" })));
+        let Intent::Act { request } = to_intent(&map, "read_file", "c2".into(), json!({ "path": 3 })).unwrap() else {
+            panic!()
+        };
+        let Action::Unavailable { why, .. } = &request.action else { panic!("{request:?}") };
+        assert!(why.starts_with("the input for `read_file` was invalid"), "{why}");
+        // Not a JSON object: shown again as `{}`, which every API takes.
+        let Intent::Act { request } = to_intent(&map, "exec", "c3".into(), json!("ls")).unwrap() else { panic!() };
+        assert_eq!(tool_use_for(&request.action).1, json!({}));
+        assert!(to_intent(&map, "rm -rf", "c4".into(), json!({})).is_err(), "a name no API takes back");
+    }
+
+    #[test]
     fn a_plan_is_offered_only_while_planning_and_read_strictly() {
         let read = vec![SandboxActionKind::ReadFile, SandboxActionKind::ListDir];
         let (definitions, outside) = build(&context(read.clone(), vec![]));
         assert!(definitions.iter().all(|d| d["name"] != PROPOSE_PLAN));
         let call = json!({ "summary": "s", "steps": [{ "kind": "exec", "id": "s1", "command": "cargo test" }] });
-        let refused = to_intent(&outside, PROPOSE_PLAN, "t1".into(), call.clone()).unwrap_err();
-        assert!(refused.to_string().contains("not offered"), "{refused}");
+        let Intent::Act { request } = to_intent(&outside, PROPOSE_PLAN, "t1".into(), call.clone()).unwrap() else {
+            panic!("a plan outside Plan mode goes back as the call's error")
+        };
+        let Action::Unavailable { tool, why, .. } = request.action else { panic!() };
+        assert_eq!(tool, PROPOSE_PLAN);
+        assert!(why.contains("only in Plan mode"), "{why}");
         let mut planning = context(read, vec![]);
         planning.planning = true;
         let (definitions, map) = build(&planning);

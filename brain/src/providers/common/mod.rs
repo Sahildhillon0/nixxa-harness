@@ -2,6 +2,7 @@
 //! trimming, the system prompt and observation text.
 
 pub(crate) mod history;
+pub(crate) mod ids;
 #[cfg(feature = "replay")]
 pub(crate) mod replay;
 pub(crate) mod sse;

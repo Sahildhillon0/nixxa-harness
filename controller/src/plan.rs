@@ -26,7 +26,7 @@ pub(crate) fn reads_only(action: &Action, tools: &[ToolSpec]) -> bool {
         Action::Knowledge { action: KnowledgeAction::Call { source, tool, .. } } => {
             tools.iter().any(|spec| &spec.source == source && &spec.name == tool && !spec.mutating)
         }
-        Action::Knowledge { action: KnowledgeAction::Record { .. } } => false,
+        Action::Knowledge { action: KnowledgeAction::Record { .. } } | Action::Unavailable { .. } => false,
     }
 }
 

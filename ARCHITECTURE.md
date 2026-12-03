@@ -327,6 +327,13 @@ removes what was created since; an older checkpoint restores after a newer one; 
   `get` never hands out an expired token and never answers with another account. The suite
   checks rename, revocation, that `get` strips the refresh token and refuses an expired one, and
   that both tokens are fingerprinted, with three buggy fakes it catches.
+- **Accounts (PR C1):** `Store::record_usage(session, UsageRecord)` and
+  `Store::usage_by_account() -> Vec<AccountUsage>` (D-103): a step's `usage: None` is unknown,
+  and the totals keep unpriced and unknown steps apart from the cost; the suite checks the totals
+  across sessions and catches a store that counts an unknown cost as zero. `Event::UsageUnknown
+  { account }`; `Event::AccountChanged` now carries the `model` and is emitted on a switch
+  (D-104). `Action::Unavailable { tool, input, why }`: a tool call that can't run, refused by the
+  gate with its reason (D-107).
 
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
@@ -1163,8 +1170,14 @@ Every stage ends with something that runs and a checklist that must be true befo
     with thought signatures sent back on their parts; OpenAI through the Responses API with
     encrypted reasoning carried between steps; Mistral, Groq and any OpenAI-compatible server
     through Chat Completions with their quirks in one place; price tables; env accounts and a
-    setup entry for each. In review.
-  - PR C, the accounts screen, switching, per-account cost and local-model profiles; PR D, the
+    setup entry for each. Merged (PR #34).
+  - **PR C1, accounts (D-103 to D-108):** the accounts screen; switching accounts and providers
+    within a session; pinning an account to a workspace (outside it); usage kept per account in
+    the store, an interrupted step's as unknown, never zero; the exit-criterion test (three
+    accounts, one session, a restart, no key in the logs, the db or the model's requests); and a
+    tool call that can't run going back to the model instead of ending the turn; tool-call ids
+    made to fit every provider after a switch (D-108). In review.
+  - PR C2, local-model profiles (#13): split from C to keep each review small. Then PR D, the
     cloud routes.
 
 ### Stage 10 — Code intelligence

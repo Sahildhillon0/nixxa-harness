@@ -43,11 +43,19 @@ fn intent(intent: Intent) -> Result<BrainEvent, BrainError> {
 struct ScriptedBrain {
     steps: Mutex<VecDeque<Step>>,
     contexts: Mutex<Vec<Context>>,
+    /// Who it says it is: `scripted-1` of `scripted` unless set.
+    info: Option<BrainInfo>,
 }
 
 impl ScriptedBrain {
     fn new(steps: Vec<Step>) -> Arc<Self> {
-        Arc::new(Self { steps: Mutex::new(steps.into()), contexts: Mutex::default() })
+        Arc::new(Self { steps: Mutex::new(steps.into()), contexts: Mutex::default(), info: None })
+    }
+
+    /// A brain of another provider and model.
+    fn other(provider: &str, model: &str, steps: Vec<Step>) -> Arc<Self> {
+        let info = BrainInfo { provider: ProviderId::new(provider), model: model.into() };
+        Arc::new(Self { steps: Mutex::new(steps.into()), contexts: Mutex::default(), info: Some(info) })
     }
 
     fn contexts(&self) -> Vec<Context> {
@@ -58,7 +66,9 @@ impl ScriptedBrain {
 #[async_trait]
 impl Brain for ScriptedBrain {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into() }
+        self.info
+            .clone()
+            .unwrap_or_else(|| BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into() })
     }
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {
@@ -202,6 +212,7 @@ impl Sandbox for FailingSandbox {
 #[derive(Default)]
 struct MemoryStore {
     sessions: Mutex<Vec<SessionRecord>>,
+    usage: Mutex<Vec<(nixxa_contracts::SessionId, nixxa_contracts::UsageRecord)>>,
     /// Makes `append_action` slow, like a real database.
     action_delay: Option<Duration>,
 }
@@ -264,6 +275,33 @@ impl Store for MemoryStore {
 
     async fn search(&self, _query: &str) -> Result<Vec<SearchHit>, StoreError> {
         Ok(Vec::new())
+    }
+
+    async fn record_usage(
+        &self,
+        id: &nixxa_contracts::SessionId,
+        record: nixxa_contracts::UsageRecord,
+    ) -> Result<(), StoreError> {
+        if !self.sessions.lock().unwrap().iter().any(|s| &s.info.id == id) {
+            return Err(StoreError::NotFound(id.clone()));
+        }
+        self.usage.lock().unwrap().push((id.clone(), record));
+        Ok(())
+    }
+
+    async fn usage_by_account(&self) -> Result<Vec<nixxa_contracts::AccountUsage>, StoreError> {
+        let mut rows: Vec<nixxa_contracts::AccountUsage> = Vec::new();
+        for (_, record) in self.usage.lock().unwrap().iter() {
+            let i = match rows.iter().position(|r| r.account == record.account) {
+                Some(i) => i,
+                None => {
+                    rows.push(nixxa_contracts::AccountUsage::new(record.account.clone()));
+                    rows.len() - 1
+                }
+            };
+            rows[i].add(record.usage.as_ref());
+        }
+        Ok(rows)
     }
 }
 
@@ -585,7 +623,10 @@ async fn session_start_reports_brain_sandbox_and_sources() {
 #[tokio::test]
 async fn happy_path_asks_runs_and_finishes() {
     let brain = ScriptedBrain::new(vec![
-        step(vec![intent(Intent::Act { request: exec_request("act-1", "echo hi") })]),
+        step(vec![
+            intent(Intent::Act { request: exec_request("act-1", "echo hi") }),
+            Ok(BrainEvent::Usage { usage: Usage::default() }),
+        ]),
         step(vec![
             Ok(BrainEvent::TextDelta { text: "The command finished.".into() }),
             intent(Intent::Say { text: "The command finished.".into() }),
@@ -602,6 +643,7 @@ async fn happy_path_asks_runs_and_finishes() {
             Event::TurnStarted { turn: t0() },
             Event::Message { turn: t0(), message: text(Role::User, "hello") },
             Event::ActionProposed { turn: t0(), request: exec_request("act-1", "echo hi") },
+            Event::Usage { account: AccountRef::new("scripted", "default"), usage: Usage::default() },
             Event::ApprovalNeeded {
                 turn: t0(),
                 request: exec_request("act-1", "echo hi"),
@@ -764,10 +806,18 @@ async fn brain_error_ends_the_turn() {
     let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
     let events = rig.turn("hello").await;
 
+    // The stream broke before the provider said what the step used: unknown, never free (D-103).
     assert_eq!(
         events[2..],
-        [Event::Error { turn: Some(t0()), message: "provider error: boom".into() }, Event::TurnDone { turn: t0() }]
+        [
+            Event::UsageUnknown { account: AccountRef::new("scripted", "default") },
+            Event::Error { turn: Some(t0()), message: "provider error: boom".into() },
+            Event::TurnDone { turn: t0() }
+        ]
     );
+    let usage = rig.store.usage.lock().unwrap().clone();
+    assert_eq!(usage.len(), 1);
+    assert_eq!((usage[0].1.usage, usage[0].1.model.as_str()), (None, "scripted-1"));
 }
 
 #[tokio::test]
@@ -785,14 +835,17 @@ async fn a_step_without_an_intent_ends_the_turn() {
 #[tokio::test]
 async fn sandbox_failure_ends_the_turn() {
     let brain = ScriptedBrain::new(vec![
-        step(vec![intent(Intent::Act { request: exec_request("act-1", "echo hi") })]),
+        step(vec![
+            intent(Intent::Act { request: exec_request("act-1", "echo hi") }),
+            Ok(BrainEvent::Usage { usage: Usage::default() }),
+        ]),
         step(vec![intent(Intent::Done { summary: "never".into() })]),
     ]);
     let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(FailingSandbox), DEFAULT_MAX_STEPS).await;
     let events = rig.turn("hello").await;
 
     assert_eq!(
-        events[4..],
+        events[5..],
         [
             Event::ActionStarted { turn: t0(), action_id: ActionId::new("act-1") },
             Event::Error { turn: Some(t0()), message: "timed out".into() },
@@ -1013,6 +1066,9 @@ async fn interrupt_cancels_a_streaming_turn_and_the_next_turn_still_runs() {
             Event::TurnDone { turn: t0() },
         ]
     );
+    // The cut step's usage is unknown, and kept as such (D-103).
+    assert!(events.contains(&Event::UsageUnknown { account: AccountRef::new("scripted", "default") }));
+    assert_eq!(rig.store.usage.lock().unwrap()[0].1.usage, None);
 
     let next = rig.turn("again").await;
     assert_eq!(next.last(), Some(&Event::TurnDone { turn: TurnId::new("turn-1") }));
@@ -1020,6 +1076,37 @@ async fn interrupt_cancels_a_streaming_turn_and_the_next_turn_still_runs() {
         rig.brain.contexts()[1].messages,
         vec![text(Role::User, "hello"), text(Role::System, "interrupted by the user"), text(Role::User, "again")]
     );
+}
+
+#[tokio::test]
+async fn a_switch_thinks_with_the_new_account_from_the_next_turn_and_the_agent_hears_of_the_model() {
+    let first = ScriptedBrain::new(vec![step(vec![intent(Intent::Done { summary: "a".into() })])]);
+    let used = Usage { input_tokens: 5, output_tokens: 1, cost_micro_usd: Some(9) };
+    let second = ScriptedBrain::other(
+        "gemini",
+        "gemini-3.8-flash",
+        vec![step(vec![intent(Intent::Done { summary: "b".into() }), Ok(BrainEvent::Usage { usage: used })])],
+    );
+    let rig = Rig::start(first, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    rig.turn("one").await;
+    let work = AccountRef::new("gemini", "work");
+    let switch = nixxa_controller::Switch { account: work.clone(), brain: second.clone() };
+    rig.tx.send(Command::Switch(switch)).await.unwrap();
+    rig.turn("two").await;
+
+    assert!(
+        rig.sink.all().contains(&Event::AccountChanged { account: work.clone(), model: "gemini-3.8-flash".into() })
+    );
+    assert_eq!(rig.brain.contexts().len(), 1, "the old brain isn't asked again");
+    let context = &second.contexts()[0];
+    assert_eq!(context.account, work, "the new account pays");
+    let seen = serde_json::to_string(&context.messages).unwrap();
+    assert!(seen.contains("switched this session to the model `gemini-3.8-flash` (gemini)"), "{seen}");
+    assert!(!seen.contains("gemini:work"), "the account's label isn't the model's business");
+    assert!(seen.contains("one") && seen.contains("two"), "the conversation carries over");
+    let usage = rig.store.usage.lock().unwrap().clone();
+    let last = &usage.last().unwrap().1;
+    assert_eq!((&last.account, last.model.as_str(), last.usage), (&work, "gemini-3.8-flash", Some(used)));
 }
 
 #[tokio::test]

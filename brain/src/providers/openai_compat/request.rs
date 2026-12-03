@@ -14,6 +14,7 @@ use nixxa_contracts::{Content, Message, Role};
 use serde_json::{Value, json};
 
 use crate::providers::common::history::{TRIMMED_NOTE, observation_text, plan_text};
+use crate::providers::common::ids::wire;
 use crate::providers::common::tools::tool_use_for;
 
 /// A tool definition `{name, description, input_schema}` in the OpenAI function format.
@@ -49,7 +50,7 @@ pub(crate) fn messages(system: &str, conversation: &[Message], trimmed: bool) ->
             (_, Content::Action { request }) => {
                 let (name, input) = tool_use_for(&request.action);
                 assistant(&mut turns).1.push(json!({
-                    "id": request.id.as_str(),
+                    "id": wire(request.id.as_str()),
                     "type": "function",
                     "function": { "name": name, "arguments": input.to_string() }
                 }));
@@ -57,7 +58,7 @@ pub(crate) fn messages(system: &str, conversation: &[Message], trimmed: bool) ->
             (_, Content::Observation { observation }) => {
                 let (content, is_error) = observation_text(observation);
                 let content = if is_error { format!("Error: {content}") } else { content };
-                turns.push(Turn::Tool { id: observation.action_id.as_str().to_string(), content });
+                turns.push(Turn::Tool { id: wire(observation.action_id.as_str()).into_owned(), content });
             }
             (_, Content::Plan { plan }) => assistant(&mut turns).0.push(plan_text(plan)),
             // Never part of the model's message (D-029).

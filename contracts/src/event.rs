@@ -36,10 +36,13 @@ pub enum Event {
         /// The new mode.
         mode: ApprovalMode,
     },
-    /// The session's account changed.
+    /// The session now thinks with another account (and maybe another provider and model),
+    /// from its next turn on (D-104).
     AccountChanged {
-        /// The new account.
+        /// The account now in use.
         account: AccountRef,
+        /// Its model.
+        model: String,
     },
     /// A turn began.
     TurnStarted {
@@ -96,6 +99,12 @@ pub enum Event {
         account: AccountRef,
         /// The usage.
         usage: Usage,
+    },
+    /// A think step's stream ended before the provider said what it used (an interrupt, or a
+    /// broken stream): the account may have been billed by an unknown amount (D-103).
+    UsageUnknown {
+        /// The account.
+        account: AccountRef,
     },
     /// Something went wrong. Never contains secrets.
     Error {

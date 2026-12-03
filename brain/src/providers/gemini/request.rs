@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use super::PROVIDER;
 use crate::providers::common::history::{TRIMMED_NOTE, observation_text, plan_text};
+use crate::providers::common::ids::wire;
 use crate::providers::common::tools::tool_use_for;
 
 /// What Google documents for a call that has no signature of its own
@@ -79,9 +80,11 @@ pub(crate) fn contents(conversation: &[Message], trimmed: bool) -> Vec<Value> {
             (_, Content::Text { text: body }) => user(&mut turns, text(body)),
             (_, Content::Action { request }) => {
                 let (name, args) = tool_use_for(&request.action);
-                let id = request.id.as_str().to_string();
+                // Its signature is recorded under the id Gemini gave, which always fits.
+                let raw = request.id.as_str();
+                let id = wire(raw).into_owned();
                 let mut part = json!({ "functionCall": { "id": id, "name": name, "args": args } });
-                if let Some(signature) = call_signatures.get(&id) {
+                if let Some(signature) = call_signatures.get(raw) {
                     part["thoughtSignature"] = json!(signature);
                 }
                 names.insert(id.clone(), name.clone());
@@ -90,7 +93,7 @@ pub(crate) fn contents(conversation: &[Message], trimmed: bool) -> Vec<Value> {
                 calls.push((id, name));
             }
             (_, Content::Observation { observation }) => {
-                let id = observation.action_id.as_str().to_string();
+                let id = wire(observation.action_id.as_str()).into_owned();
                 let Some(name) = names.get(&id) else { continue };
                 let (body, is_error) = observation_text(observation);
                 let response = if is_error { json!({ "error": body }) } else { json!({ "output": body }) };

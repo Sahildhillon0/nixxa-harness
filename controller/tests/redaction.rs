@@ -193,6 +193,7 @@ impl Sandbox for PlantedSandbox {
 #[derive(Default)]
 struct MemoryStore {
     sessions: Mutex<Vec<SessionRecord>>,
+    usage: Mutex<Vec<(nixxa_contracts::SessionId, nixxa_contracts::UsageRecord)>>,
 }
 
 impl MemoryStore {
@@ -240,6 +241,33 @@ impl Store for MemoryStore {
 
     async fn search(&self, _query: &str) -> Result<Vec<SearchHit>, StoreError> {
         Ok(Vec::new())
+    }
+
+    async fn record_usage(
+        &self,
+        id: &nixxa_contracts::SessionId,
+        record: nixxa_contracts::UsageRecord,
+    ) -> Result<(), StoreError> {
+        if !self.sessions.lock().unwrap().iter().any(|s| &s.info.id == id) {
+            return Err(StoreError::NotFound(id.clone()));
+        }
+        self.usage.lock().unwrap().push((id.clone(), record));
+        Ok(())
+    }
+
+    async fn usage_by_account(&self) -> Result<Vec<nixxa_contracts::AccountUsage>, StoreError> {
+        let mut rows: Vec<nixxa_contracts::AccountUsage> = Vec::new();
+        for (_, record) in self.usage.lock().unwrap().iter() {
+            let i = match rows.iter().position(|r| r.account == record.account) {
+                Some(i) => i,
+                None => {
+                    rows.push(nixxa_contracts::AccountUsage::new(record.account.clone()));
+                    rows.len() - 1
+                }
+            };
+            rows[i].add(record.usage.as_ref());
+        }
+        Ok(rows)
     }
 }
 

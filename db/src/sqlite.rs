@@ -18,8 +18,8 @@ use futures::channel::oneshot;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use nixxa_contracts::{
-    AccountRef, ActionRecord, Content, Message, NewSession, Role, SearchHit, SessionId, SessionInfo, SessionRecord,
-    Store, StoreError, Timestamp, WorkspaceInfo,
+    AccountRef, AccountUsage, ActionRecord, Content, Message, NewSession, Role, SearchHit, SessionId, SessionInfo,
+    SessionRecord, Store, StoreError, Timestamp, UsageRecord, WorkspaceInfo,
 };
 
 /// How long a write waits for another Nixxa instance holding the database.
@@ -66,6 +66,16 @@ const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages WHEN new.text IS NOT NULL BEGIN
         INSERT INTO messages_fts (rowid, text) VALUES (new.seq, new.text);
     END;
+    ",
+    // 2: each think step's usage, for per-account totals (D-103).
+    "
+    CREATE TABLE usage (
+        seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES sessions (id),
+        account    TEXT NOT NULL,                      -- the AccountRef as JSON, to group by
+        body       TEXT NOT NULL                       -- the UsageRecord as JSON
+    );
+    CREATE INDEX usage_by_account ON usage (account);
     ",
 ];
 
@@ -398,6 +408,45 @@ impl Store for SqliteStore {
                 .map_err(backend)?;
             let rows = query.query_map([], session_row).map_err(backend)?;
             rows.map(|row| session_info(row.map_err(backend)?)).collect()
+        })
+        .await
+    }
+
+    async fn record_usage(&self, id: &SessionId, record: UsageRecord) -> Result<(), StoreError> {
+        let id = id.clone();
+        let account = serde_json::to_string(&record.account).map_err(json_err)?;
+        let body = serde_json::to_string(&record).map_err(json_err)?;
+        self.call(move |conn| {
+            let added = conn
+                .execute(
+                    "INSERT INTO usage (session_id, account, body)
+                     SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
+                    params![id.as_str(), account, body],
+                )
+                .map_err(backend)?;
+            if added == 0 { Err(not_found(&id)) } else { Ok(()) }
+        })
+        .await
+    }
+
+    async fn usage_by_account(&self) -> Result<Vec<AccountUsage>, StoreError> {
+        self.call(|conn| {
+            let mut query = conn.prepare("SELECT body FROM usage ORDER BY seq").map_err(backend)?;
+            let mut rows: Vec<AccountUsage> = Vec::new();
+            for body in query.query_map([], |row| row.get::<_, String>(0)).map_err(backend)? {
+                let record: UsageRecord = serde_json::from_str(&body.map_err(backend)?).map_err(json_err)?;
+                let row = match rows.iter().position(|r| r.account == record.account) {
+                    Some(i) => &mut rows[i],
+                    None => {
+                        rows.push(AccountUsage::new(record.account.clone()));
+                        let last = rows.len() - 1;
+                        &mut rows[last]
+                    }
+                };
+                row.add(record.usage.as_ref());
+            }
+            rows.sort_by_cached_key(|row| row.account.to_string());
+            Ok(rows)
         })
         .await
     }
