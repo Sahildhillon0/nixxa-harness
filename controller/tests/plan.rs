@@ -72,6 +72,63 @@ async fn investigation_reads_freely_and_refuses_everything_else() {
 }
 
 #[tokio::test]
+async fn a_call_that_cant_run_is_refused_unasked_with_its_reason_and_the_turn_goes_on() {
+    let unavailable = nixxa_contracts::Intent::Act {
+        request: nixxa_contracts::ActionRequest {
+            id: nixxa_contracts::ActionId::new("u1"),
+            action: nixxa_contracts::Action::Unavailable {
+                tool: "exec".into(),
+                input: serde_json::json!({ "command": "git diff" }),
+                why: "`exec` isn't offered while planning".into(),
+            },
+            reason: None,
+        },
+    };
+    let rig = Rig::start(planning(vec![vec![unavailable], vec![act("r1", read("a.rs"))]])).await;
+    rig.turn("look", 1).await;
+    assert!(rig.approvals.asked.lock().unwrap().is_empty(), "never asked about");
+    assert_eq!(rig.sandbox.ran(), [read("a.rs")], "never run, and the next step still ran");
+    assert_eq!(rig.sink.count(|e| matches!(e, Event::Error { .. })), 0, "no error ends the turn");
+    // The model sees its call, and the reason as the call's result.
+    let last = rig.brain.last();
+    let at = last
+        .messages
+        .iter()
+        .position(|m| matches!(&m.content, Content::Action { request } if request.id.as_str() == "u1"))
+        .expect("the call stays in the history");
+    assert!(matches!(
+        &last.messages[at + 1].content,
+        Content::Observation { observation }
+            if matches!(&observation.outcome, Outcome::Denied { reason } if reason.contains("isn't offered while planning"))
+    ));
+}
+
+#[tokio::test]
+async fn outside_plan_mode_a_call_that_cant_run_is_never_asked_about_either() {
+    let unavailable = nixxa_contracts::Intent::Act {
+        request: nixxa_contracts::ActionRequest {
+            id: nixxa_contracts::ActionId::new("u1"),
+            action: nixxa_contracts::Action::Unavailable {
+                tool: "propose_plan".into(),
+                input: serde_json::json!({}),
+                why: "`propose_plan` is offered only in Plan mode".into(),
+            },
+            reason: None,
+        },
+    };
+    let rig = Rig::start(Setup { steps: vec![vec![unavailable]], ..Setup::default() }).await;
+    rig.turn("go", 1).await;
+    assert!(rig.approvals.asked.lock().unwrap().is_empty(), "the user is never asked to allow it");
+    assert!(
+        rig.sink
+            .finished()
+            .iter()
+            .any(|o| matches!(&o.outcome, Outcome::Denied { reason } if reason.contains("offered only in Plan mode")))
+    );
+    assert_eq!(rig.brain.contexts.lock().unwrap().len(), 2, "the model got its error and went on");
+}
+
+#[tokio::test]
 async fn a_plan_approved_once_runs_with_no_prompts_and_its_results_reach_the_agent() {
     let rig = Rig::start(planning(vec![
         vec![act("r1", read("a.rs"))],

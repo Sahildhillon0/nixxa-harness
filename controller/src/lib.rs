@@ -1490,6 +1490,8 @@ impl Controller {
             Action::Knowledge { action: KnowledgeAction::Record { source, entry } } => {
                 self.knowledge.record(id, source, entry.clone()).await.map_err(|e| e.to_string())
             }
+            // The gate refuses these, so they never get here; if one did, it still doesn't run.
+            Action::Unavailable { why, .. } => Ok(Observation::denied(id, why.clone())),
         }
     }
 
@@ -1819,7 +1821,7 @@ fn observation_source(request: &ActionRequest) -> RedactionSource {
         Action::Knowledge { action: KnowledgeAction::Call { source, .. } | KnowledgeAction::Record { source, .. } } => {
             RedactionSource::Knowledge { source: source.clone() }
         }
-        Action::Sandbox { .. } => RedactionSource::ActionResult { action },
+        Action::Sandbox { .. } | Action::Unavailable { .. } => RedactionSource::ActionResult { action },
     }
 }
 

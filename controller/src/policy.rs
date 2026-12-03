@@ -27,6 +27,10 @@ pub(crate) fn gate(request: &ActionRequest, policy: &ProjectPolicy, root: &Path)
 }
 
 fn decide(request: &ActionRequest, policy: &ProjectPolicy, root: &Path) -> (Verdict, Asking) {
+    // Nothing to run: refused with the reason, which goes back to the model as the call's result.
+    if let Action::Unavailable { why, .. } = &request.action {
+        return (Verdict::Deny(why.clone()), Asking::ByMode);
+    }
     let Action::Sandbox { action } = &request.action else {
         return (Verdict::Ask(format!("approval needed to {}", describe(&request.action))), Asking::ByMode);
     };
@@ -112,6 +116,7 @@ pub(crate) fn describe(action: &Action) -> String {
             KnowledgeAction::Call { source, tool, .. } => format!("call `{tool}` on {source}"),
             KnowledgeAction::Record { source, entry } => format!("record `{}` in {source}", entry.title),
         },
+        Action::Unavailable { tool, .. } => format!("call `{tool}`, which can't run"),
     }
 }
 
