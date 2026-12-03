@@ -2,8 +2,8 @@
 
 use super::{T0, account, id, workspace};
 use crate::{
-    Action, ActionRecord, ActionRequest, Content, Message, NewSession, Observation, Outcome, Role, SandboxAction,
-    SessionId, Store, StoreError, Timestamp, Verdict,
+    AccountRef, AccountUsage, Action, ActionRecord, ActionRequest, Content, Message, NewSession, Observation, Outcome,
+    Role, SandboxAction, SessionId, Store, StoreError, Timestamp, Usage, UsageRecord, Verdict,
 };
 
 fn new_session(at: Timestamp) -> NewSession {
@@ -19,6 +19,7 @@ pub async fn run<S: Store, F: Fn() -> S>(fresh: F) {
     search_finds_text(&fresh()).await;
     summaries_keep_their_marker(&fresh()).await;
     first_message_is_the_first_user_text(&fresh()).await;
+    usage_adds_up_per_account_and_unknown_is_never_zero(&fresh()).await;
 }
 
 async fn create_then_load(store: &dyn Store) {
@@ -107,4 +108,40 @@ async fn first_message_is_the_first_user_text(store: &dyn Store) {
     assert_eq!(store.load_session(&s).await.unwrap().info.first_message, first, "first user text");
     let listed = store.list_sessions().await.unwrap().into_iter().find(|i| i.id == s).expect("listed");
     assert_eq!(listed.first_message, first, "list_sessions carries the first user text");
+}
+
+async fn usage_adds_up_per_account_and_unknown_is_never_zero(store: &dyn Store) {
+    assert!(store.usage_by_account().await.unwrap().is_empty(), "nothing used yet");
+    let work = AccountRef::new("gemini", "work");
+    let home = AccountRef::new("anthropic", "default");
+    let record = |account: &AccountRef, usage: Option<Usage>| UsageRecord {
+        account: account.clone(),
+        model: "m".into(),
+        usage,
+        at: Timestamp(5),
+    };
+    let priced = Usage { input_tokens: 100, output_tokens: 10, cost_micro_usd: Some(2_000) };
+    let unpriced = Usage { input_tokens: 50, output_tokens: 5, cost_micro_usd: None };
+    let first = store.create_session(new_session(T0)).await.unwrap().id;
+    let second = store.create_session(new_session(Timestamp(1))).await.unwrap().id;
+    store.record_usage(&first, record(&work, Some(priced))).await.unwrap();
+    store.record_usage(&first, record(&home, Some(unpriced))).await.unwrap();
+    store.record_usage(&second, record(&work, Some(priced))).await.unwrap();
+    store.record_usage(&second, record(&work, None)).await.unwrap();
+    let mut home_total = AccountUsage::new(home.clone());
+    home_total.add(Some(&unpriced));
+    let mut work_total = AccountUsage::new(work.clone());
+    work_total.add(Some(&priced));
+    work_total.add(Some(&priced));
+    work_total.add(None);
+    let mut expected = vec![home_total, work_total];
+    expected.sort_by_cached_key(|row| row.account.to_string());
+    assert_eq!(store.usage_by_account().await.unwrap(), expected, "one row per account, across sessions");
+    let work_row = &expected.iter().find(|u| u.account == work).unwrap();
+    assert_eq!((work_row.cost_micro_usd, work_row.unknown_steps, work_row.steps), (4_000, 1, 2));
+    let unknown = SessionId::new("no-such-session");
+    assert!(matches!(
+        store.record_usage(&unknown, record(&work, None)).await,
+        Err(StoreError::NotFound(id)) if id == unknown
+    ));
 }

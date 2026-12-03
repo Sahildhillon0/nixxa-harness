@@ -19,6 +19,8 @@ struct MemStore {
     newest_last: bool,      // bug switch
     drop_summary: bool,     // bug switch: stores a `Done` summary as plain agent text
     no_first_message: bool, // bug switch: never fills `first_message`
+    usage: Mutex<Vec<(SessionId, UsageRecord)>>,
+    unknown_cost_is_zero: bool, // bug switch: counts a step with no price as costing nothing
 }
 
 impl MemStore {
@@ -86,6 +88,32 @@ impl Store for MemStore {
         }
         Ok(hits)
     }
+    async fn record_usage(&self, id: &SessionId, record: UsageRecord) -> Result<(), StoreError> {
+        self.with(id, |_| ())?;
+        self.usage.lock().unwrap().push((id.clone(), record));
+        Ok(())
+    }
+    async fn usage_by_account(&self) -> Result<Vec<AccountUsage>, StoreError> {
+        let mut rows: Vec<AccountUsage> = Vec::new();
+        for (_, record) in self.usage.lock().unwrap().iter() {
+            let row = match rows.iter_mut().position(|r| r.account == record.account) {
+                Some(i) => &mut rows[i],
+                None => {
+                    rows.push(AccountUsage::new(record.account.clone()));
+                    rows.last_mut().unwrap()
+                }
+            };
+            match (self.unknown_cost_is_zero, &record.usage) {
+                (true, Some(usage)) => {
+                    row.add(Some(&Usage { cost_micro_usd: Some(usage.cost_micro_usd.unwrap_or(0)), ..*usage }))
+                }
+                (true, None) => row.add(Some(&Usage::default())),
+                (false, usage) => row.add(usage.as_ref()),
+            }
+        }
+        rows.sort_by_cached_key(|row| row.account.to_string());
+        Ok(rows)
+    }
 }
 
 #[test]
@@ -103,6 +131,12 @@ fn store_suite_catches_wrong_order() {
 #[should_panic(expected = "keep its marker")]
 fn store_suite_catches_a_dropped_summary_marker() {
     block_on(conformance::store::run(|| MemStore { drop_summary: true, ..Default::default() }));
+}
+
+#[test]
+#[should_panic(expected = "one row per account")]
+fn store_suite_catches_an_unknown_cost_counted_as_zero() {
+    block_on(conformance::store::run(|| MemStore { unknown_cost_is_zero: true, ..Default::default() }));
 }
 
 #[test]

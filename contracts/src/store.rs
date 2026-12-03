@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccountRef, ActionRequest, CheckpointId, Message, Observation, SessionId, StoreError, Timestamp, Verdict,
+    AccountRef, ActionRequest, CheckpointId, Message, Observation, SessionId, StoreError, Timestamp, Usage, Verdict,
     WorkspaceInfo,
 };
 
@@ -63,6 +63,39 @@ pub struct SessionRecord {
     pub actions: Vec<ActionRecord>,
 }
 
+/// One think step's usage, as the store keeps it: which account paid, for which model (D-103).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRecord {
+    /// The account the step ran on.
+    pub account: AccountRef,
+    /// The model it asked.
+    pub model: String,
+    /// What the provider said the step used. `None`: the step's stream was cut (interrupted,
+    /// or broken) before the provider said, so it may have been billed by an unknown amount.
+    pub usage: Option<Usage>,
+    /// When the step ended.
+    pub at: Timestamp,
+}
+
+/// What one account has used, over every session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountUsage {
+    /// The account.
+    pub account: AccountRef,
+    /// Steps whose usage the provider reported.
+    pub steps: u64,
+    /// Their input tokens.
+    pub input_tokens: u64,
+    /// Their output tokens.
+    pub output_tokens: u64,
+    /// The cost of the priced ones, in millionths of a US dollar.
+    pub cost_micro_usd: u64,
+    /// Reported steps with no price: their tokens are counted, their cost isn't known.
+    pub unpriced_steps: u64,
+    /// Steps cut before the provider reported anything: neither tokens nor cost are known.
+    pub unknown_steps: u64,
+}
+
 /// A search result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -80,7 +113,10 @@ pub struct SearchHit {
 /// * operations on an unknown session return [`StoreError::NotFound`];
 /// * [`Store::list_sessions`] is newest first (by `started_at`);
 /// * [`Store::search`] matches the text of [`Content::Text`](crate::Content::Text) messages
-///   case-insensitively; snippets are short and drawn from the match.
+///   case-insensitively; snippets are short and drawn from the match;
+/// * [`Store::usage_by_account`] adds up every [`Store::record_usage`] across sessions, one row
+///   per account in `provider:account` order; an unknown cost is never counted as zero: it is counted in
+///   `unpriced_steps`, or `unknown_steps` when the step's usage itself is unknown.
 #[async_trait]
 pub trait Store: Send + Sync {
     /// Creates a session and assigns its id.
@@ -100,4 +136,41 @@ pub trait Store: Send + Sync {
 
     /// Full-text search over message text.
     async fn search(&self, query: &str) -> Result<Vec<SearchHit>, StoreError>;
+
+    /// Records one think step's usage in a session.
+    async fn record_usage(&self, id: &SessionId, record: UsageRecord) -> Result<(), StoreError>;
+
+    /// What each account has used, over every session.
+    async fn usage_by_account(&self) -> Result<Vec<AccountUsage>, StoreError>;
+}
+
+impl AccountUsage {
+    /// Nothing used yet.
+    pub fn new(account: AccountRef) -> Self {
+        Self {
+            account,
+            steps: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micro_usd: 0,
+            unpriced_steps: 0,
+            unknown_steps: 0,
+        }
+    }
+
+    /// Adds one step's record (of this account) to the totals.
+    pub fn add(&mut self, usage: Option<&Usage>) {
+        match usage {
+            None => self.unknown_steps += 1,
+            Some(usage) => {
+                self.steps += 1;
+                self.input_tokens += usage.input_tokens;
+                self.output_tokens += usage.output_tokens;
+                match usage.cost_micro_usd {
+                    Some(cost) => self.cost_micro_usd += cost,
+                    None => self.unpriced_steps += 1,
+                }
+            }
+        }
+    }
 }
