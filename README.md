@@ -127,8 +127,15 @@ goes through one place, and you can keep several accounts per provider (e.g. *wo
 
 **Model providers so far:** Anthropic (Messages API), Google Gemini (its native API), OpenAI
 (the Responses API), Mistral, Groq, OpenRouter, any OpenAI-compatible server you name, and local
-servers (LM Studio, Ollama). Each is set up from the setup screen (`ctrl-a`): key, then a model
-from the provider's own list.
+servers (LM Studio, Ollama). Each is set up from the setup screen (`ctrl-a`, then `a`): key, then
+a model from the provider's own list.
+
+**Accounts (`ctrl-a`):** every account with its model and what it has used across sessions (a
+cost Nixxa can't know, such as an interrupted step's, shows as `+?`, never as zero). `enter`
+switches the open session to another account, even another provider, and the conversation goes
+on; `d` makes one the default; `p` pins one to the directory you're in, so sessions started there
+use it (pins are kept in Nixxa's data folder, never in the project, so nothing the agent writes
+can choose who pays); `r` renames; `x` removes.
 
 Secrets live in the OS keychain (Linux Secret Service, macOS Keychain, Windows Credential
 Manager), never in plain-text config, never in logs, never in the sandbox, never in the model's
@@ -188,12 +195,12 @@ nixxa-sandboxd` (or `cargo build --workspace`) once. Without them, the sandboxed
 as unavailable, with the reason. On macOS and Windows only **This directory** is available for now.
 
 **Keys worth knowing:** `shift-tab` switches between Ask (every action asks first) and Auto (no
-prompts); `ctrl-a` model setup; `ctrl-c` interrupts (twice: quit).
+prompts); `ctrl-a` accounts; `ctrl-c` interrupts (twice: quit).
 
 ## Setting up a model
 
-With nothing set up yet, Nixxa opens a setup screen with two choices. Press `ctrl-a` to come back to
-it later.
+With nothing set up yet, Nixxa opens a setup screen with two choices. Press `ctrl-a`, then `a`, to
+come back to it later.
 
 1. **Anthropic API key (Claude).** Paste a key from the
    [Anthropic Console](https://console.anthropic.com). It's masked, and only the last four

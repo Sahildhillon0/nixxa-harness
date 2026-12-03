@@ -61,8 +61,14 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
   with a default account, in the order Anthropic, Gemini, OpenAI, Mistral, Groq, custom, local,
   OpenRouter (a stored key or an environment key). A local account without a
   model reopens setup on its server.
-- **Setup screen (`setup.rs`):** shown when nothing is set up; `ctrl-a` reopens it, and `esc` goes
-  back a step.
+- **Accounts screen (`accounts_view.rs`, D-106):** `ctrl-a`. Rows come from `Models::overview`
+  (accounts, models, `Store::usage_by_account`, default, pin); `enter` switches the open session
+  (`Command::Switch`, D-104), `d` default, `p` pin (`pins.rs`, `<data dir>/nixxa/pins.json`,
+  D-105), `r` rename, `x` remove, `a` the setup screen. A directory's pin is checked before the
+  start account at start-up.
+- **Setup screen (`setup.rs`):** shown when nothing is set up; `a` on the accounts screen reopens
+  it, and `esc` goes back a step. Saving an account while a session is open switches that session
+  to it.
   1. **Anthropic API key:** masked (bullets plus the last four characters), checked with
      `verify_key`, stored as `anthropic:default`. `ctrl-u` clears; paste uses bracketed paste.
   2. **Local model:** the server URL (LM Studio's filled in) → its models (embedding models, and

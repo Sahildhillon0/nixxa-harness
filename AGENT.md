@@ -17,17 +17,21 @@ Linux, macOS and Windows. See
 **Stage 9 — Accounts, providers and local-model profiles: in progress.** Four PRs, each merged
 before the next: A, the accounts core (many accounts per provider, the encrypted-file fallback,
 renewing and revoking tokens); B, the providers (Gemini first, then OpenAI, Mistral, Groq and any
-OpenAI-compatible server); C, the accounts screen, switching, per-account cost and local-model
-profiles; D, the cloud routes (Bedrock, Vertex AI, Azure).
+OpenAI-compatible server); C1, the accounts screen, switching and per-account cost; C2,
+local-model profiles; D, the cloud routes (Bedrock, Vertex AI, Azure).
 - PR A, the accounts core (merged, #33): `Credentials::rename`, `remove` → `Revocation`, refresh
   tokens kept out of `get`; the registry sharded per provider within Windows' limit, migrated
   from Stage 3, locked across instances (D-088); renewing and revoking tokens through a
   `TokenIssuer` (D-089); the encrypted-file fallback and its setup step (D-090); subscription
   sign-in checked per provider, none built (D-091 to D-097).
-- PR B, the providers (in review): no redirects and no keys over plain http in the transport
+- PR B, the providers (merged, #34): no redirects and no keys over plain http in the transport
   (D-098); Gemini through its native API, with thought signatures (D-099); OpenAI through the
   Responses API (D-100); Mistral, Groq and custom servers with their quirks (D-101); setup entries
   and env accounts for each (D-102).
+- PR C1, accounts (in review): usage kept per account, an interrupted step's as unknown, never
+  zero (D-103); switching accounts within a session (D-104); pins outside the workspace (D-105);
+  the accounts screen, `ctrl-a` (D-106); a tool call that can't run goes back to the model
+  (D-107); the Stage 9 exit test.
 
 **Stage 8 — Plan mode and the verify loop: done (PR #31).** Stage 7 is done.
 
