@@ -1242,6 +1242,21 @@ fn action_wire_format_is_stable() {
     assert_eq!(serde_json::from_value::<Action>(json).unwrap(), a);
 }
 
+#[test]
+fn an_unavailable_call_round_trips_as_the_model_sent_it() {
+    let a = Action::Unavailable {
+        tool: "exec".into(),
+        input: serde_json::json!({ "command": "git diff" }),
+        why: "`exec` isn't offered now".into(),
+    };
+    let json = serde_json::to_value(&a).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"target": "unavailable", "tool": "exec", "input": {"command": "git diff"}, "why": "`exec` isn't offered now"})
+    );
+    assert_eq!(serde_json::from_value::<Action>(json).unwrap(), a);
+}
+
 // ---------- Patches and checkpoints ----------
 
 #[test]

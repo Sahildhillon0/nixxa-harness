@@ -202,6 +202,19 @@ pub enum Action {
         /// The action.
         action: KnowledgeAction,
     },
+    /// A tool call that can't become an action: a tool that wasn't offered in that request
+    /// (e.g. `exec` while planning), or input that doesn't fit the tool. Never routed and never
+    /// asked about: the controller refuses it with `why`, so the model gets its error as the
+    /// call's result and the turn goes on. Kept as the model sent it, so the history can show
+    /// the call again.
+    Unavailable {
+        /// The tool name the model called (a valid tool name; others stay errors).
+        tool: String,
+        /// The input it sent.
+        input: serde_json::Value,
+        /// Why it can't run, in words the model can act on.
+        why: String,
+    },
 }
 
 /// A proposed action with its identity and the agent's stated reason.
