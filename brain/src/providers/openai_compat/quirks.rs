@@ -14,6 +14,8 @@
 
 use serde_json::{Value, json};
 
+use crate::providers::common::ids;
+
 /// How a provider's Chat Completions differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Quirks {
@@ -76,17 +78,8 @@ pub(crate) fn nine_chars(id: &str) -> String {
     if id.len() == 9 && id.chars().all(|c| c.is_ascii_alphanumeric()) {
         return id.to_string();
     }
-    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    // FNV-1a, 64 bits: 62^9 ≈ 1.35e16 ids, enough for one conversation's calls.
-    let mut hash =
-        id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
-    (0..9)
-        .map(|_| {
-            let digit = DIGITS[(hash % 62) as usize] as char;
-            hash /= 62;
-            digit
-        })
-        .collect()
+    // 62^9 ≈ 1.35e16 ids, enough for one conversation's calls.
+    ids::base62(ids::fnv1a(id.as_bytes()), 9)
 }
 
 /// Prices in thousandths of a micro-dollar per token (`$1 / MTok` = 1000): input, output.
