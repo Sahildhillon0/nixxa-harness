@@ -31,7 +31,7 @@ local-model profiles; D, the cloud routes (Bedrock, Vertex AI, Azure).
 - PR C1, accounts (in review): usage kept per account, an interrupted step's as unknown, never
   zero (D-103); switching accounts within a session (D-104); pins outside the workspace (D-105);
   the accounts screen, `ctrl-a` (D-106); a tool call that can't run goes back to the model
-  (D-107); the Stage 9 exit test.
+  (D-107); tool-call ids every provider takes back (D-108); the Stage 9 exit test.
 
 **Stage 8 — Plan mode and the verify loop: done (PR #31).** Stage 7 is done.
 

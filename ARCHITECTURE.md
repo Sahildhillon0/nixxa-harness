@@ -1171,11 +1171,12 @@ Every stage ends with something that runs and a checklist that must be true befo
     encrypted reasoning carried between steps; Mistral, Groq and any OpenAI-compatible server
     through Chat Completions with their quirks in one place; price tables; env accounts and a
     setup entry for each. Merged (PR #34).
-  - **PR C1, accounts (D-103 to D-107):** the accounts screen; switching accounts and providers
+  - **PR C1, accounts (D-103 to D-108):** the accounts screen; switching accounts and providers
     within a session; pinning an account to a workspace (outside it); usage kept per account in
     the store, an interrupted step's as unknown, never zero; the exit-criterion test (three
     accounts, one session, a restart, no key in the logs, the db or the model's requests); and a
-    tool call that can't run going back to the model instead of ending the turn. In review.
+    tool call that can't run going back to the model instead of ending the turn; tool-call ids
+    made to fit every provider after a switch (D-108). In review.
   - PR C2, local-model profiles (#13): split from C to keep each review small. Then PR D, the
     cloud routes.
 
