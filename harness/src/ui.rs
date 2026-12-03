@@ -759,6 +759,11 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                 "Claude, with your API key",
                 "LM Studio, Ollama or another server on this machine",
                 "many models, billed to your OpenRouter account",
+                "Gemini models, with a key from Google AI Studio",
+                "GPT models, with a key from the OpenAI platform",
+                "Mistral models, with a key from La Plateforme",
+                "fast open models, with a Groq key",
+                "a server you name, with its URL and a key",
             ];
             for (i, (choice, detail)) in CHOICES.iter().zip(details).enumerate() {
                 let marker = if i == *selected { "›" } else { " " };
@@ -773,51 +778,88 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
         Step::Key(form) => {
             let masked = form.masked();
             cursor = Some((3, 5 + masked.chars().count()));
-            let mut lines = vec![
-                Line::raw("Paste an API key from the Anthropic Console (console.anthropic.com)."),
-                Line::styled(
-                    "It is checked with Anthropic, then kept in the OS keychain, never in a file.",
-                    theme.dim(),
+            let (ask, checked) = match (form.provider, &form.url) {
+                (None, _) => (
+                    "Paste an API key from the Anthropic Console (console.anthropic.com).".to_string(),
+                    "It is checked with Anthropic, then kept in the OS keychain, never in a file.".to_string(),
                 ),
+                (Some(provider), Some(url)) if provider.custom_url => (
+                    format!("Paste the API key for {}.", safe::line(url)),
+                    "Its models are listed to check it; then it is kept in the OS keychain, never in a file."
+                        .to_string(),
+                ),
+                (Some(provider), _) => (
+                    format!("Paste an API key for {} ({}).", provider.name, provider.console),
+                    format!(
+                        "{} lists its models to check it; then it is kept in the OS keychain, never in a file.",
+                        provider.name
+                    ),
+                ),
+            };
+            let mut lines = vec![
+                Line::raw(ask),
+                Line::styled(checked, theme.dim()),
                 Line::default(),
                 Line::from(vec![Span::styled("Key  ", theme.dim()), Span::raw(masked)]),
                 Line::default(),
             ];
-            lines.push(state_line(
-                &form.state,
-                "Only the last four characters are ever shown.",
-                "Checking the key with Anthropic…",
-                theme,
-            ));
-            (" Anthropic API key ", lines)
+            let checking =
+                if form.provider.is_some() { "Listing the models…" } else { "Checking the key with Anthropic…" };
+            lines.push(state_line(&form.state, "Only the last four characters are ever shown.", checking, theme));
+            (if form.provider.is_some() { " API key " } else { " Anthropic API key " }, lines)
         }
         Step::LocalUrl(form) => {
             let url = safe::line(&form.url);
             cursor = Some((3, 5 + url.chars().count()));
+            let (ask, example) = if form.custom {
+                (
+                    "The address of an OpenAI-compatible server (ending in /v1). A key is next.",
+                    "https:// for anything but this machine: a key never goes over plain http elsewhere.".to_string(),
+                )
+            } else {
+                (
+                    "The address of an OpenAI-compatible server on this machine (ending in /v1).",
+                    format!("LM Studio: {LM_STUDIO_URL}   Ollama: {OLLAMA_URL}"),
+                )
+            };
             let mut lines = vec![
-                Line::raw("The address of an OpenAI-compatible server on this machine (ending in /v1)."),
-                Line::styled(format!("LM Studio: {LM_STUDIO_URL}   Ollama: {OLLAMA_URL}"), theme.dim()),
+                Line::raw(ask),
+                Line::styled(example, theme.dim()),
                 Line::default(),
                 Line::from(vec![Span::styled("URL  ", theme.dim()), Span::raw(url)]),
                 Line::default(),
             ];
-            lines.push(state_line(
-                &form.state,
-                "Start the server and load a model first.",
-                "Asking the server for its models…",
-                theme,
-            ));
-            (" Local model server ", lines)
+            let hint = if form.custom { "enter: next, the key" } else { "Start the server and load a model first." };
+            lines.push(state_line(&form.state, hint, "Asking the server for its models…", theme));
+            if form.custom {
+                // One `custom:default` until the accounts screen (Stage 9 PR C) names more.
+                lines.push(Line::default());
+                lines.push(Line::styled(
+                    "One such server for now: saving replaces the one set up before, if any (its URL and key).",
+                    theme.pending(),
+                ));
+            }
+            (if form.custom { " OpenAI-compatible server " } else { " Local model server " }, lines)
         }
         Step::Pick(picker) => {
             let openrouter = picker.source == Source::OpenRouter;
-            let place = if openrouter { "OpenRouter".to_string() } else { safe::line(&picker.url) };
+            let place = match picker.source {
+                Source::OpenRouter => "OpenRouter".to_string(),
+                Source::Key(provider) if !provider.custom_url => provider.name.to_string(),
+                _ => safe::line(&picker.url),
+            };
             let mut lines = vec![
                 Line::from(vec![Span::raw("Models on "), Span::styled(place, theme.dim())]),
                 Line::from(vec![Span::styled("Filter ", theme.dim()), Span::raw(safe::line(&picker.filter))]),
             ];
             if openrouter {
                 lines.push(Line::styled(PRIVACY_SHORT, theme.pending()));
+            }
+            if picker.env {
+                lines.push(Line::styled(
+                    "For the key in the environment: only the model you pick is saved, never the key.",
+                    theme.dim(),
+                ));
             }
             lines.push(Line::default());
             let visible = picker.visible();
@@ -851,7 +893,12 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                 "Checking the model…",
                 theme,
             ));
-            (if openrouter { " Pick an OpenRouter model " } else { " Pick a local model " }, lines)
+            let title = match picker.source {
+                Source::OpenRouter => " Pick an OpenRouter model ",
+                Source::Local => " Pick a local model ",
+                Source::Key(_) => " Pick a model ",
+            };
+            (title, lines)
         }
         Step::OpenRouterNotice => {
             let mut lines = vec![Line::raw("Sign in with OpenRouter in your browser. Before you do:"), Line::default()];
@@ -2023,6 +2070,26 @@ pub(crate) mod tests {
         assert!(screen.contains("Pick a local model") && screen.contains("› openai/gpt-oss-20b"), "{screen}");
         assert!(screen.contains("qwen3-8b  tools ✓") && !screen.contains("nomic-embed"), "{screen}");
         assert!(screen.contains("↑/↓ choose · enter select · esc back"));
+    }
+
+    #[test]
+    fn a_custom_server_says_it_replaces_the_one_before_and_an_env_picker_says_the_key_stays() {
+        use crossterm::event::KeyCode;
+        let key = crate::app::tests::key;
+        let mut app = started();
+        app.open_setup(false);
+        app.handle_key(key(KeyCode::Char('8')));
+        let screen = screen_of(&mut app);
+        assert!(
+            screen.contains("OpenAI-compatible server") && screen.contains("replaces the one set up before"),
+            "{screen}"
+        );
+
+        let mut app = started();
+        let models = vec![nixxa_brain::ModelInfo { id: "gemini-3.8-flash".into(), supports_tools: None, free: None }];
+        app.setup = Some(crate::setup::Setup::env_picker(true, crate::providers::GEMINI, models));
+        let screen = screen_of(&mut app);
+        assert!(screen.contains("Models on Google Gemini") && screen.contains("never the key"), "{screen}");
     }
 
     #[test]

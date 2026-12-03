@@ -1,0 +1,131 @@
+//! The providers Nixxa reaches with an API key (D-102): what each is called, where its key comes
+//! from, and how its brain is made. Anthropic keeps its own setup (no model picker); local
+//! servers and OpenRouter have theirs.
+
+use std::sync::Arc;
+
+use nixxa_brain::{
+    GeminiBrain, GeminiConfig, ModelInfo, OpenAiBrain, OpenAiCompatBrain, OpenAiCompatConfig, OpenAiConfig,
+};
+use nixxa_contracts::{AccountRef, Brain, BrainError, Credentials};
+
+/// A provider reached with an API key and a model the user picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyProvider {
+    /// The provider id its accounts are under.
+    pub(crate) id: &'static str,
+    /// Its name, for the screen.
+    pub(crate) name: &'static str,
+    /// Where the user gets a key.
+    pub(crate) console: &'static str,
+    /// The server's URL is the user's (an OpenAI-compatible server they name).
+    pub(crate) custom_url: bool,
+}
+
+/// Gemini, through the native API (D-099).
+pub(crate) const GEMINI: KeyProvider =
+    KeyProvider { id: "gemini", name: "Google Gemini", console: "aistudio.google.com/apikey", custom_url: false };
+/// OpenAI, through the Responses API (D-100).
+pub(crate) const OPENAI: KeyProvider =
+    KeyProvider { id: "openai", name: "OpenAI", console: "platform.openai.com/api-keys", custom_url: false };
+/// Mistral (D-101).
+pub(crate) const MISTRAL: KeyProvider =
+    KeyProvider { id: "mistral", name: "Mistral", console: "console.mistral.ai/api-keys", custom_url: false };
+/// Groq (D-101).
+pub(crate) const GROQ: KeyProvider =
+    KeyProvider { id: "groq", name: "Groq", console: "console.groq.com/keys", custom_url: false };
+/// Any OpenAI-compatible server the user names, with a key (D-101).
+pub(crate) const CUSTOM: KeyProvider = KeyProvider {
+    id: "custom",
+    name: "an OpenAI-compatible server",
+    console: "the server's own settings",
+    custom_url: true,
+};
+
+/// Every provider with a key and a model picker, in the order the setup screen lists them.
+pub(crate) const KEY_PROVIDERS: [KeyProvider; 5] = [GEMINI, OPENAI, MISTRAL, GROQ, CUSTOM];
+
+/// The provider with this id.
+pub(crate) fn key_provider(id: &str) -> Option<KeyProvider> {
+    KEY_PROVIDERS.into_iter().find(|p| p.id == id)
+}
+
+/// How to make a key provider's brain for a model (and, for a custom server, its URL).
+pub(crate) fn hosting(provider: KeyProvider, model: &str, url: Option<&str>) -> Result<Hosting, String> {
+    Ok(match provider.id {
+        "gemini" => Hosting::Gemini(GeminiConfig::new(model)),
+        "openai" => Hosting::OpenAi(OpenAiConfig::new(model)),
+        "mistral" => Hosting::Compat(OpenAiCompatConfig::mistral(model)),
+        "groq" => Hosting::Compat(OpenAiCompatConfig::groq(model)),
+        "custom" => {
+            let url = url.ok_or("no URL is saved for this server")?;
+            Hosting::Compat(OpenAiCompatConfig::custom(url, model))
+        }
+        other => return Err(format!("Nixxa can't use {other} accounts yet")),
+    })
+}
+
+/// What a hosted brain is made from.
+#[derive(Debug, Clone)]
+pub(crate) enum Hosting {
+    Gemini(GeminiConfig),
+    OpenAi(OpenAiConfig),
+    Compat(OpenAiCompatConfig),
+}
+
+/// A brain for a key provider, with what setup needs from it besides thinking.
+pub(crate) enum Hosted {
+    Gemini(GeminiBrain),
+    OpenAi(OpenAiBrain),
+    Compat(OpenAiCompatBrain),
+}
+
+impl Hosted {
+    /// The network in production.
+    pub(crate) fn real(credentials: Arc<dyn Credentials>, hosting: Hosting) -> Result<Self, BrainError> {
+        Ok(match hosting {
+            Hosting::Gemini(config) => Self::Gemini(GeminiBrain::new(credentials, config)?),
+            Hosting::OpenAi(config) => Self::OpenAi(OpenAiBrain::new(credentials, config)?),
+            Hosting::Compat(config) => Self::Compat(OpenAiCompatBrain::new(credentials, config)?),
+        })
+    }
+
+    pub(crate) fn brain(self) -> Arc<dyn Brain> {
+        match self {
+            Self::Gemini(brain) => Arc::new(brain),
+            Self::OpenAi(brain) => Arc::new(brain),
+            Self::Compat(brain) => Arc::new(brain),
+        }
+    }
+
+    pub(crate) async fn list_models(&self, account: &AccountRef) -> Result<Vec<ModelInfo>, BrainError> {
+        match self {
+            Self::Gemini(brain) => brain.list_models(account).await,
+            Self::OpenAi(brain) => brain.list_models(account).await,
+            Self::Compat(brain) => brain.list_models(account).await,
+        }
+    }
+
+    pub(crate) async fn verify(&self, account: &AccountRef) -> Result<(), BrainError> {
+        match self {
+            Self::Gemini(brain) => brain.verify(account).await,
+            Self::OpenAi(brain) => brain.verify(account).await,
+            Self::Compat(brain) => brain.verify(account).await,
+        }
+    }
+}
+
+/// Makes a hosted brain (the network in production, recorded responses in tests).
+pub(crate) type HostedFactory = dyn Fn(Arc<dyn Credentials>, Hosting) -> Result<Hosted, BrainError> + Send + Sync;
+
+#[cfg(test)]
+pub(crate) fn replaying(replay: &nixxa_brain::Replay) -> Arc<HostedFactory> {
+    let replay = replay.clone();
+    Arc::new(move |credentials, hosting| {
+        Ok(match hosting {
+            Hosting::Gemini(config) => Hosted::Gemini(GeminiBrain::replaying(credentials, config, &replay)),
+            Hosting::OpenAi(config) => Hosted::OpenAi(OpenAiBrain::replaying(credentials, config, &replay)),
+            Hosting::Compat(config) => Hosted::Compat(OpenAiCompatBrain::replaying(credentials, config, &replay)),
+        })
+    })
+}

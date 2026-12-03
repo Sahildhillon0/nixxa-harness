@@ -111,6 +111,28 @@ async fn choose_start(found: &Models, app: &mut App) -> Option<(Arc<dyn Brain>, 
                 Some((brain, account))
             }
             Err(why) => {
+                // A key from the environment with no model yet: pick one with that key (D-102).
+                if let Some(provider) = Models::env_provider(&account) {
+                    match found.list_env_models(provider).await {
+                        Ok(models) if models.iter().any(|m| m.supports_tools != Some(false)) => {
+                            app.note(format!(
+                                "Using the {} key from the environment. Choose a model; only the choice is saved.",
+                                provider.name
+                            ));
+                            app.setup = Some(Setup::env_picker(true, provider, models));
+                            return None;
+                        }
+                        Ok(_) => app.note(format!(
+                            "{} offers the environment's key no model that can use tools.",
+                            provider.name
+                        )),
+                        Err(err) => {
+                            app.note(format!("The {} key in the environment didn't work: {err}", provider.name))
+                        }
+                    }
+                    app.setup = Some(Setup::new(true));
+                    return None;
+                }
                 app.note(why);
                 app.setup = Some(match found.local_url(&account).await {
                     Some(url) => Setup::local(true, &url),
@@ -403,7 +425,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                     }
                     StorageStatus::Unreadable(problem) => {
                         tracing::warn!("the account registry is unreadable");
-                        let fallback = if settings.env_key.is_some() { " Using ANTHROPIC_API_KEY." } else { "" };
+                        let fallback =
+                            if settings.env_keys.is_empty() { "" } else { " Keys from the environment still work." };
                         app.note(format!(
                             "The stored accounts can't be read: {problem}. Accounts can't be saved.{fallback}"
                         ));
@@ -635,7 +658,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             None => "Using the keychain.".to_string(),
                         }
                     } else {
-                        let fallback = if settings.env_key.is_some() { " ANTHROPIC_API_KEY still works." } else { "" };
+                        let fallback =
+                            if settings.env_keys.is_empty() { "" } else { " Keys from the environment still work." };
                         format!("Going on without a keychain: accounts can't be saved this session.{fallback}")
                     });
                     if let Some(found) = models.clone() {
@@ -658,6 +682,33 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         tokio::spawn(async move {
                             let result = found.import_vault(passphrase).await;
                             let _ = ui_tx.send(UiEvent::VaultOpened(result));
+                        });
+                    }
+                }
+                Effect::ListKeyModels { provider, url, key } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.list_key_models(provider, &key, url.as_deref()).await;
+                            let _ = ui_tx.send(UiEvent::ModelsListed(result));
+                        });
+                    }
+                }
+                Effect::SaveKeyProvider { provider, url, key, model } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.save_key_provider(provider, key, url, &model).await;
+                            let _ = ui_tx.send(UiEvent::AccountSaved(result));
+                        });
+                    }
+                }
+                Effect::SaveEnvModel { provider, model } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.save_env_model(provider, &model).await;
+                            let _ = ui_tx.send(UiEvent::AccountSaved(result));
                         });
                     }
                 }

@@ -16,7 +16,9 @@ Usage: nixxa [--continue] [--fake]
   -V, --version
 
 Environment:
-  ANTHROPIC_API_KEY   Use this key (read-only; never saved).
+  ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, MISTRAL_API_KEY, GROQ_API_KEY
+                      Use this key for that provider (read-only; never saved).
+                      GOOGLE_API_KEY is not read: it is often another Google service's key.
   NIXXA_MODEL         Model to use (default: claude-sonnet-5-5).
   NIXXA_EFFORT        low | medium | high | xhigh | max (default: the model's own).
   NIXXA_LOG           Log level: error | warn | info | debug | trace (default: info).
@@ -36,11 +38,21 @@ pub(crate) struct Settings {
     pub(crate) model: Option<String>,
     /// Effort override.
     pub(crate) effort: Option<Effort>,
-    /// `ANTHROPIC_API_KEY`, trimmed (a pasted trailing newline is common).
-    pub(crate) env_key: Option<Secret>,
+    /// Keys from the environment, by provider, trimmed (a pasted trailing newline is common).
+    pub(crate) env_keys: Vec<(&'static str, Secret)>,
     /// What fires when a job or turn finishes while the user is away (`NIXXA_NOTIFY`).
     pub(crate) notify: crate::notify::Channels,
 }
+
+/// The environment variable each provider's key is read from (D-102). `GOOGLE_API_KEY` is left
+/// alone: it is often a key for another Google service, which shouldn't go to Gemini unasked.
+pub(crate) const ENV_VARS: [(&str, &str); 5] = [
+    ("anthropic", "ANTHROPIC_API_KEY"),
+    ("gemini", "GEMINI_API_KEY"),
+    ("openai", "OPENAI_API_KEY"),
+    ("mistral", "MISTRAL_API_KEY"),
+    ("groq", "GROQ_API_KEY"),
+];
 
 /// What the command line asks for.
 #[derive(Debug)]
@@ -76,7 +88,8 @@ pub(crate) fn parse(
         Some("max") => Some(Effort::Max),
         Some(other) => return Err(format!("NIXXA_EFFORT must be low, medium, high, xhigh or max, not `{other}`")),
     };
-    settings.env_key = var("ANTHROPIC_API_KEY").map(Secret::new);
+    settings.env_keys =
+        ENV_VARS.iter().filter_map(|(provider, name)| var(name).map(|key| (*provider, Secret::new(key)))).collect();
     if let Some(notify) = var("NIXXA_NOTIFY") {
         settings.notify = crate::notify::Channels::parse(&notify)?;
     }
@@ -112,14 +125,27 @@ mod tests {
     fn defaults_are_the_real_brain_with_no_overrides() {
         let settings = run(&[], &[]).unwrap();
         assert!(!settings.resume_latest);
-        assert!(!settings.fake && settings.model.is_none() && settings.effort.is_none() && settings.env_key.is_none());
+        assert!(
+            !settings.fake && settings.model.is_none() && settings.effort.is_none() && settings.env_keys.is_empty()
+        );
     }
 
     #[test]
     fn the_env_key_is_trimmed_and_blank_values_ignored() {
-        let settings = run(&["--fake"], &[("ANTHROPIC_API_KEY", "  sk-ant-abc-1234\n"), ("NIXXA_MODEL", " ")]).unwrap();
+        let settings = run(
+            &["--fake"],
+            &[
+                ("ANTHROPIC_API_KEY", "  sk-ant-abc-1234\n"),
+                ("GEMINI_API_KEY", "AIza-gem-5678\n"),
+                ("GOOGLE_API_KEY", "AIza-not-for-gemini"),
+                ("GROQ_API_KEY", " "),
+                ("NIXXA_MODEL", " "),
+            ],
+        )
+        .unwrap();
         assert!(settings.fake);
-        assert_eq!(settings.env_key.unwrap().expose(), "sk-ant-abc-1234");
+        let keys: Vec<(&str, &str)> = settings.env_keys.iter().map(|(p, k)| (*p, k.expose())).collect();
+        assert_eq!(keys, [("anthropic", "sk-ant-abc-1234"), ("gemini", "AIza-gem-5678")], "GOOGLE_API_KEY isn't read");
         assert!(settings.model.is_none());
     }
 

@@ -7,7 +7,8 @@
 //! OpenAI-compatible endpoints (`http://localhost:1234/v1`) and Ollama's OpenAI compatibility
 //! (`http://localhost:11434/v1`: streaming, tools and `stream_options.include_usage`).
 
-mod errors;
+pub(crate) mod errors;
+mod quirks;
 mod request;
 mod stream;
 
@@ -31,7 +32,7 @@ use nixxa_contracts::{
 
 use self::stream::Decoder;
 use crate::providers::common::sse::SseParser;
-use crate::providers::common::transport::{Http, Method, Request, Response, Transport, header};
+use crate::providers::common::transport::{Http, Method, Request, Response, Transport, header, is_loopback};
 use crate::providers::common::{history, scrub, tools, trim};
 
 /// Local models can take minutes to read a long prompt before the first token on a CPU.
@@ -60,7 +61,16 @@ pub struct OpenAiCompatConfig {
     pub reports_cost: bool,
     /// A path that answers 200 only for a valid key (OpenRouter: `key`); `verify` checks it.
     pub key_check: Option<String>,
+    /// How this provider differs from plain Chat Completions (D-101).
+    pub quirks: Quirks,
 }
+
+pub use self::quirks::{Prices, Quirks};
+
+/// Mistral's API.
+pub const MISTRAL_URL: &str = "https://api.mistral.ai/v1";
+/// Groq's OpenAI-compatible API.
+pub const GROQ_URL: &str = "https://api.groq.com/openai/v1";
 
 /// OpenRouter's API.
 pub const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
@@ -79,7 +89,42 @@ impl OpenAiCompatConfig {
             headers: Vec::new(),
             reports_cost: false,
             key_check: None,
+            quirks: Quirks::default(),
         }
+    }
+
+    /// Mistral (<https://docs.mistral.ai>): 9-character tool-call ids, an assistant turn between a
+    /// tool result and the user, no `stream_options`, cost from Mistral's table.
+    pub fn mistral(model: impl Into<String>) -> Self {
+        Self {
+            base_url: Some(MISTRAL_URL.into()),
+            max_output_tokens: 16_384,
+            context_window: 128_000,
+            quirks: Quirks {
+                nine_char_ids: true,
+                no_user_after_tool: true,
+                no_stream_options: true,
+                prices: Prices::Mistral,
+            },
+            ..Self::new("mistral", model)
+        }
+    }
+
+    /// Groq (<https://console.groq.com/docs>): plain Chat Completions, cost from Groq's table.
+    pub fn groq(model: impl Into<String>) -> Self {
+        Self {
+            base_url: Some(GROQ_URL.into()),
+            max_output_tokens: 16_384,
+            context_window: 128_000,
+            quirks: Quirks { prices: Prices::Groq, ..Quirks::default() },
+            ..Self::new("groq", model)
+        }
+    }
+
+    /// A server the user names, with a key: plain Chat Completions at `base_url` (ending in `/v1`);
+    /// cost unknown. Its accounts are under the provider `custom`.
+    pub fn custom(base_url: impl Into<String>, model: impl Into<String>) -> Self {
+        Self { base_url: Some(base_url.into()), max_output_tokens: 8_192, ..Self::new("custom", model) }
     }
 
     /// OpenRouter (<https://openrouter.ai/docs>): the API at `https://openrouter.ai/api/v1`, the
@@ -257,14 +302,17 @@ impl OpenAiCompatBrain {
             .saturating_sub(self.config.context_window / 10)
             .saturating_sub(fixed);
         let start = trim::keep_from(&context.messages, budget)?;
-        let messages = request::messages(&system, &context.messages[start..], start > 0);
+        let mut messages = request::messages(&system, &context.messages[start..], start > 0);
+        quirks::apply(&mut messages, self.config.quirks);
         let mut body = json!({
             "model": model,
             "messages": messages,
             "stream": true,
-            "stream_options": { "include_usage": true },
             "max_tokens": max_tokens,
         });
+        if !self.config.quirks.no_stream_options {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
         if !tools_value.is_empty() {
             body["tools"] = Value::Array(tools_value);
         }
@@ -289,7 +337,10 @@ impl Brain for OpenAiCompatBrain {
             return Err(errors::explain_no_tools(error_response(response, &endpoint).await, &model));
         }
         let key = endpoint.key.clone().unwrap_or_default();
-        Ok(decode(response, Decoder::new(map, key, endpoint.local, model, self.config.reports_cost)))
+        Ok(decode(
+            response,
+            Decoder::new(map, key, endpoint.local, model, self.config.reports_cost, self.config.quirks.prices),
+        ))
     }
 }
 
@@ -305,18 +356,6 @@ impl OpenAiCompatBrain {
     }
 }
 
-/// Whether a URL's host is this machine.
-fn is_loopback(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = if let Some(v6) = authority.strip_prefix('[') {
-        v6.split(']').next().unwrap_or_default()
-    } else {
-        authority.rsplit_once(':').map_or(authority, |(host, _)| host)
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
-}
-
 /// Reads the model list: `{"data": [{"id": …}, …]}`, with tool support and price when present.
 fn parse_models(value: &Value) -> Vec<ModelInfo> {
     let Some(data) = value["data"].as_array() else { return Vec::new() };
@@ -327,7 +366,9 @@ fn parse_models(value: &Value) -> Vec<ModelInfo> {
                 model[field].as_array().map(|items| items.iter().filter_map(Value::as_str).any(|s| names.contains(&s)))
             };
             let supports_tools = list_has("supported_parameters", &["tools"])
-                .or_else(|| list_has("capabilities", &["tools", "tool_use"]));
+                .or_else(|| list_has("capabilities", &["tools", "tool_use"]))
+                // Mistral: `capabilities: {function_calling: bool}`.
+                .or_else(|| model["capabilities"]["function_calling"].as_bool());
             let price = |field: &str| model["pricing"][field].as_str().and_then(|p| p.parse::<f64>().ok());
             let free = if id.ends_with(":free") {
                 Some(true)

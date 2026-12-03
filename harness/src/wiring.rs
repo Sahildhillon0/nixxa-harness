@@ -1,15 +1,15 @@
 //! The composition root: picks the concrete modules and plugs them into the controller.
 //!
-//! The brain is Claude ([`AnthropicBrain`]) with keys in the OS keychain
-//! ([`KeychainCredentials`]), a local or OpenRouter model, or the Stage 2 scripted brain with
-//! `--fake`. The sandbox comes from the start-up choice ([`Workplace`]); the store is
+//! The brain is Claude ([`AnthropicBrain`]), Gemini, OpenAI, Mistral, Groq or a custom server
+//! (the key providers, [`crate::providers`]), a local or OpenRouter model, all with keys in the OS
+//! keychain ([`KeychainCredentials`]); or the Stage 2 scripted brain with `--fake`. The sandbox comes from the start-up choice ([`Workplace`]); the store is
 //! [`SqliteStore`] (or [`MemoryStore`] with `--fake`, or when the database can't be opened);
 //! knowledge is still the Stage 2 fake.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nixxa_accounts::{EnvKey, KeychainConfig, KeychainCredentials, StorageStatus};
+use nixxa_accounts::{ENV_ACCOUNT, EnvKey, KeychainConfig, KeychainCredentials, StorageStatus};
 use nixxa_brain::fake::ScriptedBrain;
 use nixxa_brain::{AnthropicBrain, AnthropicConfig, ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig};
 use nixxa_contracts::{
@@ -23,6 +23,7 @@ use nixxa_db::memory::MemoryStore;
 use nixxa_knowledge::fake::FakeKnowledge;
 
 use crate::ports::{ChannelSink, TuiApprovals, UiLink};
+use crate::providers::{Hosted, HostedFactory, KEY_PROVIDERS, KeyProvider, hosting, key_provider};
 use crate::settings::Settings;
 use crate::workplace::Workplace;
 
@@ -126,6 +127,11 @@ fn model_setting(account: &AccountRef) -> String {
     format!("model.{account}")
 }
 
+/// Setting: the URL of a custom server's account.
+fn url_setting(account: &AccountRef) -> String {
+    format!("url.{account}")
+}
+
 /// Makes a local-model brain (the network in production, recorded responses in tests).
 type LocalFactory =
     dyn Fn(Arc<dyn Credentials>, OpenAiCompatConfig) -> Result<OpenAiCompatBrain, BrainError> + Send + Sync;
@@ -135,22 +141,28 @@ pub(crate) struct Models {
     pub(crate) anthropic: Arc<AnthropicBrain>,
     pub(crate) credentials: Arc<KeychainCredentials>,
     local: Arc<LocalFactory>,
+    hosted: Arc<HostedFactory>,
 }
 
 impl Models {
     /// The real thing: the OS keychain and the network.
     pub(crate) fn new(settings: &Settings) -> Result<Self, String> {
         let env_keys = settings
-            .env_key
+            .env_keys
             .iter()
-            .map(|secret| EnvKey { provider: ProviderId::new(ANTHROPIC), secret: secret.clone() })
+            .map(|(provider, secret)| EnvKey { provider: ProviderId::new(*provider), secret: secret.clone() })
             .collect();
         let accounts =
             KeychainConfig { env_keys, lock_file: crate::paths::accounts_lock(), ..KeychainConfig::default() };
         let credentials = Arc::new(KeychainCredentials::new(accounts));
         let anthropic = AnthropicBrain::new(credentials.clone(), config(settings))
             .map_err(|err| format!("could not set up the Anthropic client: {err}"))?;
-        Ok(Self { anthropic: Arc::new(anthropic), credentials, local: Arc::new(OpenAiCompatBrain::new) })
+        Ok(Self {
+            anthropic: Arc::new(anthropic),
+            credentials,
+            local: Arc::new(OpenAiCompatBrain::new),
+            hosted: Arc::new(Hosted::real),
+        })
     }
 
     /// Whether accounts can be kept, and if not, why.
@@ -204,8 +216,9 @@ impl Models {
                 }
             }
         }
-        for provider in [ANTHROPIC, LOCAL, OPENROUTER] {
-            if let Some(account) = accounts.iter().find(|a| a.account.provider.as_str() == provider && a.is_default) {
+        let key_providers = KEY_PROVIDERS.map(|p| p.id);
+        for provider in [ANTHROPIC].iter().chain(&key_providers).chain(&[LOCAL, OPENROUTER]) {
+            if let Some(account) = accounts.iter().find(|a| a.account.provider.as_str() == *provider && a.is_default) {
                 return Some(account.account.clone());
             }
         }
@@ -238,8 +251,127 @@ impl Models {
                     .map_err(|err| format!("could not set up the OpenRouter client: {err}"))?;
                 Ok(Arc::new(brain))
             }
-            other => Err(format!("Nixxa can't use {other} accounts yet")),
+            other => {
+                let provider = key_provider(other).ok_or_else(|| format!("Nixxa can't use {other} accounts yet"))?;
+                let setting =
+                    |key: String| async move { self.credentials.setting(&key).await.map_err(|err| err.to_string()) };
+                let model = setting(model_setting(account))
+                    .await?
+                    .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
+                let url = setting(url_setting(account)).await?;
+                let hosting = hosting(provider, &model, url.as_deref())?;
+                let brain = (self.hosted)(self.credentials.clone(), hosting)
+                    .map_err(|err| format!("could not set up the {} client: {err}", provider.name))?;
+                Ok(brain.brain())
+            }
         }
+    }
+
+    /// A brain for a key that isn't saved yet, through a throwaway in-memory account.
+    async fn key_probe(
+        &self,
+        provider: KeyProvider,
+        key: &Secret,
+        url: Option<&str>,
+        model: &str,
+    ) -> Result<(Hosted, AccountRef), String> {
+        if key.expose().is_empty() || key.expose().chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("That doesn't look like an API key: it is empty or contains spaces.".into());
+        }
+        let account = AccountRef::new(provider.id, SETUP_LABEL);
+        let scratch = Arc::new(KeychainCredentials::in_memory(KeychainConfig::default()));
+        scratch.add(account.clone(), Credential::ApiKey(key.clone())).await.map_err(|err| err.to_string())?;
+        let brain = (self.hosted)(scratch, hosting(provider, model, url)?)
+            .map_err(|err| format!("could not set up the {} client: {err}", provider.name))?;
+        Ok((brain, account))
+    }
+
+    /// The models a key provider offers this key, for the picker. Listing is the free check of
+    /// the key: a bad key fails here, before anything is saved.
+    pub(crate) async fn list_key_models(
+        &self,
+        provider: KeyProvider,
+        key: &Secret,
+        url: Option<&str>,
+    ) -> Result<Vec<ModelInfo>, String> {
+        let (brain, account) = self.key_probe(provider, key, url, "").await?;
+        brain.list_models(&account).await.map_err(|err| local_words(&err))
+    }
+
+    /// Checks the key and that the provider offers `model`, then saves the key as
+    /// `<provider>:default` (with the server's URL for a custom one) and makes it the account
+    /// sessions start with.
+    pub(crate) async fn save_key_provider(
+        &self,
+        provider: KeyProvider,
+        key: Secret,
+        url: Option<String>,
+        model: &str,
+    ) -> Result<AccountInfo, String> {
+        let (brain, account) = self.key_probe(provider, &key, url.as_deref(), model).await?;
+        if let Err(err) = brain.verify(&account).await {
+            tracing::warn!(provider = provider.id, reason = kind(&err), "key or model check failed");
+            return Err(local_words(&err));
+        }
+        let info = self.credentials.add(account.clone(), Credential::ApiKey(key)).await.map_err(|err| match err {
+            CredentialsError::Storage(message) => {
+                format!("The key works, but it couldn't be stored ({message}).")
+            }
+            other => other.to_string(),
+        })?;
+        let saved = async {
+            self.credentials.set_setting(&url_setting(&account), url.as_deref()).await?;
+            self.credentials.set_setting(&model_setting(&account), Some(model)).await?;
+            self.credentials.set_setting(ACTIVE_ACCOUNT, Some(&account.to_string())).await
+        };
+        saved.await.map_err(|err| format!("Couldn't save the model choice: {err}"))?;
+        tracing::info!(account = %account, "account saved");
+        Ok(info)
+    }
+
+    /// The account for a provider's key from the environment (`GEMINI_API_KEY`…): read-only,
+    /// so only its model choice is ever saved (D-102).
+    fn env_account(provider: KeyProvider) -> AccountRef {
+        AccountRef::new(provider.id, ENV_ACCOUNT)
+    }
+
+    /// The models a provider offers the key in the environment, for the picker. The key is
+    /// read from the environment account; it is never typed or stored.
+    pub(crate) async fn list_env_models(&self, provider: KeyProvider) -> Result<Vec<ModelInfo>, String> {
+        let account = Self::env_account(provider);
+        let brain = (self.hosted)(self.credentials.clone(), hosting(provider, "", None)?)
+            .map_err(|err| format!("could not set up the {} client: {err}", provider.name))?;
+        brain.list_models(&account).await.map_err(|err| local_words(&err))
+    }
+
+    /// Checks that the provider offers `model` to the key in the environment, then saves the
+    /// model choice for `<provider>:env` and makes it the account sessions start with. The key
+    /// itself is never written anywhere.
+    pub(crate) async fn save_env_model(&self, provider: KeyProvider, model: &str) -> Result<AccountInfo, String> {
+        let account = Self::env_account(provider);
+        let brain = (self.hosted)(self.credentials.clone(), hosting(provider, model, None)?)
+            .map_err(|err| format!("could not set up the {} client: {err}", provider.name))?;
+        if let Err(err) = brain.verify(&account).await {
+            tracing::warn!(provider = provider.id, reason = kind(&err), "environment key or model check failed");
+            return Err(local_words(&err));
+        }
+        let saved = async {
+            self.credentials.set_setting(&model_setting(&account), Some(model)).await?;
+            self.credentials.set_setting(ACTIVE_ACCOUNT, Some(&account.to_string())).await
+        };
+        saved.await.map_err(|err| format!("Couldn't save the model choice: {err}"))?;
+        let accounts = self.credentials.list(Some(&account.provider)).await.map_err(|err| err.to_string())?;
+        let info = accounts
+            .into_iter()
+            .find(|a| a.account == account)
+            .ok_or_else(|| format!("the {} key is no longer in the environment", provider.name))?;
+        tracing::info!(account = %account, "model chosen for the environment key");
+        Ok(info)
+    }
+
+    /// The key provider whose environment key `account` is, when it has no model chosen yet.
+    pub(crate) fn env_provider(account: &AccountRef) -> Option<KeyProvider> {
+        (account.account == ENV_ACCOUNT).then(|| key_provider(account.provider.as_str())).flatten()
     }
 
     /// A brain for a signed-in key that isn't saved yet, through a throwaway in-memory account.
@@ -442,7 +574,7 @@ pub(crate) mod tests {
         let local_replay = replay.clone();
         let local: Arc<LocalFactory> =
             Arc::new(move |credentials, config| Ok(OpenAiCompatBrain::replaying(credentials, config, &local_replay)));
-        Models { anthropic: Arc::new(anthropic), credentials, local }
+        Models { anthropic: Arc::new(anthropic), credentials, local, hosted: crate::providers::replaying(replay) }
     }
 
     /// Sends `text` and drives one turn to its end, approving every prompt with `y`. Returns the
@@ -1239,6 +1371,154 @@ pub(crate) mod tests {
         assert!(err.starts_with("Couldn't reach http://localhost:1234/v1") && err.contains("running"), "{err}");
         let err = models.list_local_models("localhost:1234").await.unwrap_err();
         assert!(err.contains("must start with http:// or https://"), "{err}");
+    }
+
+    const GEMINI_KEY: &str = "AIzaSyTestKeyNeverShown0123456789";
+
+    #[tokio::test]
+    async fn a_gemini_key_lists_its_models_is_checked_and_saved_and_its_brain_thinks() {
+        let replay = Replay::new();
+        // Listing for the picker, then the check before saving: two pages each.
+        for _ in 0..2 {
+            replay.push_fixture("gemini/fixtures/models.json").push_fixture("gemini/fixtures/models_2.json");
+        }
+        replay.push_fixture("gemini/fixtures/text.sse");
+        let models = replaying(&replay);
+        let key = Secret::new(GEMINI_KEY);
+        let listed = models.list_key_models(crate::providers::GEMINI, &key, None).await.unwrap();
+        assert_eq!(
+            listed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["gemini-3.8-flash", "gemini-3.1-pro-preview"]
+        );
+        let info = models.save_key_provider(crate::providers::GEMINI, key, None, "gemini-3.8-flash").await.unwrap();
+        let account = AccountRef::new("gemini", SETUP_LABEL);
+        assert_eq!((info.account.clone(), info.hint.as_deref()), (account.clone(), Some("6789")));
+        assert_eq!(models.start_account().await, Some(account.clone()));
+        let brain = models.brain_for(&account).await.unwrap();
+        assert_eq!(brain.describe().model, "gemini-3.8-flash");
+        let context = nixxa_contracts::Context {
+            session: SessionId::new("s"),
+            account,
+            model: None,
+            instructions: "x".into(),
+            primer: nixxa_contracts::Primer::default(),
+            messages: vec![nixxa_contracts::Message::text(
+                nixxa_contracts::Role::User,
+                "hi",
+                nixxa_contracts::Timestamp(0),
+            )],
+            sandbox_actions: vec![],
+            knowledge_tools: vec![],
+            planning: false,
+            limits: nixxa_contracts::Limits::default(),
+        };
+        use futures::StreamExt;
+        let events: Vec<_> = brain.think(context).await.unwrap().collect().await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_key_in_the_environment_alone_goes_to_the_picker_then_starts_a_session() {
+        let replay = Replay::new();
+        // The picker's listing, then the check before saving: two pages each; then one step.
+        for _ in 0..2 {
+            replay.push_fixture("gemini/fixtures/models.json").push_fixture("gemini/fixtures/models_2.json");
+        }
+        replay.push_fixture("gemini/fixtures/text.sse");
+        let mut models = replaying(&replay);
+        let env_keys = vec![EnvKey { provider: ProviderId::new("gemini"), secret: Secret::new(GEMINI_KEY) }];
+        models.credentials =
+            Arc::new(KeychainCredentials::in_memory(KeychainConfig { env_keys, ..KeychainConfig::default() }));
+        models.hosted = crate::providers::replaying(&replay);
+
+        // `GEMINI_API_KEY` alone, nothing saved: that account starts, with no model yet.
+        let account = AccountRef::new("gemini", ENV_ACCOUNT);
+        assert_eq!(models.start_account().await, Some(account.clone()));
+        assert!(models.brain_for(&account).await.is_err());
+        let provider = Models::env_provider(&account).expect("an env key of a key provider");
+        assert_eq!(provider, crate::providers::GEMINI);
+
+        // The picker lists with the environment's key; choosing saves only the model.
+        let listed = models.list_env_models(provider).await.unwrap();
+        let mut setup = crate::setup::Setup::env_picker(true, provider, listed);
+        let outcome = setup.key(crate::app::tests::key(crossterm::event::KeyCode::Enter));
+        let [Effect::SaveEnvModel { provider: chosen, model }] = &outcome.effects[..] else {
+            panic!("the picker saves the model for the environment's key")
+        };
+        let info = models.save_env_model(*chosen, model).await.unwrap();
+        assert_eq!(info.account, account);
+
+        // The session starts with it, and the key was never stored as an account of its own.
+        assert_eq!(models.start_account().await, Some(account.clone()));
+        let brain = models.brain_for(&account).await.unwrap();
+        assert_eq!(brain.describe().model, "gemini-3.8-flash");
+        let saved: Vec<AccountRef> = models
+            .credentials
+            .list(Some(&ProviderId::new("gemini")))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.account)
+            .collect();
+        assert_eq!(saved, std::slice::from_ref(&account), "only the environment's account, no stored copy of its key");
+        let context = nixxa_contracts::Context {
+            session: SessionId::new("s"),
+            account,
+            model: None,
+            instructions: "x".into(),
+            primer: nixxa_contracts::Primer::default(),
+            messages: vec![nixxa_contracts::Message::text(
+                nixxa_contracts::Role::User,
+                "hi",
+                nixxa_contracts::Timestamp(0),
+            )],
+            sandbox_actions: vec![],
+            knowledge_tools: vec![],
+            planning: false,
+            limits: nixxa_contracts::Limits::default(),
+        };
+        use futures::StreamExt;
+        let events: Vec<_> = brain.think(context).await.unwrap().collect().await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_bad_key_or_a_missing_model_is_never_saved() {
+        let replay = Replay::new();
+        replay.push(400, serde_json::json!({ "error": { "code": 400, "message": format!("API key not valid. {GEMINI_KEY}"), "status": "INVALID_ARGUMENT", "details": [{ "reason": "API_KEY_INVALID" }] } }).to_string());
+        let models = replaying(&replay);
+        let err = models.list_key_models(crate::providers::GEMINI, &Secret::new(GEMINI_KEY), None).await.unwrap_err();
+        assert!(err.contains("Google rejected the key") && !err.contains(GEMINI_KEY), "{err}");
+        let replay = Replay::new();
+        replay.push_fixture("gemini/fixtures/models_2.json");
+        let models = replaying(&replay);
+        let err = models
+            .save_key_provider(crate::providers::GEMINI, Secret::new(GEMINI_KEY), None, "gemini-3.8-flash")
+            .await
+            .unwrap_err();
+        assert!(err.contains("doesn't offer the model"), "{err}");
+        assert_eq!(models.start_account().await, None, "nothing saved");
+        assert!(models.list_key_models(crate::providers::OPENAI, &Secret::new("has space"), None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_custom_server_keeps_its_url_with_the_account() {
+        let replay = Replay::new();
+        replay.push_fixture("openai_compat/fixtures/models_local.json");
+        let models = replaying(&replay);
+        let url = "https://llm.example.com/v1".to_string();
+        models
+            .save_key_provider(
+                crate::providers::CUSTOM,
+                Secret::new("sk-custom-0000-1111"),
+                Some(url.clone()),
+                "qwen3-8b",
+            )
+            .await
+            .unwrap();
+        let account = AccountRef::new("custom", SETUP_LABEL);
+        assert_eq!(models.credentials.setting("url.custom:default").await.unwrap(), Some(url));
+        assert_eq!(models.brain_for(&account).await.unwrap().describe().provider, ProviderId::new("custom"));
     }
 
     #[tokio::test]

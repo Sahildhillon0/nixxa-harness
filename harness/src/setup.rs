@@ -14,14 +14,28 @@ use nixxa_contracts::Secret;
 use zeroize::Zeroizing;
 
 use crate::app::{Effect, types_text};
+use crate::providers::{KEY_PROVIDERS, KeyProvider};
 
 /// Where LM Studio serves by default.
 pub(crate) const LM_STUDIO_URL: &str = "http://localhost:1234/v1";
 /// Where Ollama serves by default.
 pub(crate) const OLLAMA_URL: &str = "http://localhost:11434/v1";
 
-/// The choices on the first step, in order.
-pub(crate) const CHOICES: [&str; 3] = ["Anthropic API key", "Local model", "Sign in with OpenRouter"];
+/// The choices on the first step, in order. The key providers after the first three are
+/// [`KEY_PROVIDERS`], in that order.
+pub(crate) const CHOICES: [&str; 8] = [
+    "Anthropic API key",
+    "Local model",
+    "Sign in with OpenRouter",
+    "Google Gemini API key",
+    "OpenAI API key",
+    "Mistral API key",
+    "Groq API key",
+    "Another OpenAI-compatible server",
+];
+
+/// The first choice that is one of [`KEY_PROVIDERS`].
+const FIRST_KEY_CHOICE: usize = 3;
 
 /// What the user must accept before signing in with OpenRouter.
 pub(crate) const PRIVACY_NOTICE: [&str; 3] = [
@@ -45,12 +59,21 @@ pub(crate) enum SetupState {
 /// The API-key form. The typed key is zeroised when the form goes away.
 pub(crate) struct KeyForm {
     key: Zeroizing<String>,
+    /// Whose key: `None` is Anthropic (checked and saved at once); a key provider's key lists
+    /// its models next.
+    pub(crate) provider: Option<KeyProvider>,
+    /// A custom server's URL, typed on the step before.
+    pub(crate) url: Option<String>,
     pub(crate) state: SetupState,
 }
 
 impl KeyForm {
     fn new() -> Self {
-        Self { key: Zeroizing::new(String::new()), state: SetupState::Editing }
+        Self { key: Zeroizing::new(String::new()), provider: None, url: None, state: SetupState::Editing }
+    }
+
+    fn for_provider(provider: KeyProvider, url: Option<String>) -> Self {
+        Self { provider: Some(provider), url, ..Self::new() }
     }
 
     /// The key as shown: bullets, and the last four characters once it is long enough to be a
@@ -65,10 +88,22 @@ impl KeyForm {
     }
 }
 
-/// The local server URL form.
+/// The local server URL form, or a custom server's (which takes a key next).
 pub(crate) struct UrlForm {
     pub(crate) url: String,
+    /// A custom server with a key, not a local one.
+    pub(crate) custom: bool,
     pub(crate) state: SetupState,
+}
+
+impl UrlForm {
+    fn local(url: &str) -> Self {
+        Self { url: url.to_string(), custom: false, state: SetupState::Editing }
+    }
+
+    fn custom(url: &str) -> Self {
+        Self { url: url.to_string(), custom: true, state: SetupState::Editing }
+    }
 }
 
 /// Whose models a picker shows.
@@ -76,6 +111,8 @@ pub(crate) struct UrlForm {
 pub(crate) enum Source {
     Local,
     OpenRouter,
+    /// A key provider's models, for the key just typed.
+    Key(KeyProvider),
 }
 
 /// A model picker: a server's usable models, filtered by what's typed.
@@ -89,11 +126,24 @@ pub(crate) struct ModelPicker {
     /// Index into [`ModelPicker::visible`].
     pub(crate) selected: usize,
     pub(crate) state: SetupState,
+    /// The key the models were listed with (a key provider's picker), until it is saved.
+    key: Option<Secret>,
+    /// The models were listed with the key in the environment: only the model is saved.
+    pub(crate) env: bool,
 }
 
 impl ModelPicker {
     fn new(source: Source, url: String, models: Vec<ModelInfo>) -> Self {
-        Self { source, url, models, filter: String::new(), selected: 0, state: SetupState::Editing }
+        Self {
+            source,
+            url,
+            models,
+            filter: String::new(),
+            selected: 0,
+            state: SetupState::Editing,
+            key: None,
+            env: false,
+        }
     }
 
     /// The models matching the filter.
@@ -221,9 +271,18 @@ impl Setup {
         Self { first_run, step: Step::Choose { selected: 0 } }
     }
 
+    /// Straight to a provider's model picker for the key in the environment (D-102): the key
+    /// isn't asked for, and only the model is saved.
+    pub(crate) fn env_picker(first_run: bool, provider: KeyProvider, models: Vec<ModelInfo>) -> Self {
+        let usable: Vec<ModelInfo> = models.into_iter().filter(|m| m.supports_tools != Some(false)).collect();
+        let mut picker = ModelPicker::new(Source::Key(provider), String::new(), usable);
+        picker.env = true;
+        Self { first_run, step: Step::Pick(picker) }
+    }
+
     /// Straight to the local server form (e.g. a local account whose model is unknown).
     pub(crate) fn local(first_run: bool, url: &str) -> Self {
-        Self { first_run, step: Step::LocalUrl(UrlForm { url: url.to_string(), state: SetupState::Editing }) }
+        Self { first_run, step: Step::LocalUrl(UrlForm::local(url)) }
     }
 
     /// The OS keychain can't be used (`why`): offer the encrypted file at `path`, or ask for
@@ -322,6 +381,26 @@ impl Setup {
                 return;
             }
             self.step = Step::Pick(ModelPicker::new(Source::OpenRouter, String::new(), usable));
+            return;
+        }
+        if let Step::Key(form) = &mut self.step {
+            let Some(provider) = form.provider else { return };
+            let models = match result {
+                Ok(models) => models,
+                Err(message) => {
+                    form.state = SetupState::Failed(message);
+                    return;
+                }
+            };
+            let usable: Vec<ModelInfo> = models.into_iter().filter(|m| m.supports_tools != Some(false)).collect();
+            if usable.is_empty() {
+                form.state =
+                    SetupState::Failed(format!("{} offers this key no model that can use tools.", provider.name));
+                return;
+            }
+            let mut picker = ModelPicker::new(Source::Key(provider), form.url.clone().unwrap_or_default(), usable);
+            picker.key = Some(Secret::new(form.key.as_str()));
+            self.step = Step::Pick(picker);
             return;
         }
         let Step::LocalUrl(form) = &mut self.step else { return };
@@ -450,18 +529,8 @@ impl Setup {
             Step::Choose { selected } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1).min(CHOICES.len() - 1),
-                KeyCode::Char('1') => self.step = Step::Key(KeyForm::new()),
-                KeyCode::Char('2') => {
-                    self.step = Step::LocalUrl(UrlForm { url: LM_STUDIO_URL.into(), state: SetupState::Editing })
-                }
-                KeyCode::Char('3') => self.step = Step::OpenRouterNotice,
-                KeyCode::Enter => {
-                    self.step = match *selected {
-                        0 => Step::Key(KeyForm::new()),
-                        1 => Step::LocalUrl(UrlForm { url: LM_STUDIO_URL.into(), state: SetupState::Editing }),
-                        _ => Step::OpenRouterNotice,
-                    };
-                }
+                KeyCode::Char(c @ '1'..='8') => self.step = choice(usize::from(c as u8 - b'1')),
+                KeyCode::Enter => self.step = choice(*selected),
                 _ => {}
             },
             Step::Key(form) => match key.code {
@@ -482,7 +551,11 @@ impl Setup {
                 KeyCode::Enter if form.key.is_empty() => form.state = SetupState::Failed("Paste a key first.".into()),
                 KeyCode::Enter => {
                     form.state = SetupState::Checking;
-                    return Outcome::effect(Effect::SaveKey(Secret::new(form.key.as_str())));
+                    let key = Secret::new(form.key.as_str());
+                    return Outcome::effect(match form.provider {
+                        None => Effect::SaveKey(key),
+                        Some(provider) => Effect::ListKeyModels { provider, url: form.url.clone(), key },
+                    });
                 }
                 _ => {}
             },
@@ -503,6 +576,11 @@ impl Setup {
                 }
                 KeyCode::Enter if form.url.is_empty() => {
                     form.state = SetupState::Failed(format!("Enter the server's URL, e.g. {LM_STUDIO_URL}."));
+                }
+                KeyCode::Enter if form.custom => {
+                    // The key is next; the URL is checked with it, when the models are listed.
+                    let url = form.url.clone();
+                    self.step = Step::Key(KeyForm::for_provider(crate::providers::CUSTOM, Some(url)));
                 }
                 KeyCode::Enter => {
                     form.state = SetupState::Checking;
@@ -538,6 +616,15 @@ impl Setup {
                     let effect = match picker.source {
                         Source::Local => Effect::SaveLocal { url: picker.url.clone(), model },
                         Source::OpenRouter => Effect::SaveOpenRouter { model },
+                        Source::Key(provider) if picker.env => Effect::SaveEnvModel { provider, model },
+                        Source::Key(provider) => {
+                            let Some(key) = picker.key.clone() else {
+                                picker.state = SetupState::Failed("The key is gone; type it again.".into());
+                                return Outcome::none();
+                            };
+                            let url = provider.custom_url.then(|| picker.url.clone());
+                            Effect::SaveKeyProvider { provider, url, key, model }
+                        }
                     };
                     return Outcome::effect(effect);
                 }
@@ -580,10 +667,24 @@ impl Setup {
                 return Outcome::none();
             }
             Step::Choose { .. } => return Outcome { effects: Vec::new(), close: !self.first_run },
-            Step::Key(_) => Step::Choose { selected: 0 },
+            Step::Key(form) => match (form.provider, &form.url) {
+                (Some(provider), Some(url)) if provider.custom_url => Step::LocalUrl(UrlForm::custom(url)),
+                (Some(provider), _) => Step::Choose { selected: choice_of(provider) },
+                (None, _) => Step::Choose { selected: 0 },
+            },
+            Step::LocalUrl(form) if form.custom => Step::Choose { selected: choice_of(crate::providers::CUSTOM) },
             Step::LocalUrl(_) => Step::Choose { selected: 1 },
-            Step::Pick(picker) if picker.source == Source::Local => {
-                Step::LocalUrl(UrlForm { url: picker.url.clone(), state: SetupState::Editing })
+            Step::Pick(picker) if picker.source == Source::Local => Step::LocalUrl(UrlForm::local(&picker.url)),
+            // The environment's key isn't typed: back to the choices.
+            Step::Pick(picker) if picker.env => {
+                let Source::Key(provider) = picker.source else { unreachable!("an env picker is a key provider's") };
+                Step::Choose { selected: choice_of(provider) }
+            }
+            // Back to the key, which is typed again (it is never shown).
+            Step::Pick(picker) if matches!(picker.source, Source::Key(_)) => {
+                let Source::Key(provider) = picker.source else { unreachable!("matched above") };
+                let url = provider.custom_url.then(|| picker.url.clone());
+                Step::Key(KeyForm::for_provider(provider, url))
             }
             // Leaving OpenRouter's sign-in or picker forgets the sign-in (and the key held for it).
             Step::Pick(_) | Step::SigningIn(_) => {
@@ -594,6 +695,25 @@ impl Setup {
         };
         Outcome::none()
     }
+}
+
+/// The step a choice on the first step opens.
+fn choice(index: usize) -> Step {
+    match index {
+        0 => Step::Key(KeyForm::new()),
+        1 => Step::LocalUrl(UrlForm::local(LM_STUDIO_URL)),
+        2 => Step::OpenRouterNotice,
+        n => match KEY_PROVIDERS.get(n - FIRST_KEY_CHOICE) {
+            Some(provider) if provider.custom_url => Step::LocalUrl(UrlForm::custom("https://")),
+            Some(provider) => Step::Key(KeyForm::for_provider(*provider, None)),
+            None => Step::Choose { selected: 0 },
+        },
+    }
+}
+
+/// Where a key provider is on the first step.
+fn choice_of(provider: KeyProvider) -> usize {
+    FIRST_KEY_CHOICE + KEY_PROVIDERS.iter().position(|p| *p == provider).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -848,5 +968,59 @@ mod tests {
         type_text(&mut create, "something");
         assert!(create.key(key(KeyCode::Esc)).effects.is_empty());
         assert!(matches!(&create.step, Step::Vault(f) if f.stage == VaultStage::Offer && f.masked().is_empty()));
+    }
+
+    #[test]
+    fn a_key_provider_lists_its_models_with_the_key_and_saves_the_one_picked() {
+        let mut setup = Setup::new(true);
+        setup.key(key(KeyCode::Char('4')));
+        assert!(matches!(&setup.step, Step::Key(f) if f.provider == Some(crate::providers::GEMINI)));
+        type_text(&mut setup, "AIza-key-0123");
+        let key_secret = Secret::new("AIza-key-0123");
+        assert_eq!(
+            setup.key(key(KeyCode::Enter)).effects,
+            vec![Effect::ListKeyModels { provider: crate::providers::GEMINI, url: None, key: key_secret.clone() }]
+        );
+        setup.models_listed(Ok(vec![model("gemini-3.8-flash", None), model("no-tools", Some(false))]));
+        let Step::Pick(picker) = &setup.step else { panic!("the picker") };
+        assert_eq!(picker.models.len(), 1, "a model that can't use tools is left out");
+        assert_eq!(
+            setup.key(key(KeyCode::Enter)).effects,
+            vec![Effect::SaveKeyProvider {
+                provider: crate::providers::GEMINI,
+                url: None,
+                key: key_secret,
+                model: "gemini-3.8-flash".into()
+            }]
+        );
+        setup.failed("nope");
+        setup.key(key(KeyCode::Esc));
+        let Step::Key(form) = &setup.step else { panic!("back to the key") };
+        assert_eq!(form.masked(), "", "the key is typed again, never shown");
+        setup.key(key(KeyCode::Esc));
+        assert!(matches!(setup.step, Step::Choose { selected: 3 }));
+    }
+
+    #[test]
+    fn a_custom_server_asks_for_its_url_then_its_key() {
+        let mut setup = Setup::new(true);
+        setup.key(key(KeyCode::Char('8')));
+        assert!(matches!(&setup.step, Step::LocalUrl(f) if f.custom && f.url == "https://"));
+        type_text(&mut setup, "llm.example.com/v1");
+        assert!(setup.key(key(KeyCode::Enter)).effects.is_empty(), "nothing is checked before the key");
+        let Step::Key(form) = &setup.step else { panic!("the key") };
+        assert_eq!(form.url.as_deref(), Some("https://llm.example.com/v1"));
+        type_text(&mut setup, "sk-x-1234");
+        let effects = setup.key(key(KeyCode::Enter)).effects;
+        assert!(
+            matches!(&effects[..], [Effect::ListKeyModels { url: Some(u), .. }] if u == "https://llm.example.com/v1")
+        );
+        setup.models_listed(Ok(vec![model("m", None)]));
+        let effects = setup.key(key(KeyCode::Enter)).effects;
+        assert!(matches!(&effects[..], [Effect::SaveKeyProvider { url: Some(_), model, .. }] if model == "m"));
+        setup.failed("x");
+        setup.key(key(KeyCode::Esc));
+        setup.key(key(KeyCode::Esc));
+        assert!(matches!(&setup.step, Step::LocalUrl(f) if f.custom), "back through the key to the URL");
     }
 }

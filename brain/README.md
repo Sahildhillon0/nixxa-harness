@@ -12,6 +12,31 @@ Turns a `Context` into a stream of brain events ending in an `Intent` (say / act
 
 See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
 
+## Stage 9 providers (PR B)
+
+- **Every provider (D-098):** the shared `Http` transport follows no redirect (a 3xx is an error
+  naming only the target's origin) and refuses any request carrying a key header over plain http
+  unless it goes to this machine.
+- **Gemini (`src/providers/gemini/`, D-099):** `GeminiBrain` over the native API,
+  `streamGenerateContent?alt=sse`, the key in `x-goog-api-key` only. Tools as
+  `parametersJsonSchema`. Each thought signature is emitted as `Reasoning { provider: "gemini" }`
+  right before the call or text it came with, and sent back on that part; a step whose first call
+  has none gets `skip_thought_signature_validator`. Thought summaries are never shown. `list_models`
+  pages through `/models` (chat models only); `verify` checks the configured model. Cost from
+  Google's table (`pricing.rs`), thinking billed as output.
+- **OpenAI (`src/providers/openai/`, D-100):** `OpenAiBrain` over the Responses API, `store:
+  false`, encrypted reasoning items emitted as `Reasoning { provider: "openai" }` and sent back in
+  place; flat non-strict function tools; `response.incomplete`, `response.failed` and `error`
+  events mapped; cost from OpenAI's table up to the 272K standard tier.
+- **Mistral, Groq, custom (`openai_compat/quirks.rs`, D-101):** `OpenAiCompatConfig::mistral`,
+  `::groq`, `::custom(url, model)`; Mistral's 9-character tool-call ids, an assistant turn before a
+  user message that follows a tool result, no `stream_options`; Groq's `x_groq.usage`; cost from
+  each table.
+- Fixtures for each provider (text, tool call, parallel calls, the output limit, filters and
+  blocks, stream errors, malformed and cut streams, unknown tools, HTTP errors, model lists) are
+  written from the documented formats, and every error is checked not to contain the key. Live
+  tests (`live_gemini_tool_loop`, `live_openai_tool_loop`) are `#[ignore]`d and run by hand.
+
 ## Stage 3 status
 
 Two providers share `src/providers/common/`:

@@ -10,4 +10,8 @@ mod providers;
 pub use providers::anthropic::{AnthropicBrain, AnthropicConfig, DEFAULT_BASE_URL, DEFAULT_MODEL, Effort};
 #[cfg(feature = "replay")]
 pub use providers::common::replay::Replay;
-pub use providers::openai_compat::{ModelInfo, OPENROUTER_URL, OpenAiCompatBrain, OpenAiCompatConfig};
+pub use providers::gemini::{GEMINI_URL, GeminiBrain, GeminiConfig};
+pub use providers::openai::{OPENAI_URL, OpenAiBrain, OpenAiConfig};
+pub use providers::openai_compat::{
+    GROQ_URL, MISTRAL_URL, ModelInfo, OPENROUTER_URL, OpenAiCompatBrain, OpenAiCompatConfig, Prices, Quirks,
+};
