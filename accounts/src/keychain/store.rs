@@ -63,7 +63,16 @@ impl SecretStore for OsKeychain {
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), StoreError> {
-        Self::entry(name)?.set_password(value).map_err(describe)
+        let entry = Self::entry(name)?;
+        write_verified(
+            || entry.set_password(value).map_err(describe),
+            || match entry.get_password() {
+                Ok(value) => Ok(Some(value)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(err) => Err(describe(err)),
+            },
+            value,
+        )
     }
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
@@ -72,6 +81,31 @@ impl SecretStore for OsKeychain {
             Err(err) => Err(describe(err)),
         }
     }
+}
+
+/// How many times a write is tried before it is given up on.
+const WRITE_ATTEMPTS: u32 = 8;
+
+/// Writes with `write` until `read` gives back exactly `value` (D-113). The OS keychain doesn't
+/// always keep what it is given: on 2026-12-03, gnome-keyring through `keyring` 3.6.3 (its
+/// `secret-service` 4.0 backend, `crypto-rust`) stored an empty value for about one write in
+/// three, new entries and updates alike, whatever the value, and kept it empty. A write that
+/// never holds is an error, never a silent loss.
+pub(crate) fn write_verified(
+    mut write: impl FnMut() -> Result<(), StoreError>,
+    mut read: impl FnMut() -> Result<Option<String>, StoreError>,
+    value: &str,
+) -> Result<(), StoreError> {
+    for _ in 0..WRITE_ATTEMPTS {
+        write()?;
+        if read()?.as_deref() == Some(value) {
+            return Ok(());
+        }
+    }
+    Err(StoreError::other(format!(
+        "the OS keychain didn't keep what was written to it ({WRITE_ATTEMPTS} tries); try again, and if it goes \
+         on, the keychain service needs a look"
+    )))
 }
 
 /// Words for a keychain error, and what it says about the keychain. Built by hand, because some

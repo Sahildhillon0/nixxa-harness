@@ -28,7 +28,9 @@ claude-mem or the model's context. See [ARCHITECTURE.md § 6](../ARCHITECTURE.md
 
 - **Storage:** secrets in the OS keychain (Secret Service on Linux, Keychain on macOS,
   Credential Manager on Windows) as `nixxa/<provider>/<account>`, and a sign-in token's refresh
-  token as `nixxa/<provider>/<account>/refresh`. No plain-text file is written.
+  token as `nixxa/<provider>/<account>/refresh`. No plain-text file is written. Every write is
+  read back and tried again until it reads back, up to 8 times, else it's an error: the
+  keychain doesn't always keep what it's given (D-113).
 - **Registry (D-088):** the non-secret account list lives in keychain entries: the index
   `nixxa/_registry` (providers, and settings that belong to no account) and one shard per
   provider, `nixxa/_registry/<provider>` (its accounts, compactly, each with its own settings).
@@ -81,11 +83,13 @@ claude-mem or the model's context. See [ARCHITECTURE.md § 6](../ARCHITECTURE.md
   memory, for tests and offline demos.
 
 Tests never touch the real keychain: the conformance suite and the other tests run on the
-in-memory store behind the same seam. The one real-keychain test is ignored. Run it by hand:
+in-memory store behind the same seam. The two real-keychain tests are ignored. Run them by
+hand:
 
 ```sh
 cargo test -p nixxa-accounts -- --ignored real_keychain
 ```
 
-It writes one throwaway entry (`nixxa/nixxa-manual-test/<pid>`), reads it back and deletes
-it.
+One writes a throwaway entry (`nixxa/nixxa-manual-test/<pid>`), reads it back and deletes it;
+the other writes `nixxa-test/write-check` 40 times, checks each write was kept, and deletes it
+(D-113).
