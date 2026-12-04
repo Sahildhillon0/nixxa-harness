@@ -14,6 +14,7 @@ use nixxa_contracts::Secret;
 use zeroize::Zeroizing;
 
 use crate::app::{Effect, types_text};
+use crate::cloud::{CLOUDS, CloudForm};
 use crate::providers::{KEY_PROVIDERS, KeyProvider};
 
 /// Where LM Studio serves by default.
@@ -22,8 +23,8 @@ pub(crate) const LM_STUDIO_URL: &str = "http://localhost:1234/v1";
 pub(crate) const OLLAMA_URL: &str = "http://localhost:11434/v1";
 
 /// The choices on the first step, in order. The key providers after the first three are
-/// [`KEY_PROVIDERS`], in that order.
-pub(crate) const CHOICES: [&str; 8] = [
+/// [`KEY_PROVIDERS`], in that order; then the clouds, [`CLOUDS`].
+pub(crate) const CHOICES: [&str; 11] = [
     "Anthropic API key",
     "Local model",
     "Sign in with OpenRouter",
@@ -32,10 +33,15 @@ pub(crate) const CHOICES: [&str; 8] = [
     "Mistral API key",
     "Groq API key",
     "Another OpenAI-compatible server",
+    "Amazon Bedrock",
+    "Google Vertex AI",
+    "Azure / Microsoft Foundry",
 ];
 
 /// The first choice that is one of [`KEY_PROVIDERS`].
 const FIRST_KEY_CHOICE: usize = 3;
+/// The first choice that is one of [`CLOUDS`].
+const FIRST_CLOUD_CHOICE: usize = FIRST_KEY_CHOICE + KEY_PROVIDERS.len();
 
 /// What the user must accept before signing in with OpenRouter.
 pub(crate) const PRIVACY_NOTICE: [&str; 3] = [
@@ -239,6 +245,8 @@ pub(crate) enum Step {
     /// OpenRouter's privacy notice, confirmed before sign-in.
     OpenRouterNotice,
     SigningIn(SignInWait),
+    /// A cloud's profile, where it points, and the model (D-114).
+    Cloud(CloudForm),
 }
 
 /// The setup screen.
@@ -322,6 +330,7 @@ impl Setup {
             Step::Pick(picker) => Some(&picker.state),
             Step::OpenRouterNotice => None,
             Step::SigningIn(wait) => Some(&wait.state),
+            Step::Cloud(form) => Some(&form.state),
         }
     }
 
@@ -346,6 +355,7 @@ impl Setup {
             Step::Pick(picker) => picker.state = failed,
             Step::OpenRouterNotice => {}
             Step::SigningIn(wait) => wait.state = failed,
+            Step::Cloud(form) => form.state = failed,
         }
     }
 
@@ -450,6 +460,7 @@ impl Setup {
                 form.field().extend(text.chars().filter(|c| !c.is_control()));
                 form.state = SetupState::Editing;
             }
+            Step::Cloud(form) => form.paste(text),
             Step::Choose { .. } | Step::Vault(_) | Step::OpenRouterNotice | Step::SigningIn(_) => {}
         }
     }
@@ -529,7 +540,7 @@ impl Setup {
             Step::Choose { selected } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1).min(CHOICES.len() - 1),
-                KeyCode::Char(c @ '1'..='8') => self.step = choice(usize::from(c as u8 - b'1')),
+                KeyCode::Char(c @ '1'..='9') => self.step = choice(usize::from(c as u8 - b'1')),
                 KeyCode::Enter => self.step = choice(*selected),
                 _ => {}
             },
@@ -643,6 +654,11 @@ impl Setup {
                     return Outcome::effect(Effect::StartSignIn);
                 }
             }
+            Step::Cloud(form) => {
+                if let Some(effect) = form.key(key) {
+                    return Outcome::effect(effect);
+                }
+            }
         }
         Outcome::none()
     }
@@ -692,6 +708,9 @@ impl Setup {
                 return Outcome::effect(Effect::CancelSignIn);
             }
             Step::OpenRouterNotice => Step::Choose { selected: 2 },
+            Step::Cloud(form) => {
+                Step::Choose { selected: FIRST_CLOUD_CHOICE + CLOUDS.iter().position(|k| *k == form.kind).unwrap_or(0) }
+            }
         };
         Outcome::none()
     }
@@ -703,6 +722,10 @@ fn choice(index: usize) -> Step {
         0 => Step::Key(KeyForm::new()),
         1 => Step::LocalUrl(UrlForm::local(LM_STUDIO_URL)),
         2 => Step::OpenRouterNotice,
+        n if n >= FIRST_CLOUD_CHOICE => match CLOUDS.get(n - FIRST_CLOUD_CHOICE) {
+            Some(kind) => Step::Cloud(CloudForm::new(*kind)),
+            None => Step::Choose { selected: 0 },
+        },
         n => match KEY_PROVIDERS.get(n - FIRST_KEY_CHOICE) {
             Some(provider) if provider.custom_url => Step::LocalUrl(UrlForm::custom("https://")),
             Some(provider) => Step::Key(KeyForm::for_provider(*provider, None)),
@@ -1022,5 +1045,23 @@ mod tests {
         setup.key(key(KeyCode::Esc));
         setup.key(key(KeyCode::Esc));
         assert!(matches!(&setup.step, Step::LocalUrl(f) if f.custom), "back through the key to the URL");
+    }
+
+    #[test]
+    fn a_cloud_is_chosen_filled_in_and_left_back_to_its_row() {
+        let mut setup = Setup::new(false);
+        setup.key(key(KeyCode::Char('9')));
+        let Step::Cloud(form) = &setup.step else { panic!("Bedrock's form") };
+        assert_eq!(form.kind, crate::cloud::CloudKind::Bedrock);
+        setup.key(key(KeyCode::Esc));
+        assert!(matches!(setup.step, Step::Choose { selected: 8 }), "back on its row");
+        for _ in 0..2 {
+            setup.key(key(KeyCode::Down));
+        }
+        setup.key(key(KeyCode::Enter));
+        let Step::Cloud(form) = &setup.step else { panic!() };
+        assert_eq!(form.kind, crate::cloud::CloudKind::Azure);
+        setup.failed("az gave no credentials");
+        assert_eq!(setup.state(), Some(&SetupState::Failed("az gave no credentials".into())));
     }
 }

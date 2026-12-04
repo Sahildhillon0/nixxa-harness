@@ -85,6 +85,13 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
      saved as `<provider>:default` with the model, and a custom server's URL as the account's
      `url` setting. A custom server asks for its URL first. The brain is picked from the account's
      provider (`wiring::Models::brain_for`).
+  9. to 11. **Amazon Bedrock, Google Vertex AI, Azure / Microsoft Foundry** (`cloud.rs`, D-114,
+     D-115): one form each: the profile (AWS profile, gcloud configuration, Entra tenant), where
+     it points (region; project and location; endpoint and API) and the model or deployment.
+     `Models::save_cloud` gets a session through a throwaway in-memory account and checks the
+     model with a one-token request; then the account is saved with its place as the
+     `cloud.<provider>:<label>` setting. On Vertex, a `claude-` model goes to Claude's route,
+     any other to Gemini's.
 
   3. **Sign in with OpenRouter:** a privacy notice the user confirms (`y`) → `OpenRouterSignIn`
      starts a loopback listener → the browser opens the page (`browser.rs`: `xdg-open` / `open` /

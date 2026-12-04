@@ -8,6 +8,7 @@ mod accounts_view;
 mod app;
 mod browser;
 mod checks;
+mod cloud;
 #[cfg(target_os = "linux")]
 mod copy;
 mod logging;

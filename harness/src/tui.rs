@@ -731,6 +731,15 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         });
                     }
                 }
+                Effect::SaveCloud { profile, place, model } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.save_cloud(&profile, place, &model).await;
+                            let _ = ui_tx.send(UiEvent::AccountSaved(result));
+                        });
+                    }
+                }
                 Effect::SaveEnvModel { provider, model } => {
                     if let Some(found) = models.clone() {
                         let ui_tx = ui_tx.clone();
