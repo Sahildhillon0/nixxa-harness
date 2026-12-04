@@ -80,6 +80,9 @@ internal is `pub(crate)`.
   rendering, token counting, context-window trimming/summarisation, streaming.
 - **Does not own:** executing anything, deciding whether an action is allowed, storage.
 - **Pure-ish:** the brain has network access to its provider and nothing else.
+- **Cloud routes (Stage 9, D-115):** Claude on Bedrock (SigV4, the AWS event stream), Gemini and
+  Claude on Vertex AI, OpenAI models and Claude on Azure / Foundry: routes of the existing
+  brains, with the account's cloud session from `Credentials::get`.
 - **Local models (Stage 9, D-109 to D-111):** the context the server has loaded, read before
   each step; a profile per account (sampling, tool-call mode, reasoning effort, presets);
   prompted tool calls for models without tool calling.
@@ -336,6 +339,11 @@ removes what was created since; an older checkpoint restores after a newer one; 
   { account }`; `Event::AccountChanged` now carries the `model` and is emitted on a switch
   (D-104). `Action::Unavailable { tool, input, why }`: a tool call that can't run, refused by the
   gate with its reason (D-107).
+- **Accounts (PR D):** `Credential::CloudSession(CloudSession)`: a cloud account's short-lived
+  credentials (`Aws { access_key_id, secret_access_key, session_token, expires_at }` or
+  `Bearer { token, expires_at }`), what `get` hands out for a `CloudProfile` (never the profile
+  reference; `RefreshFailed` when there is none); `add` refuses it, so it is never stored (D-114).
+  The suite checks both, with two buggy fakes it catches.
 
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
@@ -499,7 +507,7 @@ Any account, any provider, any integration — and as many per provider as the u
 | Method | Used for | Stored |
 |---|---|---|
 | `ApiKey` | Anthropic Console, OpenAI, Gemini, OpenRouter, Mistral, Groq, Context7, OpenAI-compatible endpoints | key in OS keychain |
-| `Cloud` | Bedrock, Vertex AI, Azure / Microsoft Foundry | a reference to the cloud's own profile/credentials (Nixxa does not copy them) |
+| `Cloud` | Bedrock, Vertex AI, Azure / Microsoft Foundry | the name of the user's own profile (AWS profile, gcloud configuration, Entra tenant); short-lived credentials from the cloud's own CLI, in memory only (D-114) |
 | `SignIn` | providers that officially allow third-party OAuth sign-in. First: OpenRouter's OAuth PKCE flow (Stage 3), which issues a user-controlled key | the key or token in the OS keychain; refresh where a provider issues expiring tokens (Stage 9) |
 | `Local` | Ollama, LM Studio, llama.cpp | base URL only |
 | `Env` | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` (not `GOOGLE_API_KEY`, D-102) | not stored; read at startup, shown as a read-only account |
@@ -1146,7 +1154,7 @@ Every stage ends with something that runs and a checklist that must be true befo
   is approved, and the checks end green; `tests/plan.rs` covers each plan rule and
   `tests/checks.rs` each loop rule, with break-to-fail for every one.
 
-### Stage 9 — Accounts, providers and local-model profiles *(in progress)*
+### Stage 9 — Accounts, providers and local-model profiles *(done)*
 - Provider adapters: Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, any
   OpenAI-compatible endpoint, local (Ollama / LM Studio), and cloud routes (Bedrock, Vertex
   AI, Azure / Microsoft Foundry).
@@ -1183,8 +1191,14 @@ Every stage ends with something that runs and a checklist that must be true befo
     model loaded with, read before each step, and the answer capped at half of it; a profile per
     local account (`e` on the accounts screen) with presets for gpt-oss, Qwen and Llama; prompted
     tool calls for models without tool calling; a local step costs nothing, even cut short; and
-    every keychain write read back, after one was found lost. In review.
-  - PR D, the cloud routes.
+    every keychain write read back, after one was found lost. Merged (PR #36).
+  - **PR D, the cloud routes (D-114, D-115):** cloud accounts keep a profile's name and get
+    short-lived credentials from the cloud's own CLI (`aws`, `gcloud`, `az`), in memory only;
+    Claude on Bedrock (SigV4, the AWS event stream), Gemini and Claude on Vertex AI, OpenAI
+    models and Claude on Azure / Microsoft Foundry; a setup form per cloud. **Not run live**
+    (no account at hand): issues #37 (Bedrock), #38 (Vertex AI), #39 (Azure) ask for it. Gaps:
+    Bedrock API keys and non-Claude models, Foundry's non-OpenAI models, Azure API keys, model
+    listing. In review.
 
 ### Stage 10 — Code intelligence
 - **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and

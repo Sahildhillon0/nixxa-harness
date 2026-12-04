@@ -24,6 +24,7 @@ pub async fn run<C: Credentials, F: Fn() -> C>(fresh: F) {
     fingerprints(&fresh()).await;
     rename(&fresh()).await;
     tokens(&fresh()).await;
+    cloud(&fresh()).await;
 }
 
 /// Milliseconds since the epoch, now.
@@ -158,4 +159,27 @@ async fn fingerprints(c: &dyn Credentials) {
     assert!(prints.find("sk-conformance-old-0000").is_empty(), "a replaced key is no longer held");
     assert!(prints.find("sk-conformance-bbbb-2222").is_empty(), "a removed key is no longer held");
     assert_eq!(prints.find("sk-conformance-new-9999").len(), 1, "the new key is");
+}
+
+/// A cloud account stores only its profile's name; `get` never hands that out (the brain needs
+/// a session), and a session is never stored (D-114).
+async fn cloud(c: &dyn Credentials) {
+    let session = Credential::CloudSession(crate::CloudSession::Bearer {
+        token: Secret::new("tok-conformance-cloud-6666"),
+        expires_at: None,
+    });
+    assert!(
+        matches!(c.add(acct("s"), session).await, Err(CredentialsError::Invalid(_))),
+        "a cloud session is short-lived and must never be stored"
+    );
+    assert!(matches!(c.get(&acct("s")).await, Err(CredentialsError::NotFound(_))), "nothing was stored");
+
+    let info = c.add(acct("p"), Credential::CloudProfile { profile: "work".into() }).await.expect("add a profile");
+    assert_eq!((info.method, info.hint.as_deref()), (AuthMethod::Cloud, Some("work")));
+    // Nothing this store knows makes `conformance-test` sessions.
+    match c.get(&acct("p")).await {
+        Err(CredentialsError::RefreshFailed { account, .. }) => assert_eq!(account, acct("p"), "it names the account"),
+        Ok(Credential::CloudProfile { .. }) => panic!("get must hand out a session, never the profile reference"),
+        other => panic!("expected no session for a provider with no source: {other:?}"),
+    }
 }

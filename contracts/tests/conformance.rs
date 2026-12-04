@@ -1071,6 +1071,10 @@ impl Credentials for MemCredentials {
                 let refresh = if self.bug == Some(CredBug::LeaksRefresh) { refresh } else { None };
                 Ok(Credential::BearerToken { token, expires_at, refresh })
             }
+            // No cloud tools here: no session for anyone.
+            Credential::CloudProfile { .. } if self.bug != Some(CredBug::HandsOutProfiles) => {
+                Err(CredentialsError::RefreshFailed { account: account.clone(), why: "no cloud tools".into() })
+            }
             other => Ok(other),
         }
     }
@@ -1079,6 +1083,9 @@ impl Credentials for MemCredentials {
         Ok(all.iter().find(|(i, _)| &i.account.provider == provider && i.is_default).map(|(i, _)| i.account.clone()))
     }
     async fn add(&self, account: AccountRef, credential: Credential) -> Result<AccountInfo, CredentialsError> {
+        if matches!(credential, Credential::CloudSession(_)) && self.bug != Some(CredBug::StoresSessions) {
+            return Err(CredentialsError::Invalid("a cloud session is never stored".into()));
+        }
         let mut all = self.accounts.lock().unwrap();
         let existing = all.iter().position(|(i, _)| i.account == account);
         let first = !all.iter().any(|(i, _)| i.account.provider == account.provider);
@@ -1149,6 +1156,8 @@ enum CredBug {
     HandsOutExpired,
     LeaksRefresh,
     RenameOverwrites,
+    StoresSessions,
+    HandsOutProfiles,
 }
 
 #[test]
@@ -1185,6 +1194,24 @@ fn credentials_suite_catches_a_leaked_refresh_token() {
 fn credentials_suite_catches_a_rename_over_another_account() {
     block_on(conformance::credentials::run(|| MemCredentials {
         bug: Some(CredBug::RenameOverwrites),
+        ..Default::default()
+    }));
+}
+
+#[test]
+#[should_panic(expected = "must never be stored")]
+fn credentials_suite_catches_a_stored_cloud_session() {
+    block_on(conformance::credentials::run(|| MemCredentials {
+        bug: Some(CredBug::StoresSessions),
+        ..Default::default()
+    }));
+}
+
+#[test]
+#[should_panic(expected = "never the profile reference")]
+fn credentials_suite_catches_a_profile_handed_out() {
+    block_on(conformance::credentials::run(|| MemCredentials {
+        bug: Some(CredBug::HandsOutProfiles),
         ..Default::default()
     }));
 }

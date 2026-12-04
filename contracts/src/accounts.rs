@@ -117,11 +117,17 @@ pub enum Credential {
         /// `accounts` ever holds it.
         refresh: Option<Secret>,
     },
-    /// A reference to a cloud profile; Nixxa never copies the cloud's credentials.
+    /// A reference to a cloud profile; Nixxa never copies the cloud's credentials. This is what
+    /// is stored; [`Credentials::get`] hands out a [`Credential::CloudSession`] for it instead.
     CloudProfile {
-        /// Profile name.
+        /// The profile's name in the cloud's own tools (an AWS profile, a gcloud configuration,
+        /// an Azure tenant).
         profile: String,
     },
+    /// A cloud account's short-lived credentials, from the cloud's own tools for its profile
+    /// (D-114): what [`Credentials::get`] hands out for a [`Credential::CloudProfile`]. Held in
+    /// memory only: [`Credentials::add`] refuses it.
+    CloudSession(CloudSession),
     /// A local server.
     Local {
         /// Base URL.
@@ -135,7 +141,7 @@ impl Credential {
         match self {
             Self::ApiKey(_) => AuthMethod::ApiKey,
             Self::BearerToken { .. } => AuthMethod::SignIn,
-            Self::CloudProfile { .. } => AuthMethod::Cloud,
+            Self::CloudProfile { .. } | Self::CloudSession(_) => AuthMethod::Cloud,
             Self::Local { .. } => AuthMethod::Local,
         }
     }
@@ -145,7 +151,41 @@ impl Credential {
         match self {
             Self::ApiKey(s) | Self::BearerToken { token: s, .. } => Some(s.hint()).filter(|h| !h.is_empty()),
             Self::CloudProfile { profile } => Some(profile.clone()),
+            Self::CloudSession(_) => None,
             Self::Local { base_url } => Some(base_url.clone()),
+        }
+    }
+}
+
+/// Short-lived credentials from a cloud's own tools (D-114). Never stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudSession {
+    /// AWS keys, for signing requests (SigV4): the profile's own, or temporary ones with a
+    /// session token.
+    Aws {
+        /// The access key id.
+        access_key_id: Secret,
+        /// The secret access key.
+        secret_access_key: Secret,
+        /// The session token, for temporary keys.
+        session_token: Option<Secret>,
+        /// When they stop working, if known.
+        expires_at: Option<Timestamp>,
+    },
+    /// An OAuth access token (Google Cloud, Microsoft Entra ID).
+    Bearer {
+        /// The token.
+        token: Secret,
+        /// When it stops working, if known.
+        expires_at: Option<Timestamp>,
+    },
+}
+
+impl CloudSession {
+    /// When the credentials stop working, if known.
+    pub fn expires_at(&self) -> Option<Timestamp> {
+        match self {
+            Self::Aws { expires_at, .. } | Self::Bearer { expires_at, .. } => *expires_at,
         }
     }
 }
@@ -204,13 +244,16 @@ pub trait Credentials: Send + Sync {
     /// Lists accounts, optionally for one provider.
     async fn list(&self, provider: Option<&ProviderId>) -> Result<Vec<AccountInfo>, CredentialsError>;
 
-    /// Returns a usable credential, refreshing it first if needed.
+    /// Returns a usable credential, refreshing it first if needed. For a cloud account, its
+    /// session from the cloud's own tools ([`Credential::CloudSession`]), never the profile
+    /// reference; [`CredentialsError::RefreshFailed`] when none can be had.
     async fn get(&self, account: &AccountRef) -> Result<Credential, CredentialsError>;
 
     /// The provider's default account, if any.
     async fn default_account(&self, provider: &ProviderId) -> Result<Option<AccountRef>, CredentialsError>;
 
-    /// Adds or replaces an account.
+    /// Adds or replaces an account. A [`Credential::CloudSession`] is refused
+    /// ([`CredentialsError::Invalid`]): it is short-lived and never stored.
     async fn add(&self, account: AccountRef, credential: Credential) -> Result<AccountInfo, CredentialsError>;
 
     /// Removes an account, revoking its sign-in token first where the provider allows it, and
