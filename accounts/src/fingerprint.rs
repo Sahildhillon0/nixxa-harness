@@ -1,7 +1,7 @@
 //! Fingerprints of the secrets held, for the controller's scrubber (#3, D-075): it finds them in
 //! text without ever holding them.
 
-use nixxa_contracts::{AccountRef, Credential, CredentialsError, Secret, SecretFingerprints};
+use nixxa_contracts::{AccountRef, CloudSession, Credential, CredentialsError, Secret, SecretFingerprints};
 use ring::rand::{SecureRandom, SystemRandom};
 
 /// A fresh random salt: each call's fingerprints are unlinkable to another's.
@@ -25,6 +25,14 @@ pub(crate) fn add(prints: &mut SecretFingerprints, account: &AccountRef, credent
                 prints.add(&format!("{provider}-refresh"), refresh);
             }
         }
+        Credential::CloudSession(CloudSession::Aws { access_key_id, secret_access_key, session_token, .. }) => {
+            prints.add(&format!("{provider}-access-key-id"), access_key_id);
+            prints.add(&format!("{provider}-secret-key"), secret_access_key);
+            if let Some(token) = session_token {
+                prints.add(&format!("{provider}-session-token"), token);
+            }
+        }
+        Credential::CloudSession(CloudSession::Bearer { token, .. }) => prints.add(&format!("{provider}-token"), token),
         // A profile name and a base URL aren't secrets.
         Credential::CloudProfile { .. } | Credential::Local { .. } => {}
     }

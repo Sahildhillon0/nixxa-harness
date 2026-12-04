@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use nixxa_brain::{
-    GeminiBrain, GeminiConfig, ModelInfo, OpenAiBrain, OpenAiCompatBrain, OpenAiCompatConfig, OpenAiConfig,
+    AnthropicBrain, AnthropicConfig, GeminiBrain, GeminiConfig, ModelInfo, OpenAiBrain, OpenAiCompatBrain,
+    OpenAiCompatConfig, OpenAiConfig,
 };
 use nixxa_contracts::{AccountRef, Brain, BrainError, Credentials};
 
@@ -68,6 +69,8 @@ pub(crate) fn hosting(provider: KeyProvider, model: &str, url: Option<&str>) -> 
 /// What a hosted brain is made from.
 #[derive(Debug, Clone)]
 pub(crate) enum Hosting {
+    /// Claude on a cloud (D-115); boxed, as it is far larger than the others.
+    Anthropic(Box<AnthropicConfig>),
     Gemini(GeminiConfig),
     OpenAi(OpenAiConfig),
     /// Boxed: the profile makes it far larger than the others.
@@ -76,6 +79,7 @@ pub(crate) enum Hosting {
 
 /// A brain for a key provider, with what setup needs from it besides thinking.
 pub(crate) enum Hosted {
+    Anthropic(Box<AnthropicBrain>),
     Gemini(GeminiBrain),
     OpenAi(OpenAiBrain),
     Compat(Box<OpenAiCompatBrain>),
@@ -85,6 +89,7 @@ impl Hosted {
     /// The network in production.
     pub(crate) fn real(credentials: Arc<dyn Credentials>, hosting: Hosting) -> Result<Self, BrainError> {
         Ok(match hosting {
+            Hosting::Anthropic(config) => Self::Anthropic(Box::new(AnthropicBrain::new(credentials, *config)?)),
             Hosting::Gemini(config) => Self::Gemini(GeminiBrain::new(credentials, config)?),
             Hosting::OpenAi(config) => Self::OpenAi(OpenAiBrain::new(credentials, config)?),
             Hosting::Compat(config) => Self::Compat(Box::new(OpenAiCompatBrain::new(credentials, *config)?)),
@@ -93,6 +98,7 @@ impl Hosted {
 
     pub(crate) fn brain(self) -> Arc<dyn Brain> {
         match self {
+            Self::Anthropic(brain) => Arc::new(*brain),
             Self::Gemini(brain) => Arc::new(brain),
             Self::OpenAi(brain) => Arc::new(brain),
             Self::Compat(brain) => Arc::new(*brain),
@@ -101,6 +107,9 @@ impl Hosted {
 
     pub(crate) async fn list_models(&self, account: &AccountRef) -> Result<Vec<ModelInfo>, BrainError> {
         match self {
+            Self::Anthropic(_) => {
+                Err(BrainError::Provider("a cloud's Claude models aren't listed: type the model's id".into()))
+            }
             Self::Gemini(brain) => brain.list_models(account).await,
             Self::OpenAi(brain) => brain.list_models(account).await,
             Self::Compat(brain) => brain.list_models(account).await,
@@ -109,6 +118,7 @@ impl Hosted {
 
     pub(crate) async fn verify(&self, account: &AccountRef) -> Result<(), BrainError> {
         match self {
+            Self::Anthropic(brain) => brain.verify(account).await,
             Self::Gemini(brain) => brain.verify(account).await,
             Self::OpenAi(brain) => brain.verify(account).await,
             Self::Compat(brain) => brain.verify(account).await,
@@ -124,6 +134,9 @@ pub(crate) fn replaying(replay: &nixxa_brain::Replay) -> Arc<HostedFactory> {
     let replay = replay.clone();
     Arc::new(move |credentials, hosting| {
         Ok(match hosting {
+            Hosting::Anthropic(config) => {
+                Hosted::Anthropic(Box::new(AnthropicBrain::replaying(credentials, *config, &replay)))
+            }
             Hosting::Gemini(config) => Hosted::Gemini(GeminiBrain::replaying(credentials, config, &replay)),
             Hosting::OpenAi(config) => Hosted::OpenAi(OpenAiBrain::replaying(credentials, config, &replay)),
             Hosting::Compat(config) => {

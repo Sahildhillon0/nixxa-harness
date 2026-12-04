@@ -277,6 +277,22 @@ async fn callers_needing_a_renewal_at_once_share_one() {
     assert_eq!(issuer.renewals.load(Ordering::SeqCst), 1);
 }
 
+/// The scrubber hears a renewed token before it is handed out (D-114): text holding it can be
+/// scrubbed from the first moment it is in use.
+#[tokio::test]
+async fn a_renewed_token_is_told_to_the_listener_before_it_is_handed_out() {
+    let issuer = Issuer::new(None);
+    let store: Arc<dyn SecretStore> = Arc::new(MemoryStore::default());
+    let credentials = over(&store, KeychainConfig { issuers: vec![issuer.clone()], ..KeychainConfig::default() });
+    credentials.add(acct("test", "me"), expiring(30)).await.unwrap();
+    let heard = Arc::new(std::sync::Mutex::new(None));
+    let slot = heard.clone();
+    credentials.on_new_secrets(Arc::new(move |prints| *slot.lock().unwrap() = Some(prints)));
+    let Credential::BearerToken { token, .. } = credentials.get(&acct("test", "me")).await.unwrap() else { panic!() };
+    let prints = heard.lock().unwrap().take().expect("told");
+    assert_eq!(prints.find(token.expose()).len(), 1, "the renewed token is known");
+}
+
 #[tokio::test]
 async fn a_token_with_time_left_is_not_renewed() {
     let issuer = Issuer::new(None);

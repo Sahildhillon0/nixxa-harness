@@ -29,6 +29,7 @@ use nixxa_contracts::{
 };
 
 use self::stream::{Decoder, Items};
+use crate::providers::common::cloud::{self, check_azure_endpoint};
 use crate::providers::common::sse::{Decode, SseEvent, decode, read_body};
 use crate::providers::common::transport::{Http, Method, Request, Response, Transport, header};
 use crate::providers::common::{history, scrub, tools, trim};
@@ -36,6 +37,9 @@ use crate::providers::openai_compat::{ModelInfo, errors};
 
 /// The provider id of OpenAI accounts, and of the reasoning items OpenAI sends back.
 pub const PROVIDER: &str = "openai";
+/// The provider id of OpenAI models through Azure / Microsoft Foundry (D-115), whose reasoning
+/// is its own.
+pub const AZURE: &str = "azure";
 /// The OpenAI API.
 pub const OPENAI_URL: &str = "https://api.openai.com/v1";
 /// The most of an error response body that is read.
@@ -52,12 +56,36 @@ pub struct OpenAiConfig {
     pub max_output_tokens: u32,
     /// The model's context window in tokens; trimming keeps requests well inside it.
     pub context_window: u64,
+    /// Through an Azure resource (its endpoint) with the account's Entra ID token (D-115), or
+    /// `None` for the OpenAI API with a key.
+    pub azure: Option<String>,
 }
 
 impl OpenAiConfig {
     /// The OpenAI API with `model`: a 272k window (the standard price tier), 32k output.
     pub fn new(model: impl Into<String>) -> Self {
-        Self { model: model.into(), base_url: OPENAI_URL.into(), max_output_tokens: 32_768, context_window: 272_000 }
+        Self {
+            model: model.into(),
+            base_url: OPENAI_URL.into(),
+            max_output_tokens: 32_768,
+            context_window: 272_000,
+            azure: None,
+        }
+    }
+
+    /// An OpenAI model deployed in an Azure resource (`https://<resource>.openai.azure.com` or
+    /// `…services.ai.azure.com`), through its `/openai/v1` Responses API: `deployment` is the
+    /// deployment's name.
+    pub fn azure(endpoint: impl Into<String>, deployment: impl Into<String>) -> Self {
+        let endpoint = endpoint.into().trim().trim_end_matches('/').to_string();
+        Self { base_url: format!("{endpoint}/openai/v1"), azure: Some(endpoint), ..Self::new(deployment) }
+    }
+}
+
+impl OpenAiBrain {
+    /// Whose reasoning this brain makes and sends back.
+    fn own(&self) -> &'static str {
+        if self.config.azure.is_some() { AZURE } else { PROVIDER }
     }
 }
 
@@ -77,6 +105,9 @@ impl fmt::Debug for OpenAiBrain {
 impl OpenAiBrain {
     /// A brain that talks to the network.
     pub fn new(credentials: Arc<dyn Credentials>, config: OpenAiConfig) -> Result<Self, BrainError> {
+        if let Some(endpoint) = &config.azure {
+            check_azure_endpoint(endpoint)?;
+        }
         let transport = Http::new().map_err(BrainError::Other)?;
         Ok(Self::with_transport(credentials, config, Arc::new(transport)))
     }
@@ -90,6 +121,11 @@ impl OpenAiBrain {
     /// the free check of a key). OpenAI doesn't say which models are for chat, so embedding,
     /// audio, image, moderation and other special models are left out by name.
     pub async fn list_models(&self, account: &AccountRef) -> Result<Vec<ModelInfo>, BrainError> {
+        if self.config.azure.is_some() {
+            return Err(BrainError::Provider(
+                "Azure lists deployments only through its management API: type the deployment's name".into(),
+            ));
+        }
         let key = self.key(account).await?;
         let response = self.send(&key, Method::Get, "models", None).await?;
         if response.status != 200 {
@@ -101,8 +137,22 @@ impl OpenAiBrain {
         Ok(parse_models(&value))
     }
 
-    /// A free live check: the key works, and the configured model is offered.
+    /// A live check. OpenAI's is free: the key works, and the configured model is offered. On
+    /// Azure, where deployments can't be listed with an Entra ID token, it is a short request
+    /// (16 tokens, the least the Responses API takes): the token, the resource and the
+    /// deployment are all checked.
     pub async fn verify(&self, account: &AccountRef) -> Result<(), BrainError> {
+        if self.config.azure.is_some() {
+            let token = self.key(account).await?;
+            let body =
+                json!({ "model": self.config.model, "input": "Say OK.", "max_output_tokens": 16, "store": false });
+            let body = serde_json::to_vec(&body).map_err(|err| BrainError::Other(err.to_string()))?;
+            let response = self.send(&token, Method::Post, "responses", Some(body)).await?;
+            if response.status == 200 {
+                return Ok(());
+            }
+            return Err(error_response(response, &token).await);
+        }
         let models = self.list_models(account).await?;
         if models.iter().any(|m| m.id == self.config.model) {
             return Ok(());
@@ -115,7 +165,11 @@ impl OpenAiBrain {
         )))
     }
 
+    /// The bearer token: the OpenAI API's key, or the Azure account's Entra ID token.
     async fn key(&self, account: &AccountRef) -> Result<String, BrainError> {
+        if self.config.azure.is_some() {
+            return cloud::bearer(&cloud::session(&*self.credentials, account).await?);
+        }
         if account.provider.as_str() != PROVIDER {
             return Err(BrainError::Auth(format!("`{account}` is not an OpenAI account")));
         }
@@ -138,10 +192,10 @@ impl OpenAiBrain {
             header(&mut headers, "content-type", "application/json", false).map_err(BrainError::Other)?;
         }
         let url = format!("{}/{path}", self.config.base_url);
-        self.transport
-            .send(Request { method, url, headers, body })
-            .await
-            .map_err(|err| BrainError::Network(format!("couldn't reach OpenAI: {}", scrub(&err, key))))
+        self.transport.send(Request { method, url, headers, body }).await.map_err(|err| {
+            let service = if self.config.azure.is_some() { "Azure" } else { "OpenAI" };
+            BrainError::Network(format!("couldn't reach {service}: {}", scrub(&err, key)))
+        })
     }
 
     /// The request body for a context.
@@ -161,7 +215,7 @@ impl OpenAiBrain {
         let mut body = json!({
             "model": model,
             "instructions": system,
-            "input": request::input(&context.messages[start..], start > 0),
+            "input": request::input(&context.messages[start..], start > 0, self.own()),
             "stream": true,
             // Nothing is kept at OpenAI; the reasoning comes back encrypted instead.
             "store": false,
@@ -178,7 +232,7 @@ impl OpenAiBrain {
 #[async_trait]
 impl Brain for OpenAiBrain {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: ProviderId::new(PROVIDER), model: self.config.model.clone() }
+        BrainInfo { provider: ProviderId::new(self.own()), model: self.config.model.clone() }
     }
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {
@@ -191,7 +245,8 @@ impl Brain for OpenAiBrain {
         if response.status != 200 {
             return Err(error_response(response, &key).await);
         }
-        Ok(decode(response.body, Decoder::new(map, key, model)))
+        let decoder = Decoder::new(map, key, model);
+        Ok(decode(response.body, if self.config.azure.is_some() { decoder.azure() } else { decoder }))
     }
 }
 

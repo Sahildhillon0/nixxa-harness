@@ -594,6 +594,9 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
             Step::OpenRouterNotice => "y sign in · esc back".to_string(),
             Step::SigningIn(_) => "esc cancel".to_string(),
             Step::Key(_) | Step::LocalUrl(_) => format!("enter check & save · ctrl-u clear · {leave}"),
+            Step::Cloud(_) => format!(
+                "↑/↓ field · type to edit · space change a choice · enter next / check & save · ctrl-u clear · {leave}"
+            ),
         }
     });
     let keys = if let Some(picker) = &app.place {
@@ -795,6 +798,9 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                 "Mistral models, with a key from La Plateforme",
                 "fast open models, with a Groq key",
                 "a server you name, with its URL and a key",
+                crate::cloud::CloudKind::Bedrock.blurb(),
+                crate::cloud::CloudKind::Vertex.blurb(),
+                crate::cloud::CloudKind::Azure.blurb(),
             ];
             for (i, (choice, detail)) in CHOICES.iter().zip(details).enumerate() {
                 let marker = if i == *selected { "›" } else { " " };
@@ -838,6 +844,32 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                 if form.provider.is_some() { "Listing the models…" } else { "Checking the key with Anthropic…" };
             lines.push(state_line(&form.state, "Only the last four characters are ever shown.", checking, theme));
             (if form.provider.is_some() { " API key " } else { " Anthropic API key " }, lines)
+        }
+        Step::Cloud(form) => {
+            let mut lines = vec![
+                Line::raw(format!("{}: your own profile, which Nixxa reads but never copies.", form.kind.name())),
+                Line::styled(form.kind.sign_in(), theme.dim()),
+                Line::default(),
+            ];
+            let width = form.fields.iter().map(|f| f.label.chars().count()).max().unwrap_or(0) + 2;
+            for (i, field) in form.fields.iter().enumerate() {
+                let here = i == form.selected;
+                let marker = if here { "›" } else { " " };
+                let label = format!("{marker} {:<width$}", field.label);
+                let value = safe::line(&field.value);
+                if here && field.choices.is_empty() {
+                    cursor = Some((lines.len(), label.chars().count() + value.chars().count()));
+                }
+                let style = if here { theme.accent() } else { Style::new() };
+                lines.push(Line::from(vec![Span::styled(label, style), Span::raw(value)]));
+                if here {
+                    lines.push(Line::styled(format!("  {:<width$}{}", "", field.hint), theme.dim()));
+                }
+            }
+            lines.push(Line::default());
+            let checking = "Asking the cloud's tool for a session and the model for one short answer…";
+            lines.push(state_line(&form.state, "enter on the last field checks and saves it", checking, theme));
+            (" Cloud account ", lines)
         }
         Step::LocalUrl(form) => {
             let url = safe::line(&form.url);
@@ -1820,6 +1852,21 @@ pub(crate) mod tests {
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_cloud_form_shows_each_field_the_selected_ones_hint_and_how_it_signs_in() {
+        let mut app = App::new(false);
+        let mut setup = crate::setup::Setup::new(false);
+        setup.key(crate::app::tests::key(KeyCode::Char('9')));
+        app.setup = Some(setup);
+        let shown = screen(&mut app, 160, 40);
+        for text in ["Cloud account", "Amazon Bedrock", "AWS profile", "Region", "Model", "its name in ~/.aws/config"] {
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
+        assert!(shown.contains("aws configure export-credentials") && shown.contains("nothing of them is stored"));
+        app.setup.as_mut().unwrap().failed("the AWS CLI (`aws`, version 2.9 or later) isn't installed");
+        assert!(screen(&mut app, 160, 40).contains("isn't installed"));
     }
 
     #[test]

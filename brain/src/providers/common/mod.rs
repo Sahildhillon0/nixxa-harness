@@ -1,10 +1,13 @@
 //! What every provider shares: HTTP transport, SSE parsing, tools and their validation, context
 //! trimming, the system prompt and observation text.
 
+pub(crate) mod cloud;
+pub(crate) mod eventstream;
 pub(crate) mod history;
 pub(crate) mod ids;
 #[cfg(feature = "replay")]
 pub(crate) mod replay;
+pub(crate) mod sigv4;
 pub(crate) mod sse;
 pub(crate) mod tools;
 pub(crate) mod transport;

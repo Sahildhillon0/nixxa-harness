@@ -264,6 +264,12 @@ async fn session_scrubber(models: Option<&Models>, app: &mut App) -> Option<Arc<
         }
     };
     learn_secrets(models, &scrubber, app).await;
+    // Secrets that come later (a cloud session, a renewed token) are learnt before they are
+    // handed out, so text holding them is scrubbed from the start (D-114).
+    if let Some(models) = models {
+        let learner = scrubber.clone();
+        models.credentials.on_new_secrets(Arc::new(move |prints| learner.set_known(prints)));
+    }
     app.scrubber = Some(scrubber.clone());
     app.send_anyway.clear();
     Some(scrubber)
@@ -727,6 +733,15 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         let ui_tx = ui_tx.clone();
                         tokio::spawn(async move {
                             let result = found.save_key_provider(provider, key, url, &model).await;
+                            let _ = ui_tx.send(UiEvent::AccountSaved(result));
+                        });
+                    }
+                }
+                Effect::SaveCloud { profile, place, model } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.save_cloud(&profile, place, &model).await;
                             let _ = ui_tx.send(UiEvent::AccountSaved(result));
                         });
                     }
@@ -1221,5 +1236,59 @@ mod tests {
         assert_eq!(started, home);
         assert!(app.conversation.iter().any(|e| e.text.contains("which no longer exists")), "said, not skipped");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A session started before any cloud session exists: the step that gets one teaches the
+    /// session's scrubber its token, so a tool output holding the bare token is scrubbed
+    /// (D-114). Through the app's own path: `save_cloud`, `session_scrubber`, the real wiring.
+    #[tokio::test]
+    async fn a_cloud_session_fetched_mid_session_is_scrubbed_from_what_reaches_the_brain() {
+        use futures::StreamExt;
+        use nixxa_accounts::cloud::CloudSource;
+        use nixxa_contracts::{CloudSession, ProviderId};
+
+        const TOKEN: &str = "ya29.a0AfB_gcloud-token-only-in-memory-9c2e";
+        struct Gcloud;
+        #[async_trait::async_trait]
+        impl CloudSource for Gcloud {
+            fn provider(&self) -> ProviderId {
+                ProviderId::new("vertex")
+            }
+            async fn session(&self, _profile: &str) -> Result<CloudSession, String> {
+                Ok(CloudSession::Bearer { token: Secret::new(TOKEN), expires_at: None })
+            }
+        }
+
+        let replay = Replay::new();
+        replay.push(200, "{}").push_fixture("gemini/fixtures/text.sse");
+        let found = crate::wiring::tests::replaying_with_clouds(&replay, vec![Arc::new(Gcloud)]);
+        let place = crate::cloud::CloudPlace::Vertex { project: "p".into(), location: "global".into() };
+        found.save_cloud("prod", place, "gemini-3.8-flash").await.unwrap();
+        let mut app = App::new(false);
+        let scrubber = session_scrubber(Some(&found), &mut app).await.expect("a scrubber");
+        let output = format!("ran it: {TOKEN}");
+        assert!(scrubber.scrub(&output).text.contains(TOKEN), "no cloud session yet: nothing to know");
+
+        let account = AccountRef::new("vertex", "default");
+        let brain = found.brain_for(&account).await.unwrap();
+        let context = nixxa_contracts::Context {
+            session: nixxa_contracts::SessionId::new("s"),
+            account,
+            model: None,
+            instructions: "x".into(),
+            primer: nixxa_contracts::Primer::default(),
+            messages: vec![nixxa_contracts::Message::text(
+                nixxa_contracts::Role::User,
+                "hello",
+                nixxa_contracts::Timestamp(0),
+            )],
+            sandbox_actions: vec![],
+            knowledge_tools: vec![],
+            planning: false,
+            limits: nixxa_contracts::Limits::default(),
+        };
+        let _: Vec<_> = brain.think(context).await.unwrap().collect().await;
+        let scrubbed = scrubber.scrub(&output).text;
+        assert!(!scrubbed.contains(TOKEN), "the session's scrubber learnt the token the step got: {scrubbed}");
     }
 }

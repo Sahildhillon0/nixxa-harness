@@ -16,7 +16,6 @@ use std::collections::HashSet;
 use nixxa_contracts::{Content, Message, Role};
 use serde_json::{Value, json};
 
-use super::PROVIDER;
 use crate::providers::common::history::{TRIMMED_NOTE, observation_text, plan_text};
 use crate::providers::common::ids::wire;
 use crate::providers::common::tools::tool_use_for;
@@ -34,8 +33,9 @@ pub(crate) fn function_tool(definition: &Value) -> Value {
     })
 }
 
-/// The `input` items for a conversation.
-pub(crate) fn input(conversation: &[Message], trimmed: bool) -> Vec<Value> {
+/// The `input` items for a conversation; `own` names whose reasoning goes back (`openai`, or
+/// `azure` through Azure).
+pub(crate) fn input(conversation: &[Message], trimmed: bool, own: &str) -> Vec<Value> {
     let mut items: Vec<Value> = Vec::new();
     if trimmed {
         items.push(user(TRIMMED_NOTE));
@@ -91,7 +91,7 @@ pub(crate) fn input(conversation: &[Message], trimmed: bool) -> Vec<Value> {
                 close(&mut items, &mut open);
                 items.push(json!({ "role": "assistant", "content": plan_text(plan) }));
             }
-            (_, Content::Reasoning { provider, data }) if provider.as_str() == PROVIDER => {
+            (_, Content::Reasoning { provider, data }) if provider.as_str() == own => {
                 close(&mut items, &mut open);
                 let mut item = data.clone();
                 // Output-only fields the input doesn't take.
@@ -133,6 +133,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::providers::openai::PROVIDER;
 
     const T: Timestamp = Timestamp(0);
 
@@ -171,7 +172,7 @@ mod tests {
             observation("call_1", "a.rs"),
             Message::text(Role::Agent, "done", T),
         ];
-        let sent = input(&conversation, false);
+        let sent = input(&conversation, false, PROVIDER);
         let kinds: Vec<String> =
             sent.iter().map(|i| i["type"].as_str().or(i["role"].as_str()).unwrap_or_default().to_string()).collect();
         assert_eq!(
@@ -201,7 +202,7 @@ mod tests {
             Message::text(Role::User, "stop", T),
             observation("ghost", "x"),
         ];
-        let sent = input(&conversation, true);
+        let sent = input(&conversation, true, PROVIDER);
         assert_eq!(sent[0], json!({ "role": "user", "content": TRIMMED_NOTE }));
         assert_eq!(sent[3]["type"], "function_call_output");
         assert_eq!(sent[3]["call_id"], "c1");
@@ -222,7 +223,7 @@ mod tests {
             Message::text(Role::Agent, "ok", T),
             reasoning("openai", json!({ "type": "reasoning", "id": "rs_3", "summary": [] })),
         ];
-        let sent = input(&conversation, false);
+        let sent = input(&conversation, false, PROVIDER);
         let text = serde_json::to_string(&sent).unwrap();
         assert!(!text.contains("rs_1") && !text.contains("rs_3"), "{text}");
         assert_eq!(sent[1], json!({ "role": "user", "content": "continue please" }));

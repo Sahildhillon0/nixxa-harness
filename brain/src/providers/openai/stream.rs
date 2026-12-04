@@ -34,6 +34,10 @@ pub(crate) struct Decoder {
     usage: Option<pricing::Tokens>,
     end: Option<End>,
     finished: bool,
+    /// Whose reasoning this is: `openai`, or `azure` (D-115), so each sends back only its own.
+    own: &'static str,
+    /// Priced from OpenAI's table; not on Azure, which prices it its own way.
+    priced: bool,
 }
 
 /// What one event produced.
@@ -51,7 +55,14 @@ impl Decoder {
             usage: None,
             end: None,
             finished: false,
+            own: PROVIDER,
+            priced: true,
         }
+    }
+
+    /// Through Azure (D-115): its reasoning tagged `azure`, and no price.
+    pub(crate) fn azure(self) -> Self {
+        Self { own: super::AZURE, priced: false, ..self }
     }
 
     pub(crate) fn finished(&self) -> bool {
@@ -126,7 +137,7 @@ impl Decoder {
         let usage = Usage {
             input_tokens: tokens.input,
             output_tokens: tokens.output,
-            cost_micro_usd: pricing::cost_micro_usd(&self.model, &tokens),
+            cost_micro_usd: if self.priced { pricing::cost_micro_usd(&self.model, &tokens) } else { None },
         };
         Some(Ok(BrainEvent::Usage { usage }))
     }
@@ -148,7 +159,7 @@ impl Decoder {
         let reasoning = std::mem::take(&mut self.reasoning);
         if !truncated {
             for item in reasoning {
-                items.push(Ok(BrainEvent::Reasoning { provider: ProviderId::new(PROVIDER), data: item }));
+                items.push(Ok(BrainEvent::Reasoning { provider: ProviderId::new(self.own), data: item }));
             }
         }
         let text = std::mem::take(&mut self.text);

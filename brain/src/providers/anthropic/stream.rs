@@ -50,6 +50,8 @@ pub(crate) struct Decoder {
     tokens: Tokens,
     /// A fallback or other multi-attempt response: the price can't be read off one model.
     several_attempts: bool,
+    /// Priced from the Claude API's table; not on a cloud, which prices it its own way.
+    priced: bool,
     started: bool,
     finished: bool,
 }
@@ -68,9 +70,15 @@ impl Decoder {
             refusal_category: None,
             tokens: Tokens::default(),
             several_attempts: false,
+            priced: true,
             started: false,
             finished: false,
         }
+    }
+
+    /// Usage without a price: a cloud prices Claude its own way (D-115).
+    pub(crate) fn unpriced(self) -> Self {
+        Self { priced: false, ..self }
     }
 
     /// Whether `message_stop` arrived.
@@ -198,8 +206,11 @@ impl Decoder {
     }
 
     fn usage(&self) -> BrainEvent {
-        let cost_micro_usd =
-            if self.several_attempts { None } else { pricing::cost_micro_usd(&self.model, &self.tokens) };
+        let cost_micro_usd = if self.several_attempts || !self.priced {
+            None
+        } else {
+            pricing::cost_micro_usd(&self.model, &self.tokens)
+        };
         BrainEvent::Usage {
             usage: Usage { input_tokens: self.tokens.total_input(), output_tokens: self.tokens.output, cost_micro_usd },
         }

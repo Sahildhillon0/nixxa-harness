@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use nixxa_contracts::{Content, Message, Role};
 use serde_json::{Value, json};
 
-use super::PROVIDER;
 use crate::providers::common::history::{TRIMMED_NOTE, observation_text, plan_text};
 use crate::providers::common::ids::wire;
 use crate::providers::common::tools::tool_use_for;
@@ -44,8 +43,9 @@ enum Turn {
     Result { id: String, part: Value },
 }
 
-/// The `contents` array for a conversation.
-pub(crate) fn contents(conversation: &[Message], trimmed: bool) -> Vec<Value> {
+/// The `contents` array for a conversation; `own` names whose reasoning goes back (`gemini`, or
+/// `vertex` through Vertex AI).
+pub(crate) fn contents(conversation: &[Message], trimmed: bool, own: &str) -> Vec<Value> {
     let mut turns: Vec<Turn> = Vec::new();
     if trimmed {
         user(&mut turns, text(TRIMMED_NOTE));
@@ -54,7 +54,7 @@ pub(crate) fn contents(conversation: &[Message], trimmed: bool) -> Vec<Value> {
     let mut call_signatures: HashMap<String, String> = HashMap::new();
     for message in conversation {
         if let Content::Reasoning { provider, data } = &message.content {
-            if provider.as_str() == PROVIDER {
+            if provider.as_str() == own {
                 if let (Some(call), Some(signature)) = (data["call"].as_str(), data["signature"].as_str()) {
                     call_signatures.insert(call.to_string(), signature.to_string());
                 }
@@ -101,7 +101,7 @@ pub(crate) fn contents(conversation: &[Message], trimmed: bool) -> Vec<Value> {
                 turns.push(Turn::Result { id, part });
             }
             (_, Content::Plan { plan }) => model(&mut turns).0.push(text(&plan_text(plan))),
-            (_, Content::Reasoning { provider, data }) if provider.as_str() == PROVIDER => {
+            (_, Content::Reasoning { provider, data }) if provider.as_str() == own => {
                 if data["text"].as_bool() == Some(true) {
                     text_signature = data["signature"].as_str().map(str::to_string);
                 }
@@ -213,6 +213,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::providers::gemini::PROVIDER;
 
     const T: Timestamp = Timestamp(0);
 
@@ -262,7 +263,7 @@ mod tests {
             agent("done here"),
             user_msg("thanks"),
         ];
-        let sent = contents(&conversation, false);
+        let sent = contents(&conversation, false, PROVIDER);
         assert_eq!(
             sent,
             vec![
@@ -292,7 +293,7 @@ mod tests {
             action("toolu_1", "ls"),
             observation("toolu_1", ok("x")),
         ];
-        let sent = contents(&conversation, false);
+        let sent = contents(&conversation, false, PROVIDER);
         assert_eq!(sent[1]["parts"][0]["thoughtSignature"], NO_SIGNATURE);
         assert!(!serde_json::to_string(&sent).unwrap().contains("anthropic-only"), "another provider's data stays out");
         assert_eq!(sent.last().unwrap()["role"], "user", "a result may end the request");
@@ -307,7 +308,7 @@ mod tests {
             observation("ghost", ok("x")),
             user_msg("never mind"),
         ];
-        let sent = contents(&conversation, true);
+        let sent = contents(&conversation, true, PROVIDER);
         assert_eq!(sent[0], json!({ "role": "user", "parts": [{ "text": TRIMMED_NOTE }, { "text": "go" }] }));
         assert_eq!(sent[2]["role"], "user");
         let parts = sent[2]["parts"].as_array().unwrap();
@@ -319,10 +320,13 @@ mod tests {
 
     #[test]
     fn the_request_starts_and_ends_with_the_user() {
-        let sent = contents(&[agent("hello")], false);
+        let sent = contents(&[agent("hello")], false, PROVIDER);
         assert_eq!(sent.first().unwrap()["role"], "user");
         assert_eq!(sent.last().unwrap()["role"], "user");
-        assert_eq!(contents(&[], false), vec![json!({ "role": "user", "parts": [{ "text": "[Continue.]" }] })]);
+        assert_eq!(
+            contents(&[], false, PROVIDER),
+            vec![json!({ "role": "user", "parts": [{ "text": "[Continue.]" }] })]
+        );
     }
 
     #[test]

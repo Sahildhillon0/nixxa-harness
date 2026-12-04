@@ -204,6 +204,14 @@ pub(crate) enum Effect {
         key: Secret,
         model: String,
     },
+    /// Get a session from the cloud's tool for the profile, check the model answers there, then
+    /// store the account: the profile's name, where it points and the model, never the session
+    /// (D-114).
+    SaveCloud {
+        profile: String,
+        place: crate::cloud::CloudPlace,
+        model: String,
+    },
     /// Check the provider offers this model to the key in the environment, then save the
     /// model choice (never the key).
     SaveEnvModel {

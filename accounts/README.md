@@ -64,7 +64,20 @@ claude-mem or the model's context. See [ARCHITECTURE.md § 6](../ARCHITECTURE.md
   provider's default unless a stored account is.
 - **Kinds:** API keys, sign-in tokens (with expiry and refresh), local servers
   (`Credential::Local { base_url }`, at most 512 characters, kept as the registry hint with no
-  secret entry). Cloud profiles arrive with their routes (PR D).
+  secret entry), and cloud profiles (`Credential::CloudProfile { profile }`, the profile's name
+  as the registry hint, no secret entry).
+- **Cloud accounts (`cloud.rs`, D-114):** `get` on a `bedrock`, `vertex` or `azure` account
+  hands out a `Credential::CloudSession`, from its provider's `CloudSource`
+  (`KeychainConfig::cloud`): `CloudCli::all()` runs `aws configure export-credentials`,
+  `gcloud auth print-access-token` or `az account get-access-token`, with a fixed argument list,
+  no shell, no input and a one-minute limit, behind a `Runner` that tests replace. One run however
+  many callers wait; the session is reused until two minutes before it expires (ten minutes when
+  the tool gives no expiry), fingerprinted while held, forgotten on rename, replace or removal
+  (a fetch under way for the old profile isn't kept), and never stored (`add` refuses it). A
+  profile name must be letters, digits and `. _ - @ +`.
+- **New secrets are told (`on_new_secrets`):** whenever a cloud session is fetched or a sign-in
+  token renewed, the listener gets the fingerprints of everything held, before the secret is
+  handed out; the harness gives them to the session's scrubber (D-114).
 - **Checks:** keys are checked locally (non-empty, no spaces or control characters).
 - **Settings:** `setting` / `set_setting` keep small non-secret values next to the accounts
   (`active_account`; an account's `model.<provider>:<label>`, kept with that account) (D-035).

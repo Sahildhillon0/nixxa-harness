@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use nixxa_accounts::cloud::{CloudCli, CloudSource};
 use nixxa_accounts::{ENV_ACCOUNT, EnvKey, KeychainConfig, KeychainCredentials, StorageStatus};
 use nixxa_brain::fake::ScriptedBrain;
 use nixxa_brain::{
@@ -24,6 +25,7 @@ use nixxa_db::SqliteStore;
 use nixxa_db::memory::MemoryStore;
 use nixxa_knowledge::fake::FakeKnowledge;
 
+use crate::cloud::{CLOUDS, CloudKind, CloudPlace, place_setting};
 use crate::pins::Pins;
 use crate::ports::{ChannelSink, TuiApprovals, UiLink};
 use crate::providers::{Hosted, HostedFactory, KEY_PROVIDERS, KeyProvider, hosting, key_provider};
@@ -152,6 +154,8 @@ pub(crate) struct Models {
     hosted: Arc<HostedFactory>,
     /// The accounts pinned to workspaces (D-105); `None` without a data directory.
     pub(crate) pins: Option<Pins>,
+    /// Where cloud accounts' sessions come from (D-114): the clouds' own tools.
+    cloud: Vec<Arc<dyn CloudSource>>,
 }
 
 /// One row of the accounts screen.
@@ -201,8 +205,13 @@ impl Models {
             .iter()
             .map(|(provider, secret)| EnvKey { provider: ProviderId::new(*provider), secret: secret.clone() })
             .collect();
-        let accounts =
-            KeychainConfig { env_keys, lock_file: crate::paths::accounts_lock(), ..KeychainConfig::default() };
+        let cloud = CloudCli::all();
+        let accounts = KeychainConfig {
+            env_keys,
+            lock_file: crate::paths::accounts_lock(),
+            cloud: cloud.clone(),
+            ..KeychainConfig::default()
+        };
         let credentials = Arc::new(KeychainCredentials::new(accounts));
         let anthropic = AnthropicBrain::new(credentials.clone(), config(settings))
             .map_err(|err| format!("could not set up the Anthropic client: {err}"))?;
@@ -212,6 +221,7 @@ impl Models {
             local: Arc::new(OpenAiCompatBrain::new),
             hosted: Arc::new(Hosted::real),
             pins: crate::paths::pins_file().map(Pins::at),
+            cloud,
         })
     }
 
@@ -267,7 +277,8 @@ impl Models {
             }
         }
         let key_providers = KEY_PROVIDERS.map(|p| p.id);
-        for provider in [ANTHROPIC].iter().chain(&key_providers).chain(&[LOCAL, OPENROUTER]) {
+        let clouds = CLOUDS.map(CloudKind::id);
+        for provider in [ANTHROPIC].iter().chain(&key_providers).chain(&clouds).chain(&[LOCAL, OPENROUTER]) {
             if let Some(account) = accounts.iter().find(|a| a.account.provider.as_str() == *provider && a.is_default) {
                 return Some(account.account.clone());
             }
@@ -426,6 +437,21 @@ impl Models {
                     .map_err(|err| format!("could not set up the OpenRouter client: {err}"))?;
                 Ok(Arc::new(brain))
             }
+            other if CloudKind::of(other).is_some() => {
+                let setting =
+                    |key: String| async move { self.credentials.setting(&key).await.map_err(|err| err.to_string()) };
+                let model = setting(model_setting(account))
+                    .await?
+                    .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
+                let place = setting(place_setting(account)).await?.ok_or_else(|| {
+                    format!("{account} doesn't say where it points (its region, project or endpoint)")
+                })?;
+                let place: CloudPlace = serde_json::from_str(&place)
+                    .map_err(|err| format!("where {account} points can't be read: {err}"))?;
+                let brain = (self.hosted)(self.credentials.clone(), place.hosting(&model))
+                    .map_err(|err| format!("could not set up the {} client: {err}", place.kind().name()))?;
+                Ok(brain.brain())
+            }
             other => {
                 let provider = key_provider(other).ok_or_else(|| format!("Nixxa can't use {other} accounts yet"))?;
                 let setting =
@@ -501,6 +527,42 @@ impl Models {
         };
         saved.await.map_err(|err| format!("Couldn't save the model choice: {err}"))?;
         tracing::info!(account = %account, "account saved");
+        Ok(info)
+    }
+
+    /// A cloud account (D-114): a session from the cloud's tool for the profile, and a short
+    /// request to the model where the account points, through a throwaway in-memory account
+    /// first; then the account is stored (the profile's name, where it points, the model), never
+    /// the session.
+    pub(crate) async fn save_cloud(
+        &self,
+        profile: &str,
+        place: CloudPlace,
+        model: &str,
+    ) -> Result<AccountInfo, String> {
+        let cloud = place.kind();
+        let account = AccountRef::new(cloud.id(), SETUP_LABEL);
+        let credential = Credential::CloudProfile { profile: profile.to_string() };
+        let scratch = Arc::new(KeychainCredentials::in_memory(KeychainConfig {
+            cloud: self.cloud.clone(),
+            ..KeychainConfig::default()
+        }));
+        scratch.add(account.clone(), credential.clone()).await.map_err(|err| err.to_string())?;
+        let brain = (self.hosted)(scratch, place.hosting(model))
+            .map_err(|err| format!("could not set up the {} client: {err}", cloud.name()))?;
+        if let Err(err) = brain.verify(&account).await {
+            tracing::warn!(provider = cloud.id(), reason = kind(&err), "cloud account check failed");
+            return Err(err.to_string());
+        }
+        let info = self.credentials.add(account.clone(), credential).await.map_err(|err| err.to_string())?;
+        let place = serde_json::to_string(&place).map_err(|err| err.to_string())?;
+        let saved = async {
+            self.credentials.set_setting(&place_setting(&account), Some(&place)).await?;
+            self.credentials.set_setting(&model_setting(&account), Some(model)).await?;
+            self.credentials.set_setting(ACTIVE_ACCOUNT, Some(&account.to_string())).await
+        };
+        saved.await.map_err(|err| format!("Couldn't save where the account points: {err}"))?;
+        tracing::info!(account = %account, "cloud account saved");
         Ok(info)
     }
 
@@ -788,7 +850,15 @@ pub(crate) mod tests {
 
     /// Claude and local models answering from recorded responses, with an in-memory keychain.
     pub(crate) fn replaying(replay: &Replay) -> Models {
-        let credentials = Arc::new(KeychainCredentials::in_memory(KeychainConfig::default()));
+        replaying_with_clouds(replay, Vec::new())
+    }
+
+    /// The same, with cloud accounts' sessions from `cloud` (fakes: no cloud tool runs).
+    pub(crate) fn replaying_with_clouds(replay: &Replay, cloud: Vec<Arc<dyn CloudSource>>) -> Models {
+        let credentials = Arc::new(KeychainCredentials::in_memory(KeychainConfig {
+            cloud: cloud.clone(),
+            ..KeychainConfig::default()
+        }));
         let anthropic = AnthropicBrain::replaying(credentials.clone(), AnthropicConfig::default(), replay);
         let local_replay = replay.clone();
         let local: Arc<LocalFactory> =
@@ -799,6 +869,7 @@ pub(crate) mod tests {
             local,
             hosted: crate::providers::replaying(replay),
             pins: None,
+            cloud,
         }
     }
 
@@ -1962,6 +2033,79 @@ pub(crate) mod tests {
         assert_eq!(models.start_account().await, Some(local_account()), "the local default");
         let err = models.brain_for(&local_account()).await.err().unwrap();
         assert_eq!(err, "no model is chosen for local:default yet");
+    }
+
+    /// Stage 9 PR D (D-114, D-115): a cloud account is checked through its cloud's tool (a fake
+    /// gcloud here) and a one-token request, stores only the profile's name and where it points,
+    /// and thinks through its route; its token is fingerprinted, never stored; a tool that says
+    /// no leaves nothing behind.
+    #[tokio::test]
+    async fn stage_nine_a_cloud_account_is_set_up_from_its_profile_and_thinks_through_its_cloud() {
+        use nixxa_accounts::cloud::CloudSource;
+        use nixxa_contracts::{CloudSession, Credentials};
+
+        const TOKEN: &str = "ya29.gcloud-token-never-stored-1f4b";
+        struct Gcloud(Option<&'static str>);
+        #[async_trait::async_trait]
+        impl CloudSource for Gcloud {
+            fn provider(&self) -> ProviderId {
+                ProviderId::new("vertex")
+            }
+            async fn session(&self, profile: &str) -> Result<CloudSession, String> {
+                assert_eq!(profile, "prod", "the profile typed is the one asked for");
+                match self.0 {
+                    Some(why) => Err(why.into()),
+                    None => Ok(CloudSession::Bearer { token: Secret::new(TOKEN), expires_at: None }),
+                }
+            }
+        }
+
+        let replay = Replay::new();
+        replay.push(200, "{}").push_fixture("gemini/fixtures/text.sse");
+        let models = replaying_with_clouds(&replay, vec![Arc::new(Gcloud(None))]);
+        let place = CloudPlace::Vertex { project: "my-project".into(), location: "global".into() };
+        let info = models.save_cloud("prod", place.clone(), "gemini-3.8-flash").await.unwrap();
+        let account = AccountRef::new("vertex", "default");
+        assert_eq!(
+            (info.account.clone(), info.method, info.hint.as_deref()),
+            (account.clone(), nixxa_contracts::AuthMethod::Cloud, Some("prod"))
+        );
+        assert_eq!(models.start_account().await, Some(account.clone()), "the account set up last starts sessions");
+        assert_eq!(replay.request_bodies()[0]["generationConfig"]["maxOutputTokens"], 1, "checked with one token");
+
+        let brain = models.brain_for(&account).await.unwrap();
+        assert_eq!(brain.describe().provider.as_str(), "vertex");
+        let context = nixxa_contracts::Context {
+            session: SessionId::new("s"),
+            account: account.clone(),
+            model: None,
+            instructions: "x".into(),
+            primer: nixxa_contracts::Primer::default(),
+            messages: vec![nixxa_contracts::Message::text(
+                nixxa_contracts::Role::User,
+                "hello",
+                nixxa_contracts::Timestamp(0),
+            )],
+            sandbox_actions: vec![],
+            knowledge_tools: vec![],
+            planning: false,
+            limits: nixxa_contracts::Limits::default(),
+        };
+        use futures::StreamExt;
+        let events: Vec<_> = brain.think(context).await.unwrap().collect().await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        assert!(replay.request_bodies()[1]["contents"].is_array(), "the turn went to Vertex's Gemini");
+
+        // Held while in use, so the scrubber finds it; stored nowhere.
+        assert_eq!(models.credentials.fingerprints().await.unwrap().find(TOKEN).len(), 1);
+        let place_json = models.credentials.setting(&place_setting(&account)).await.unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<CloudPlace>(&place_json).unwrap(), place);
+        assert!(!place_json.contains(TOKEN));
+
+        let models = replaying_with_clouds(&Replay::new(), vec![Arc::new(Gcloud(Some("run `gcloud auth login`")))]);
+        let err = models.save_cloud("prod", place, "gemini-3.8-flash").await.unwrap_err();
+        assert!(err.contains("gcloud auth login"), "{err}");
+        assert!(models.credentials.list(None).await.unwrap().is_empty(), "nothing is saved");
     }
 
     /// Stage 9 exit criterion (#13): a local model runs with its profile's real context size,

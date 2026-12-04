@@ -35,9 +35,12 @@ Replace one, and the rest never notice.
 > finishes, the agent is told, and if it was waiting it carries on by itself; if you're away, a
 > desktop notification and the bell say so.
 >
-> **Stage 9 — Accounts, providers and local-model profiles: in progress.** Many accounts per
-> provider, more providers (Gemini first), switching accounts in a session, per-account cost and
-> local-model profiles arrive over four pull requests.
+> **Stage 9 — Accounts, providers and local-model profiles: done.** Many accounts per provider,
+> Gemini, OpenAI, Mistral, Groq and any OpenAI-compatible server, switching accounts in a
+> session, per-account cost, local-model profiles, and cloud accounts (Amazon Bedrock, Google
+> Vertex AI, Azure / Microsoft Foundry) through your own `aws`, `gcloud` or `az` sign-in. The
+> cloud routes haven't been run against the real clouds yet: issues #37, #38 and #39 ask for
+> it. Next: Stage 10, code intelligence.
 >
 > **Stage 8 — Plan mode and the verify loop: done.** `shift-tab` now cycles Ask → **Plan**
 > → Auto. In Plan the agent only reads, then proposes the whole change as one **plan**: each edit
@@ -120,7 +123,7 @@ goes through one place, and you can keep several accounts per provider (e.g. *wo
 | Kind | Examples | How you add it |
 |---|---|---|
 | API key | Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, Context7, any OpenAI-compatible endpoint | paste the key (masked), Nixxa validates it with a cheap test call |
-| Cloud account | Anthropic or other models via AWS Bedrock, Google Vertex AI, Azure / Microsoft Foundry | use the cloud's own credentials/profile |
+| Cloud account | Claude on Amazon Bedrock; Gemini or Claude on Google Vertex AI; OpenAI models or Claude on Azure / Microsoft Foundry | name your AWS profile, gcloud configuration or Entra tenant; Nixxa asks the cloud's own CLI (`aws`, `gcloud`, `az`) for short-lived credentials and never stores them |
 | Sign-in (OAuth) | Providers that officially allow third-party apps to sign in | browser or device-code login, tokens refreshed automatically |
 | Local | Ollama, LM Studio, llama.cpp server | base URL, no secret |
 | Environment | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | picked up automatically as a read-only account |
@@ -164,7 +167,7 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 6 | Working in the sandbox | **Network allowlist** through a logging host-side proxy (crates.io, npm, PyPI…, or open), the **`ctrl+t` terminal**, background jobs and notifications | **done** |
 | 7 | Safe edits | **Patch** action and **undo** (checkpoints), **secret redaction**, the **`AGENTS.md`** project policy | **done** |
 | 8 | Plan mode & verify loop | Approve a whole **plan** (dry run) instead of each step; the **test/lint loop** within a budget | **in review** |
-| 9 | Accounts & providers | All major providers, multiple accounts per provider, cloud accounts, sign-in where permitted, account switcher, per-account usage, **local-model profiles** | **in progress** |
+| 9 | Accounts & providers | All major providers, multiple accounts per provider, cloud accounts, sign-in where permitted, account switcher, per-account usage, **local-model profiles** | done |
 | 10 | Code intelligence | **LSP diagnostics**, a **repo map**, **CodeGraph** + **Context7** | planned |
 | 11 | Knowledge — personal | MCP client, **Obsidian vault** + **claude-mem**, cross-OS discovery, session write-back | planned |
 | 12 | Extensibility | User-added **MCP servers**, **skills**, **slash commands** | planned |
