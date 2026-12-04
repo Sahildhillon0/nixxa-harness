@@ -26,6 +26,7 @@ use crate::network::{self, Mode, NetworkPanel, PanelKey};
 use crate::notify::{Alert, Channels, Finished, Notifications};
 use crate::place::{Place, PlacePicker};
 use crate::policy_view::{Pending, PolicyKey, PolicyView};
+use crate::profile_view::{ProfileKey, ProfileView};
 use crate::sessions::{ListKey, SessionList};
 use crate::setup::Setup;
 use crate::terminal::{self, PaneKey, TerminalPane};
@@ -237,6 +238,13 @@ pub(crate) enum Effect {
         label: String,
     },
     RemoveAccount(AccountRef),
+    /// Read a local account's model profile and what its server says, for the profile screen.
+    LoadProfile(AccountRef),
+    /// Save a local account's model profile.
+    SaveProfile {
+        account: AccountRef,
+        profile: nixxa_brain::Profile,
+    },
     /// Read the stored sessions for the session list.
     ListSessions,
     /// Search stored transcripts for the session list.
@@ -322,6 +330,8 @@ pub(crate) struct App {
     pub(crate) sessions: Option<SessionList>,
     /// The accounts screen (`ctrl-a`, D-106).
     pub(crate) accounts: Option<AccountsView>,
+    /// A local account's model profile, over the accounts screen (#13, D-110).
+    pub(crate) profile: Option<ProfileView>,
     /// The network settings (`ctrl+n`) and the recent requests.
     pub(crate) network: NetworkPanel,
     /// The policy in force and where each rule came from (`ctrl+p`, #5).
@@ -387,6 +397,7 @@ impl App {
             root: PathBuf::new(),
             sessions: None,
             accounts: None,
+            profile: None,
             network: NetworkPanel::default(),
             policy: PolicyView::default(),
             terminal: TerminalPane::default(),
@@ -823,7 +834,8 @@ impl App {
                 Some(cost) => self.cost_micro_usd += cost,
                 None => self.cost_unknown = true,
             },
-            Event::UsageUnknown { .. } => self.cost_unknown = true,
+            // A model on the user's own server costs nothing, even for a step cut short (D-112).
+            Event::UsageUnknown { account } => self.cost_unknown |= account.provider.as_str() != crate::wiring::LOCAL,
             Event::Error { turn, message } => {
                 // A turn that failed (or was refused) leaves no half-written answer behind.
                 if turn.is_some() {
@@ -1061,6 +1073,9 @@ impl App {
         if self.sessions.is_some() {
             return self.sessions_key(key);
         }
+        if self.profile.is_some() {
+            return self.profile_key(key);
+        }
         if self.accounts.is_some() {
             return self.accounts_key(key);
         }
@@ -1169,8 +1184,60 @@ impl App {
             AccountsKey::Pin(account) => Effect::PinAccount(account),
             AccountsKey::Rename { account, label } => Effect::RenameAccount { account, label },
             AccountsKey::Remove(account) => Effect::RemoveAccount(account),
+            AccountsKey::EditProfile(account) => Effect::LoadProfile(account),
         };
         vec![effect]
+    }
+
+    fn profile_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(view) = self.profile.as_mut() else { return Vec::new() };
+        match view.key(key) {
+            ProfileKey::Nothing => Vec::new(),
+            ProfileKey::Close => {
+                self.profile = None;
+                Vec::new()
+            }
+            ProfileKey::Save(account, profile) => vec![Effect::SaveProfile { account, profile }],
+        }
+    }
+
+    /// A local account's profile arrived for the profile screen, or why not.
+    pub(crate) fn profile_loaded(&mut self, result: Result<crate::wiring::ProfileData, String>) {
+        match result {
+            Ok(data) => self.profile = Some(ProfileView::new(data)),
+            Err(why) => {
+                if let Some(view) = self.accounts.as_mut() {
+                    view.message = Some((why, false));
+                }
+            }
+        }
+    }
+
+    /// A profile was saved, or why not. The session using it thinks with it from the next turn:
+    /// its brain is made again (a switch to the same account, D-104).
+    pub(crate) fn profile_saved(&mut self, result: Result<AccountRef, String>) -> Vec<Effect> {
+        match result {
+            Ok(account) => {
+                self.profile = None;
+                let in_use = self.account.as_ref() == Some(&account);
+                let said = if in_use {
+                    format!("Saved the profile of {account}; the session uses it from the next turn.")
+                } else {
+                    format!("Saved the profile of {account}.")
+                };
+                let mut effects = self.accounts_changed(Ok(said));
+                if in_use {
+                    effects.push(Effect::SwitchAccount(account));
+                }
+                effects
+            }
+            Err(why) => {
+                if let Some(view) = self.profile.as_mut() {
+                    view.message = Some((why, false));
+                }
+                Vec::new()
+            }
+        }
     }
 
     /// The accounts arrived for the accounts screen, or why not.
@@ -1824,6 +1891,66 @@ pub(crate) mod tests {
         app.apply(Event::AccountChanged { account: work.clone(), model: "m".into() });
         let view = app.accounts.as_ref().unwrap();
         assert_eq!((view.in_use.clone(), view.pending.clone()), (Some(work), None));
+    }
+
+    fn profile_data(account: &AccountRef) -> crate::wiring::ProfileData {
+        crate::wiring::ProfileData {
+            account: account.clone(),
+            model: "openai/gpt-oss-20b".into(),
+            profile: nixxa_brain::Profile::default(),
+            preset: nixxa_brain::preset("openai/gpt-oss-20b"),
+            context: Ok(nixxa_brain::ServerContext::Loaded(8_192)),
+        }
+    }
+
+    #[test]
+    fn e_opens_a_local_models_profile_and_saving_the_one_in_use_remakes_its_brain() {
+        let local = AccountRef::new("local", "default");
+        let mut app = App::new(true);
+        app.setup_available = true;
+        app.account = Some(local.clone());
+        app.handle_key(ctrl('a'));
+        let row = |account: &AccountRef| crate::wiring::AccountRow {
+            info: AccountInfo { account: account.clone(), method: AuthMethod::Local, is_default: false, hint: None },
+            model: Some("openai/gpt-oss-20b".into()),
+            usage: None,
+            default: false,
+            pinned_here: false,
+            env: false,
+        };
+        let hosted = AccountRef::new("openai", "default");
+        app.accounts_listed(Ok(crate::wiring::Overview {
+            rows: vec![row(&local), row(&hosted)],
+            gone: vec![],
+            problems: vec![],
+        }));
+        assert_eq!(app.handle_key(key(KeyCode::Char('e'))), vec![Effect::LoadProfile(local.clone())]);
+        app.profile_loaded(Ok(profile_data(&local)));
+        assert!(app.profile.is_some());
+        app.handle_key(key(KeyCode::Char('p')));
+        let effects = app.handle_key(key(KeyCode::Char('s')));
+        let [Effect::SaveProfile { account, profile }] = effects.as_slice() else { panic!("{effects:?}") };
+        assert_eq!((account, profile.reasoning_effort.as_deref()), (&local, Some("medium")));
+        let effects = app.profile_saved(Ok(local.clone()));
+        assert!(app.profile.is_none());
+        assert_eq!(
+            effects,
+            vec![Effect::ListAccounts, Effect::SwitchAccount(local.clone())],
+            "the session's brain is remade"
+        );
+        // Not for a hosted account.
+        app.handle_key(key(KeyCode::Down));
+        assert!(app.handle_key(key(KeyCode::Char('e'))).is_empty());
+        assert!(app.accounts.as_ref().unwrap().message.as_ref().is_some_and(|(m, _)| m.contains("Only local models")));
+    }
+
+    #[test]
+    fn a_local_step_cut_short_still_costs_nothing() {
+        let mut app = App::new(true);
+        app.apply(Event::UsageUnknown { account: AccountRef::new("local", "default") });
+        assert!(!app.cost_unknown);
+        app.apply(Event::UsageUnknown { account: AccountRef::new("openai", "default") });
+        assert!(app.cost_unknown);
     }
 
     #[test]

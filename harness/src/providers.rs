@@ -55,11 +55,11 @@ pub(crate) fn hosting(provider: KeyProvider, model: &str, url: Option<&str>) -> 
     Ok(match provider.id {
         "gemini" => Hosting::Gemini(GeminiConfig::new(model)),
         "openai" => Hosting::OpenAi(OpenAiConfig::new(model)),
-        "mistral" => Hosting::Compat(OpenAiCompatConfig::mistral(model)),
-        "groq" => Hosting::Compat(OpenAiCompatConfig::groq(model)),
+        "mistral" => Hosting::Compat(Box::new(OpenAiCompatConfig::mistral(model))),
+        "groq" => Hosting::Compat(Box::new(OpenAiCompatConfig::groq(model))),
         "custom" => {
             let url = url.ok_or("no URL is saved for this server")?;
-            Hosting::Compat(OpenAiCompatConfig::custom(url, model))
+            Hosting::Compat(Box::new(OpenAiCompatConfig::custom(url, model)))
         }
         other => return Err(format!("Nixxa can't use {other} accounts yet")),
     })
@@ -70,14 +70,15 @@ pub(crate) fn hosting(provider: KeyProvider, model: &str, url: Option<&str>) -> 
 pub(crate) enum Hosting {
     Gemini(GeminiConfig),
     OpenAi(OpenAiConfig),
-    Compat(OpenAiCompatConfig),
+    /// Boxed: the profile makes it far larger than the others.
+    Compat(Box<OpenAiCompatConfig>),
 }
 
 /// A brain for a key provider, with what setup needs from it besides thinking.
 pub(crate) enum Hosted {
     Gemini(GeminiBrain),
     OpenAi(OpenAiBrain),
-    Compat(OpenAiCompatBrain),
+    Compat(Box<OpenAiCompatBrain>),
 }
 
 impl Hosted {
@@ -86,7 +87,7 @@ impl Hosted {
         Ok(match hosting {
             Hosting::Gemini(config) => Self::Gemini(GeminiBrain::new(credentials, config)?),
             Hosting::OpenAi(config) => Self::OpenAi(OpenAiBrain::new(credentials, config)?),
-            Hosting::Compat(config) => Self::Compat(OpenAiCompatBrain::new(credentials, config)?),
+            Hosting::Compat(config) => Self::Compat(Box::new(OpenAiCompatBrain::new(credentials, *config)?)),
         })
     }
 
@@ -94,7 +95,7 @@ impl Hosted {
         match self {
             Self::Gemini(brain) => Arc::new(brain),
             Self::OpenAi(brain) => Arc::new(brain),
-            Self::Compat(brain) => Arc::new(brain),
+            Self::Compat(brain) => Arc::new(*brain),
         }
     }
 
@@ -125,7 +126,9 @@ pub(crate) fn replaying(replay: &nixxa_brain::Replay) -> Arc<HostedFactory> {
         Ok(match hosting {
             Hosting::Gemini(config) => Hosted::Gemini(GeminiBrain::replaying(credentials, config, &replay)),
             Hosting::OpenAi(config) => Hosted::OpenAi(OpenAiBrain::replaying(credentials, config, &replay)),
-            Hosting::Compat(config) => Hosted::Compat(OpenAiCompatBrain::replaying(credentials, config, &replay)),
+            Hosting::Compat(config) => {
+                Hosted::Compat(Box::new(OpenAiCompatBrain::replaying(credentials, *config, &replay)))
+            }
         })
     })
 }

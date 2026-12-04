@@ -490,3 +490,52 @@ async fn the_encrypted_files_accounts_move_into_a_keychain_that_came_back() {
     let defaults = now.list(None).await.unwrap().into_iter().filter(|a| a.is_default).count();
     assert_eq!(defaults, 1, "still one default for the provider");
 }
+
+#[test]
+fn a_write_the_keychain_doesnt_keep_is_tried_again_and_never_lost_silently() {
+    use std::cell::{Cell, RefCell};
+
+    use crate::keychain::store::{StoreError, write_verified};
+    // Every third write stores nothing, as gnome-keyring did (D-113).
+    let stored = RefCell::new(String::new());
+    let writes = Cell::new(0);
+    let write = || {
+        writes.set(writes.get() + 1);
+        *stored.borrow_mut() = if writes.get() % 3 == 1 { String::new() } else { "value".into() };
+        Ok(())
+    };
+    assert_eq!(write_verified(write, || Ok(Some(stored.borrow().clone())), "value"), Ok(()));
+    assert_eq!(*stored.borrow(), "value");
+    assert_eq!(writes.get(), 2, "the lost write was done again");
+
+    // A keychain that never keeps it: an error, after a few tries.
+    let tries = Cell::new(0);
+    let never = write_verified(
+        || {
+            tries.set(tries.get() + 1);
+            Ok(())
+        },
+        || Ok(Some(String::new())),
+        "value",
+    );
+    assert!(matches!(&never, Err(StoreError(why, _)) if why.contains("didn't keep")), "{never:?}");
+    assert_eq!(tries.get(), 8);
+}
+
+/// Against the real keychain, by hand: many writes in a row, each one kept (D-113).
+#[test]
+#[ignore = "touches the real OS keychain; run by hand"]
+fn the_real_keychain_keeps_every_write() {
+    use crate::keychain::store::{OsKeychain, SecretStore};
+    let (store, name) = (OsKeychain, "nixxa-test/write-check");
+    let mut lost = 0;
+    for i in 0..40 {
+        let value = format!(r#"{{"n":{i},"a":"{{\"b\":1}}"}}"#);
+        store.set(name, &value).unwrap();
+        if store.get(name).unwrap().as_deref() != Some(value.as_str()) {
+            lost += 1;
+        }
+    }
+    store.delete(name).unwrap();
+    assert_eq!(lost, 0, "of 40 writes");
+}

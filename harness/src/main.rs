@@ -20,6 +20,7 @@ mod plan_view;
 mod policy;
 mod policy_view;
 mod ports;
+mod profile_view;
 mod providers;
 mod safe;
 mod sessions;

@@ -8,10 +8,11 @@
 
 use std::collections::BTreeMap;
 
-use nixxa_contracts::{BrainError, BrainEvent, Intent, Usage};
+use nixxa_contracts::{Action, ActionId, ActionRequest, BrainError, BrainEvent, Intent, Usage};
 use serde_json::{Value, json};
 
 use super::errors;
+use super::prompted::Ending;
 use super::quirks::{self, Prices};
 use crate::providers::common::tools::{self, ToolMap};
 
@@ -37,6 +38,8 @@ pub(crate) struct Decoder {
     finish_reason: Option<String>,
     usage: Option<(u64, u64)>,
     finished: bool,
+    /// Tools are prompted (D-111): a call is the JSON block that ends the answer.
+    prompted: bool,
 }
 
 /// What one event produced.
@@ -64,7 +67,13 @@ impl Decoder {
             finish_reason: None,
             usage: None,
             finished: false,
+            prompted: false,
         }
+    }
+
+    /// Reads a call from the end of the answer, for a model whose tools are prompted.
+    pub(crate) fn prompted(self, prompted: bool) -> Self {
+        Self { prompted, ..self }
     }
 
     pub(crate) fn finished(&self) -> bool {
@@ -165,11 +174,51 @@ impl Decoder {
             items.push(Err(BrainError::Provider("the server filtered the model's answer".into())));
             return items;
         }
-        let text = std::mem::take(&mut self.text);
+        let mut text = std::mem::take(&mut self.text);
+        let truncated = reason == "length";
+        // A prompted call ends the answer as a JSON block (D-111); the text before it is said.
+        if self.prompted && !truncated && self.calls.is_empty() {
+            match super::prompted::parse(&text) {
+                Some(Ending::Call(before, tool, arguments)) => {
+                    text = before;
+                    let call = Call { id: prompted_id(), name: tool, arguments: arguments.to_string() };
+                    self.calls.insert(0, call);
+                }
+                Some(Ending::Broken(before, tool, why)) => {
+                    // A call the model meant but wrote wrong goes back to it to write again,
+                    // like a native call that can't run (D-107), never ending the turn as "done".
+                    if !before.trim().is_empty() {
+                        items.push(Ok(BrainEvent::Intent { intent: Intent::Say { text: before } }));
+                    }
+                    let tool = tool.filter(|name| tools::valid_name(name)).unwrap_or_else(|| "invalid_call".into());
+                    let why = format!(
+                        "your tool call couldn't be read: {why}. Write it again as one fenced JSON block, \
+                         {{\"tool\": \"<name>\", \"arguments\": {{ ... }}}}, ending your answer"
+                    );
+                    let action = Action::Unavailable { tool, input: json!({}), why };
+                    let request = ActionRequest { id: ActionId::new(prompted_id()), action, reason: None };
+                    items.push(Ok(BrainEvent::Intent { intent: Intent::Act { request } }));
+                    items.extend(self.usage());
+                    return items;
+                }
+                None => {}
+            }
+            // Nothing said and nothing called: a model with a tool-call format of its own wrote
+            // its call there, and the server, with no tools declared, dropped it. Not "done".
+            if self.calls.is_empty() && text.trim().is_empty() {
+                items.extend(self.usage());
+                items.push(Err(BrainError::Provider(
+                    "the model ended its answer with no text and no JSON tool call. A model with a \
+                     tool-call format of its own (gpt-oss, for one) loses its calls when its tools are \
+                     prompted: set Tool calls to native in its profile (ctrl-a, then e)"
+                        .into(),
+                )));
+                return items;
+            }
+        }
         if !text.trim().is_empty() {
             items.push(Ok(BrainEvent::Intent { intent: Intent::Say { text } }));
         }
-        let truncated = reason == "length";
         let mut acted = false;
         if !truncated {
             for (index, call) in std::mem::take(&mut self.calls) {
@@ -209,6 +258,14 @@ impl Decoder {
         items.extend(self.usage());
         items
     }
+}
+
+/// An id for a prompted call, unique in the session: the model gives none.
+fn prompted_id() -> String {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    format!("prompted-{stamp:x}-{n}")
 }
 
 fn malformed(why: &str) -> BrainError {

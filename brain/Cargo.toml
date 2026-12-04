@@ -20,9 +20,10 @@ bytes = { workspace = true }
 futures = { workspace = true }
 nixxa-contracts = { workspace = true }
 reqwest = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 nixxa-contracts = { workspace = true, features = ["conformance"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

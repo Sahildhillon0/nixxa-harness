@@ -116,6 +116,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     draw_setup(frame, app, theme, body);
     draw_sessions(frame, app, theme, body);
     draw_accounts(frame, app, theme, body);
+    draw_profile(frame, app, theme, body);
     draw_network(frame, app, theme, body);
     draw_policy(frame, app, theme, body);
     draw_undo(frame, app, theme, body);
@@ -602,12 +603,19 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
         keys
     } else if app.sessions.is_some() {
         "type to search · ↑/↓ choose · enter resume · ctrl-u clear · esc close".to_string()
+    } else if let Some(view) = &app.profile {
+        if view.editing.is_some() {
+            "type the value (empty: server default) · enter keep · ctrl-u clear · esc cancel".to_string()
+        } else {
+            let unsaved = if view.changed() { " (unsaved changes)" } else { "" };
+            format!("↑/↓ choose · enter change · d server default · p preset · s save · esc back{unsaved}")
+        }
     } else if let Some(view) = &app.accounts {
         match view.mode {
             crate::accounts_view::Mode::Renaming(_) => "type the new name · enter rename · ctrl-u clear · esc cancel",
             crate::accounts_view::Mode::ConfirmRemove => "y remove it · any other key keeps it",
             crate::accounts_view::Mode::List => {
-                "↑/↓ choose · enter use in this session · d default · p pin here · r rename · x remove · a add · esc close"
+                "↑/↓ choose · enter use in this session · d default · p pin here · e profile (local) · r rename · x remove · a add · esc close"
             }
         }
         .to_string()
@@ -1131,7 +1139,9 @@ fn method_words(method: AuthMethod) -> &'static str {
 pub(crate) fn usage_words(usage: Option<&AccountUsage>) -> String {
     let Some(usage) = usage.filter(|u| u.steps + u.unknown_steps > 0) else { return "nothing used yet".into() };
     let tokens = |n: u64| if n >= 1_000 { format!("{:.1}k", n as f64 / 1_000.0) } else { n.to_string() };
-    let unknown = usage.unpriced_steps + usage.unknown_steps > 0;
+    // A model on the user's own server costs nothing, even for a step cut short (D-112).
+    let unknown =
+        usage.account.provider.as_str() != crate::wiring::LOCAL && usage.unpriced_steps + usage.unknown_steps > 0;
     let dollars = dollars(usage.cost_micro_usd);
     let mut words = format!(
         "{dollars}{} · {} step{} · {} in / {} out",
@@ -1244,6 +1254,97 @@ fn draw_accounts(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     let block = Block::bordered().title(" Accounts ").border_style(theme.accent());
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(shown).block(block), area);
+}
+
+/// A local model's profile (#13, D-110), over the accounts screen. The model's name and the
+/// server's words are untrusted: every one goes through `safe::line`.
+fn draw_profile(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
+    use crate::profile_view::FIELDS;
+    use nixxa_brain::ServerContext;
+    let Some(view) = app.profile.as_ref() else { return };
+    let width = over.width.min(110);
+    let inner = usize::from(width.saturating_sub(2));
+    let data = &view.data;
+    let mut lines = vec![Line::from(vec![
+        Span::styled(safe::line(&data.account.to_string()), theme.accent()),
+        Span::styled(format!(" · {}", truncate(&safe::line(&data.model), inner.saturating_sub(30))), theme.dim()),
+    ])];
+    let cap = view.draft.context_window;
+    let (context, tone) = match &data.context {
+        Ok(ServerContext::Loaded(n)) => (
+            format!(
+                "The server has it loaded with {n} tokens of context; Nixxa keeps each request inside {}.",
+                cap.map_or(*n, |cap| cap.min(*n))
+            ),
+            theme.ok(),
+        ),
+        Ok(ServerContext::NotLoaded { max }) => (
+            format!(
+                "Not loaded yet{}: {}",
+                max.map(|m| format!(" (the model takes up to {m} tokens)")).unwrap_or_default(),
+                match cap {
+                    Some(cap) => format!("{cap} tokens are assumed (the context window below) until it is."),
+                    None => "load it, or set the context window below to what the server loads it at; until \
+                             then Nixxa can't size a request for it."
+                        .to_string(),
+                }
+            ),
+            theme.pending(),
+        ),
+        Ok(ServerContext::Unknown) => (
+            format!(
+                "The server doesn't say what context it loads with: {} tokens are assumed (the context window below).",
+                cap.unwrap_or(32_768)
+            ),
+            theme.pending(),
+        ),
+        Err(why) => (format!("✗ couldn't ask the server: {why}"), theme.bad()),
+    };
+    lines.push(Line::styled(truncate(&safe::line(&context), inner), tone));
+    lines.push(Line::styled(
+        match &data.preset {
+            Some((name, _)) => format!("Preset for this model: {name} (p fills it in)."),
+            None => "No preset for this model: unset settings are the server's and the model's own.".to_string(),
+        },
+        theme.dim(),
+    ));
+    lines.push(Line::default());
+    for (i, field) in FIELDS.iter().enumerate() {
+        let chosen = i == view.selected;
+        let style = if chosen { theme.accent().add_modifier(Modifier::BOLD) } else { Style::new() };
+        let edited = field.value(&view.draft) != field.value(&data.profile);
+        let value = truncate(&safe::line(&field.value(&view.draft)), inner.saturating_sub(42));
+        lines.push(Line::from(vec![
+            Span::styled(if chosen { "› " } else { "  " }, style),
+            Span::styled(format!("{:<36}", field.label()), style),
+            Span::styled(value, if edited { theme.pending() } else { theme.dim() }),
+            Span::styled(if edited { " •" } else { "" }, theme.pending()),
+        ]));
+    }
+    if view.draft.tool_mode == nixxa_brain::ToolMode::Prompted {
+        lines.push(Line::default());
+        lines.push(Line::styled(
+            "Prompted tool calls: for models without tool calling. The tools are described in the instructions and \
+             the model answers with a JSON block.",
+            theme.dim(),
+        ));
+    }
+    if let Some(text) = &view.editing {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![
+            Span::styled(format!("{}: ", view.field().label()), theme.dim()),
+            Span::styled(format!("{}▌", safe::line(text)), theme.accent()),
+        ]));
+    }
+    if let Some((message, ok)) = &view.message {
+        lines.push(Line::default());
+        lines.push(Line::styled(truncate(&safe::line(message), inner), if *ok { theme.ok() } else { theme.bad() }));
+    }
+    let height = (u16::try_from(lines.len()).unwrap_or(u16::MAX) + 2).min(over.height);
+    let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height };
+    let block = Block::bordered().title(" Model profile ").border_style(theme.accent());
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
 }
 
 /// The undo view (`/undo`, `ctrl+z`), over the panes: which checkpoint, what going back to it
@@ -2447,6 +2548,50 @@ pub(crate) mod tests {
         assert_eq!(dollars(1_230_000), "$1.23");
         let theme = Theme { color: false };
         assert_eq!(cost(9_000, true, theme).0, "<$0.01+?");
+    }
+
+    #[test]
+    fn the_profile_screen_says_what_the_server_loaded_and_marks_unsaved_changes() {
+        use crossterm::event::KeyCode;
+        use nixxa_contracts::AccountRef;
+        let mut app = started();
+        let data = |context| crate::wiring::ProfileData {
+            account: AccountRef::new("local", "default"),
+            model: "evil\x1b[2Jmodel".into(),
+            profile: nixxa_brain::Profile::default(),
+            preset: None,
+            context,
+        };
+        app.profile = Some(crate::profile_view::ProfileView::new(data(Ok(nixxa_brain::ServerContext::Loaded(8_192)))));
+        let shown = screen(&mut app, 140, 30);
+        assert!(shown.contains("loaded with 8192 tokens of context; Nixxa keeps each request inside 8192"), "{shown}");
+        assert!(
+            shown.contains("No preset for this model") && shown.contains("Reasoning effort") && !shown.contains('\x1b'),
+            "{shown}"
+        );
+        app.handle_key(crate::app::tests::key(KeyCode::Enter));
+        for c in "4096".chars() {
+            app.handle_key(crate::app::tests::key(KeyCode::Char(c)));
+        }
+        app.handle_key(crate::app::tests::key(KeyCode::Enter));
+        let shown = screen(&mut app, 140, 30);
+        assert!(
+            shown.contains("inside 4096") && shown.contains("4096 •") && shown.contains("(unsaved changes)"),
+            "{shown}"
+        );
+        let not_loaded = nixxa_brain::ServerContext::NotLoaded { max: Some(131_072) };
+        app.profile = Some(crate::profile_view::ProfileView::new(data(Ok(not_loaded))));
+        assert!(screen(&mut app, 140, 30).contains("Not loaded yet"));
+        app.profile = Some(crate::profile_view::ProfileView::new(data(Err("refused".into()))));
+        assert!(screen(&mut app, 140, 30).contains("✗ couldn't ask the server: refused"));
+    }
+
+    #[test]
+    fn a_local_accounts_usage_is_never_a_floor() {
+        let mut used = AccountUsage::new(nixxa_contracts::AccountRef::new("local", "default"));
+        used.add(Some(&nixxa_contracts::Usage { input_tokens: 10, output_tokens: 1, cost_micro_usd: Some(0) }));
+        used.add(None);
+        assert!(!usage_words(Some(&used)).contains("+?"), "{}", usage_words(Some(&used)));
     }
 
     #[test]

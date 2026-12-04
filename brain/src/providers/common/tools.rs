@@ -440,7 +440,7 @@ pub(crate) fn to_intent(map: &ToolMap, name: &str, id: String, input: Value) -> 
 }
 
 /// Whether `name` is a tool name every provider takes back in the history.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')

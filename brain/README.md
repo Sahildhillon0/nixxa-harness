@@ -79,6 +79,19 @@ OpenAI-compatible providers.
   configured model is offered and lists what is.
 - **Defaults:** a 32k context window, 4k output, and a 15-minute read timeout (local models can
   take minutes before the first token on a CPU).
+- **Local models (`OpenAiCompatConfig::local(model, profile)`, `profile.rs`):**
+  - the context: before each step, the server's own API says what it loaded (LM Studio
+    `/api/v0/models/{id}`, Ollama `/api/ps`, llama.cpp `/props`; `ServerContext`), 5 seconds
+    each, the one that answered first next time; not loaded is the profile's window or an error
+    saying so, not said is the profile's or the default; the answer gets at most half (D-109);
+    `context_size` lets the harness show it;
+  - the `Profile`: output limit, temperature, top-p, reasoning effort, parallel tool calls, extra
+    instructions and the timeout go into the request only when set; `preset(model)` for gpt-oss,
+    Qwen and Llama (D-110);
+  - prompted tool calls (`prompted.rs`, D-111): tools described in the system prompt, the call
+    read from a JSON block ending the answer (fences only at a line's start), the history sent
+    back as plain text; a block naming a tool that can't be read goes back to the model as a
+    refused call; an answer with neither text nor a call is an error, not "done".
 - **Live check:** run by hand with a server running:
   `NIXXA_LOCAL_MODEL=… cargo test -p nixxa-brain -- --ignored live_local_tool_loop`.
 

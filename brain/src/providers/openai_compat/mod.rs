@@ -8,6 +8,8 @@
 //! (`http://localhost:11434/v1`: streaming, tools and `stream_options.include_usage`).
 
 pub(crate) mod errors;
+mod profile;
+mod prompted;
 mod quirks;
 mod request;
 mod stream;
@@ -18,6 +20,7 @@ mod tests;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,7 +36,7 @@ use nixxa_contracts::{
 use self::stream::Decoder;
 use crate::providers::common::sse::SseParser;
 use crate::providers::common::transport::{Http, Method, Request, Response, Transport, header, is_loopback};
-use crate::providers::common::{history, scrub, tools, trim};
+use crate::providers::common::{history, percent_encode, scrub, tools, trim};
 
 /// Local models can take minutes to read a long prompt before the first token on a CPU.
 const READ_TIMEOUT: Duration = Duration::from_secs(900);
@@ -63,8 +66,14 @@ pub struct OpenAiCompatConfig {
     pub key_check: Option<String>,
     /// How this provider differs from plain Chat Completions (D-101).
     pub quirks: Quirks,
+    /// How the model is run (local servers, #13, D-110); the default changes nothing.
+    pub profile: Profile,
+    /// Ask the server, before each step, what context the model is loaded with, and trim to it
+    /// (local servers, D-109).
+    pub read_context: bool,
 }
 
+pub use self::profile::{EFFORTS, MAX_EXTRA_INSTRUCTIONS, Profile, ServerContext, ToolMode, preset};
 pub use self::quirks::{Prices, Quirks};
 
 /// Mistral's API.
@@ -90,6 +99,20 @@ impl OpenAiCompatConfig {
             reports_cost: false,
             key_check: None,
             quirks: Quirks::default(),
+            profile: Profile::default(),
+            read_context: false,
+        }
+    }
+
+    /// A model on the user's own server (LM Studio, Ollama, llama.cpp…), run as `profile` says,
+    /// trimmed to the context the server has it loaded with (D-109, D-110).
+    pub fn local(model: impl Into<String>, profile: Profile) -> Self {
+        let defaults = Self::new("local", model);
+        Self {
+            max_output_tokens: profile.max_output_tokens.unwrap_or(defaults.max_output_tokens),
+            profile,
+            read_context: true,
+            ..defaults
         }
     }
 
@@ -168,6 +191,25 @@ pub struct OpenAiCompatBrain {
     credentials: Arc<dyn Credentials>,
     config: OpenAiCompatConfig,
     transport: Arc<dyn Transport>,
+    /// Which server's API last said the context (1 + its place in [`Server::ALL`]), asked first
+    /// next time; 0 until one has.
+    answered: AtomicUsize,
+}
+
+/// How long a question about the context may take: a server that hangs on a path it doesn't
+/// know must not hold up the step for the profile's read timeout.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The servers whose own APIs say what context a model is loaded with.
+#[derive(Clone, Copy)]
+enum Server {
+    LmStudio,
+    Ollama,
+    LlamaCpp,
+}
+
+impl Server {
+    const ALL: [Self; 3] = [Self::LmStudio, Self::Ollama, Self::LlamaCpp];
 }
 
 impl fmt::Debug for OpenAiCompatBrain {
@@ -179,7 +221,8 @@ impl fmt::Debug for OpenAiCompatBrain {
 impl OpenAiCompatBrain {
     /// A brain that talks to the network.
     pub fn new(credentials: Arc<dyn Credentials>, config: OpenAiCompatConfig) -> Result<Self, BrainError> {
-        let transport = Http::with_read_timeout(READ_TIMEOUT).map_err(BrainError::Other)?;
+        let timeout = config.profile.timeout_secs.map_or(READ_TIMEOUT, Duration::from_secs);
+        let transport = Http::with_read_timeout(timeout).map_err(BrainError::Other)?;
         Ok(Self::with_transport(credentials, config, Arc::new(transport)))
     }
 
@@ -188,7 +231,7 @@ impl OpenAiCompatBrain {
         config: OpenAiCompatConfig,
         transport: Arc<dyn Transport>,
     ) -> Self {
-        Self { credentials, config, transport }
+        Self { credentials, config, transport, answered: AtomicUsize::new(0) }
     }
 
     /// The models the account's server offers.
@@ -288,22 +331,85 @@ impl OpenAiCompatBrain {
         })
     }
 
-    /// The request body for a context.
-    fn body(&self, context: &Context, model: &str) -> Result<(Value, tools::ToolMap), BrainError> {
+    /// What context the account's server has `model` loaded with (LM Studio, Ollama or
+    /// llama.cpp); [`ServerContext::Unknown`] when it doesn't say (D-109).
+    pub async fn context_size(&self, account: &AccountRef, model: &str) -> Result<ServerContext, BrainError> {
+        let endpoint = self.endpoint(account).await?;
+        Ok(self.server_context(&endpoint, model).await)
+    }
+
+    async fn server_context(&self, endpoint: &Endpoint, model: &str) -> ServerContext {
+        // The servers' own APIs sit beside `/v1`.
+        let root = endpoint.base_url.strip_suffix("/v1").unwrap_or(&endpoint.base_url).to_string();
+        let at = Endpoint { base_url: root, key: endpoint.key.clone(), local: endpoint.local };
+        let ask = |path: String| {
+            let at = &at;
+            async move {
+                let answer = async {
+                    let response = self.send(at, Method::Get, &path, None).await.ok()?;
+                    if response.status != 200 {
+                        return None;
+                    }
+                    serde_json::from_slice::<Value>(&read_body(response.body).await).ok()
+                };
+                tokio::time::timeout(PROBE_TIMEOUT, answer).await.ok().flatten()
+            }
+        };
+        let id = model.split('/').map(percent_encode).collect::<Vec<_>>().join("/");
+        let last = self.answered.load(Ordering::Relaxed);
+        let mut order: Vec<usize> = (0..Server::ALL.len()).collect();
+        order.sort_by_key(|i| *i + 1 != last);
+        for i in order {
+            let found = match Server::ALL[i] {
+                Server::LmStudio => ask(format!("api/v0/models/{id}")).await.as_ref().and_then(profile::from_lm_studio),
+                Server::Ollama => ask("api/ps".into()).await.as_ref().and_then(|v| profile::from_ollama(v, model)),
+                Server::LlamaCpp => ask("props".into()).await.as_ref().and_then(profile::from_llama_cpp),
+            };
+            if let Some(found) = found {
+                self.answered.store(i + 1, Ordering::Relaxed);
+                return found;
+            }
+        }
+        ServerContext::Unknown
+    }
+
+    /// The request body for a context, trimmed to `window` tokens.
+    fn body(&self, context: &Context, model: &str, window: u64) -> Result<(Value, tools::ToolMap), BrainError> {
         let (definitions, map) = tools::build(context);
-        let tools_value: Vec<Value> = definitions.iter().map(request::function_tool).collect();
-        let system = history::system(&context.instructions, &context.primer);
-        let max_tokens = context.limits.max_output_tokens.unwrap_or(self.config.max_output_tokens);
+        let profile = &self.config.profile;
+        let prompted = profile.tool_mode == ToolMode::Prompted && !definitions.is_empty();
+        let tools_value: Vec<Value> =
+            if prompted { Vec::new() } else { definitions.iter().map(request::function_tool).collect() };
+        let mut system = history::system(&context.instructions, &context.primer);
+        if prompted {
+            system.push_str("\n\n");
+            system.push_str(&prompted::instructions(&definitions));
+        }
+        if let Some(extra) = profile.extra_instructions.as_deref().filter(|t| !t.trim().is_empty()) {
+            system.push_str("\n\n## From the user's model profile\n\n");
+            system.push_str(extra);
+        }
+        let mut max_tokens = context.limits.max_output_tokens.unwrap_or(self.config.max_output_tokens);
+        if self.config.read_context {
+            // A local model's answer gets at most half its real context, so a preset's room for
+            // reasoning never leaves none for the conversation (D-109).
+            max_tokens = max_tokens.min(u32::try_from(window / 2).unwrap_or(u32::MAX));
+        }
         let fixed = trim::estimate(&json!(system)) + trim::estimate(&Value::Array(tools_value.clone()));
-        let budget = self
-            .config
-            .context_window
-            .saturating_sub(u64::from(max_tokens))
-            .saturating_sub(self.config.context_window / 10)
-            .saturating_sub(fixed);
-        let start = trim::keep_from(&context.messages, budget)?;
+        let room = window.saturating_sub(u64::from(max_tokens)).saturating_sub(window / 10);
+        if fixed >= room {
+            return Err(BrainError::Provider(format!(
+                "the model's context ({window} tokens) has no room for Nixxa's instructions and tools (about {fixed} \
+                 tokens) and a {max_tokens}-token answer; load the model with a larger context (LM Studio: the \
+                 model's context length; Ollama: OLLAMA_CONTEXT_LENGTH)"
+            )));
+        }
+        let start = trim::keep_from(&context.messages, room - fixed)?;
         let mut messages = request::messages(&system, &context.messages[start..], start > 0);
         quirks::apply(&mut messages, self.config.quirks);
+        if prompted {
+            prompted::flatten(&mut messages);
+        }
         let mut body = json!({
             "model": model,
             "messages": messages,
@@ -315,6 +421,18 @@ impl OpenAiCompatBrain {
         }
         if !tools_value.is_empty() {
             body["tools"] = Value::Array(tools_value);
+            if let Some(parallel) = profile.parallel_tool_calls {
+                body["parallel_tool_calls"] = json!(parallel);
+            }
+        }
+        if let Some(temperature) = profile.temperature {
+            body["temperature"] = json!(temperature);
+        }
+        if let Some(top_p) = profile.top_p {
+            body["top_p"] = json!(top_p);
+        }
+        if let Some(effort) = &profile.reasoning_effort {
+            body["reasoning_effort"] = json!(effort);
         }
         Ok((body, map))
     }
@@ -329,7 +447,21 @@ impl Brain for OpenAiCompatBrain {
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {
         let model = context.model.clone().unwrap_or_else(|| self.config.model.clone());
         let endpoint = self.endpoint(&context.account).await?;
-        let (body, map) = self.body(&context, &model)?;
+        let window = if self.config.read_context {
+            self.server_context(&endpoint, &model)
+                .await
+                .window(self.config.profile.context_window, self.config.context_window)
+                .ok_or_else(|| {
+                    BrainError::Provider(format!(
+                        "`{model}` isn't loaded on the server, so the context it will get isn't known; load it \
+                         (LM Studio: load the model; Ollama: run it once), or set its context window in its \
+                         profile (ctrl-a, then e) to what the server loads it at"
+                    ))
+                })?
+        } else {
+            self.config.context_window
+        };
+        let (body, map) = self.body(&context, &model, window)?;
         let body = serde_json::to_vec(&body)
             .map_err(|err| BrainError::Other(format!("could not encode the request: {err}")))?;
         let response = self.send(&endpoint, Method::Post, "chat/completions", Some(body)).await?;
@@ -339,7 +471,8 @@ impl Brain for OpenAiCompatBrain {
         let key = endpoint.key.clone().unwrap_or_default();
         Ok(decode(
             response,
-            Decoder::new(map, key, endpoint.local, model, self.config.reports_cost, self.config.quirks.prices),
+            Decoder::new(map, key, endpoint.local, model, self.config.reports_cost, self.config.quirks.prices)
+                .prompted(self.config.profile.tool_mode == ToolMode::Prompted),
         ))
     }
 }

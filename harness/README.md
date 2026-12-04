@@ -64,8 +64,12 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
 - **Accounts screen (`accounts_view.rs`, D-106):** `ctrl-a`. Rows come from `Models::overview`
   (accounts, models, `Store::usage_by_account`, default, pin); `enter` switches the open session
   (`Command::Switch`, D-104), `d` default, `p` pin (`pins.rs`, `<data dir>/nixxa/pins.json`,
-  D-105), `r` rename, `x` remove, `a` the setup screen. A directory's pin is checked before the
-  start account at start-up.
+  D-105), `r` rename, `x` remove, `a` the setup screen, `e` a local account's model profile. A
+  directory's pin is checked before the start account at start-up.
+- **Model profile (`profile_view.rs`, D-110):** what the server has the model loaded with, its
+  preset, and each setting: `enter` edits (or steps a choice), `d` back to the server's own,
+  `p` fills in the preset, `s` saves (checked first; a profile that can't be read is an error,
+  never the defaults), `esc` back. A new local account starts from its preset.
 - **Setup screen (`setup.rs`):** shown when nothing is set up; `a` on the accounts screen reopens
   it, and `esc` goes back a step. Saving an account while a session is open switches that session
   to it.

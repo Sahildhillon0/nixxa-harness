@@ -80,8 +80,10 @@ internal is `pub(crate)`.
   rendering, token counting, context-window trimming/summarisation, streaming.
 - **Does not own:** executing anything, deciding whether an action is allowed, storage.
 - **Pure-ish:** the brain has network access to its provider and nothing else.
-- **Planned (§11):** local-model profiles (context size, sampling, tool-call mode per model,
-  #13); a plan step in the loop (`Intent::Plan`, #2).
+- **Local models (Stage 9, D-109 to D-111):** the context the server has loaded, read before
+  each step; a profile per account (sampling, tool-call mode, reasoning effort, presets);
+  prompted tool calls for models without tool calling.
+- **Planned (§11):** a plan step in the loop (`Intent::Plan`, #2).
 
 ### `controller/` — decides
 - **Job:** run the agent loop. It is the only orchestrator.
@@ -1176,9 +1178,13 @@ Every stage ends with something that runs and a checklist that must be true befo
     the store, an interrupted step's as unknown, never zero; the exit-criterion test (three
     accounts, one session, a restart, no key in the logs, the db or the model's requests); and a
     tool call that can't run going back to the model instead of ending the turn; tool-call ids
-    made to fit every provider after a switch (D-108). In review.
-  - PR C2, local-model profiles (#13): split from C to keep each review small. Then PR D, the
-    cloud routes.
+    made to fit every provider after a switch (D-108). Merged (PR #35).
+  - **PR C2, local-model profiles (#13, D-109 to D-113):** the context a local server has the
+    model loaded with, read before each step, and the answer capped at half of it; a profile per
+    local account (`e` on the accounts screen) with presets for gpt-oss, Qwen and Llama; prompted
+    tool calls for models without tool calling; a local step costs nothing, even cut short; and
+    every keychain write read back, after one was found lost. In review.
+  - PR D, the cloud routes.
 
 ### Stage 10 — Code intelligence
 - **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and

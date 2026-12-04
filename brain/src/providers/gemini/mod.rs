@@ -28,7 +28,7 @@ use nixxa_contracts::{
 use self::stream::{Decoder, Items};
 use crate::providers::common::sse::{Decode, SseEvent, decode, read_body};
 use crate::providers::common::transport::{Http, Method, Request, Response, Transport, header};
-use crate::providers::common::{history, scrub, tools, trim};
+use crate::providers::common::{history, percent_encode, scrub, tools, trim};
 use crate::providers::openai_compat::ModelInfo;
 
 /// The provider id of Gemini accounts, and of the reasoning Gemini sends back (signatures).
@@ -95,7 +95,7 @@ impl GeminiBrain {
         for _ in 0..MAX_PAGES {
             let mut path = "models?pageSize=1000".to_string();
             if let Some(token) = &page {
-                path.push_str(&format!("&pageToken={}", encode(token)));
+                path.push_str(&format!("&pageToken={}", percent_encode(token)));
             }
             let response = self.send(&key, Method::Get, &path, None).await?;
             if response.status != 200 {
@@ -255,16 +255,6 @@ fn parse_models(value: &Value) -> Vec<ModelInfo> {
                 supports_tools: None,
                 free: None,
             })
-        })
-        .collect()
-}
-
-/// Percent-encodes a page token for the query string.
-fn encode(text: &str) -> String {
-    text.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-            _ => format!("%{b:02X}"),
         })
         .collect()
 }
