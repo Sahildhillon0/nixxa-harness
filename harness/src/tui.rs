@@ -928,6 +928,24 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         });
                     }
                 }
+                Effect::LoadProfile(account) => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.profile_view(&account).await;
+                            let _ = ui_tx.send(UiEvent::ProfileLoaded(result));
+                        });
+                    }
+                }
+                Effect::SaveProfile { account, profile } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.save_profile(&account, &profile).await.map(|()| account);
+                            let _ = ui_tx.send(UiEvent::ProfileSaved(result));
+                        });
+                    }
+                }
                 Effect::RemoveAccount(account) => {
                     if let Some(found) = models.clone() {
                         let ui_tx = ui_tx.clone();
@@ -1151,6 +1169,8 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
         UiEvent::VaultOpened(_) => {}
         UiEvent::ModelsListed(result) => app.models_listed(result),
         UiEvent::AccountsListed(result) => app.accounts_listed(result),
+        UiEvent::ProfileLoaded(result) => app.profile_loaded(result),
+        UiEvent::ProfileSaved(result) => return app.profile_saved(result),
         UiEvent::AccountsChanged(result) => return app.accounts_changed(result),
         UiEvent::Switched(result) => return app.switched(result.map(|switch| switch.account)),
         UiEvent::SessionsListed(result) => app.sessions_listed(result),

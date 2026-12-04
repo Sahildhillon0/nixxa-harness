@@ -28,6 +28,8 @@ pub(crate) enum AccountsKey {
         label: String,
     },
     Remove(AccountRef),
+    /// Open a local account's model profile (#13).
+    EditProfile(AccountRef),
 }
 
 /// What the keys are doing.
@@ -163,6 +165,10 @@ impl AccountsView {
                 AccountsKey::Nothing
             }
             KeyCode::Char('a') => AccountsKey::Add,
+            KeyCode::Char('e') if account.provider.as_str() == "local" => AccountsKey::EditProfile(account),
+            KeyCode::Char('e') => {
+                self.refuse("Only local models have a profile; hosted ones run as their provider sets.")
+            }
             KeyCode::Enter if in_use => self.refuse(format!("This session already uses {account}.")),
             KeyCode::Enter if pending => self.refuse(format!("The session switches to {account} when its turn ends.")),
             KeyCode::Char('r' | 'x') if pending => self.refuse(format!(

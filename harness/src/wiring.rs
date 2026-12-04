@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use nixxa_accounts::{ENV_ACCOUNT, EnvKey, KeychainConfig, KeychainCredentials, StorageStatus};
 use nixxa_brain::fake::ScriptedBrain;
-use nixxa_brain::{AnthropicBrain, AnthropicConfig, ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig};
+use nixxa_brain::{
+    AnthropicBrain, AnthropicConfig, ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig, Profile, ServerContext,
+};
 use nixxa_contracts::{
     AccountInfo, AccountRef, AccountUsage, Brain, BrainError, Credential, Credentials, CredentialsError, ProviderId,
     Revocation, Secret, SessionId, Store, StoreError, WorkspaceInfo,
@@ -128,6 +130,11 @@ fn model_setting(account: &AccountRef) -> String {
     format!("model.{account}")
 }
 
+/// Setting: a local account's model profile, as JSON (#13, D-110).
+fn profile_setting(account: &AccountRef) -> String {
+    format!("profile.{account}")
+}
+
 /// Setting: the URL of a custom server's account.
 fn url_setting(account: &AccountRef) -> String {
     format!("url.{account}")
@@ -161,6 +168,18 @@ pub(crate) struct AccountRow {
     pub(crate) pinned_here: bool,
     /// From an environment variable: read-only.
     pub(crate) env: bool,
+}
+
+/// What a local account's profile screen starts from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ProfileData {
+    pub(crate) account: AccountRef,
+    pub(crate) model: String,
+    pub(crate) profile: Profile,
+    /// The preset for the model, if there is one.
+    pub(crate) preset: Option<(&'static str, Profile)>,
+    /// What the server says about the model's context, or why it couldn't be asked.
+    pub(crate) context: Result<ServerContext, String>,
 }
 
 /// What the accounts screen shows.
@@ -391,7 +410,8 @@ impl Models {
                     .await
                     .map_err(|err| err.to_string())?
                     .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
-                let brain = (self.local)(self.credentials.clone(), OpenAiCompatConfig::new(LOCAL, model))
+                let profile = self.profile(account).await?;
+                let brain = (self.local)(self.credentials.clone(), OpenAiCompatConfig::local(model, profile))
                     .map_err(|err| format!("could not set up the local model client: {err}"))?;
                 Ok(Arc::new(brain))
             }
@@ -610,13 +630,57 @@ impl Models {
             .add(account.clone(), Credential::Local { base_url: url.to_string() })
             .await
             .map_err(|err| format!("Couldn't save the local server: {err}"))?;
+        // A new model starts from its preset, if there is one; else from the server's defaults.
+        let profile = nixxa_brain::preset(model).map(|(_, profile)| profile).unwrap_or_default();
+        let profile = serde_json::to_string(&profile).map_err(|err| err.to_string())?;
         let saved = async {
             self.credentials.set_setting(&model_setting(&account), Some(model)).await?;
+            self.credentials.set_setting(&profile_setting(&account), Some(&profile)).await?;
             self.credentials.set_setting(ACTIVE_ACCOUNT, Some(&account.to_string())).await
         };
         saved.await.map_err(|err| format!("Couldn't save the model choice: {err}"))?;
         tracing::info!(account = %account, "local model saved");
         Ok(info)
+    }
+
+    /// A local account's model profile; none saved is the server's defaults (D-110). A profile
+    /// that can't be read is an error, never quietly the defaults.
+    pub(crate) async fn profile(&self, account: &AccountRef) -> Result<Profile, String> {
+        let saved = self.credentials.setting(&profile_setting(account)).await.map_err(|err| err.to_string())?;
+        let Some(json) = saved else { return Ok(Profile::default()) };
+        let profile: Profile = serde_json::from_str(&json)
+            .map_err(|err| format!("the model profile of {account} can't be read: {err}"))?;
+        profile.check().map_err(|why| format!("the model profile of {account} can't be used: {why}"))?;
+        Ok(profile)
+    }
+
+    /// Saves a local account's model profile, checked first.
+    pub(crate) async fn save_profile(&self, account: &AccountRef, profile: &Profile) -> Result<(), String> {
+        profile.check()?;
+        let json = serde_json::to_string(profile).map_err(|err| err.to_string())?;
+        self.credentials
+            .set_setting(&profile_setting(account), Some(&json))
+            .await
+            .map_err(|err| format!("Couldn't save the profile: {err}"))?;
+        tracing::info!(account = %account, "model profile saved");
+        Ok(())
+    }
+
+    /// What a local account's profile screen shows: its model, profile, preset, and the
+    /// context the server has the model loaded with (D-109).
+    pub(crate) async fn profile_view(&self, account: &AccountRef) -> Result<ProfileData, String> {
+        let model = self
+            .credentials
+            .setting(&model_setting(account))
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
+        let profile = self.profile(account).await?;
+        let brain = (self.local)(self.credentials.clone(), OpenAiCompatConfig::local(&model, profile.clone()))
+            .map_err(|err| format!("could not set up the local model client: {err}"))?;
+        let context = brain.context_size(account, &model).await.map_err(|err| local_words(&err));
+        let preset = nixxa_brain::preset(&model);
+        Ok(ProfileData { account: account.clone(), model, profile, preset, context })
     }
 
     /// Checks a pasted key with Anthropic, then stores it in the keychain as
@@ -783,6 +847,8 @@ pub(crate) mod tests {
                 | UiEvent::UndoDiff { .. }
                 | UiEvent::SessionsFound { .. }
                 | UiEvent::AccountsListed(_)
+                | UiEvent::ProfileLoaded(_)
+                | UiEvent::ProfileSaved(_)
                 | UiEvent::AccountsChanged(_)
                 | UiEvent::Switched(_)
                 | UiEvent::PlanApproval(_) => panic!("no setup or session list in this test"),
@@ -1898,17 +1964,113 @@ pub(crate) mod tests {
         assert_eq!(err, "no model is chosen for local:default yet");
     }
 
+    /// Stage 9 exit criterion (#13): a local model runs with its profile's real context size,
+    /// the size the server has it loaded with, capped by the profile, and its profile's settings.
+    #[tokio::test]
+    async fn stage_nine_a_local_model_runs_with_its_profiles_real_context_size() {
+        let loaded =
+            |n: u64| format!(r#"{{"id":"qwen3-8b","object":"model","state":"loaded","loaded_context_length":{n}}}"#);
+        let replay = Replay::new();
+        replay.push_fixture("openai_compat/fixtures/models_local.json");
+        for n in [131_072, 131_072] {
+            replay.push(200, loaded(n)).push_fixture("openai_compat/fixtures/text.sse");
+        }
+        let models = replaying(&replay);
+        models.save_local(LOCAL_URL, "qwen3-8b").await.unwrap();
+        let account = local_account();
+        let long = "x".repeat(20_000);
+        let context = || nixxa_contracts::Context {
+            session: SessionId::new("s"),
+            account: account.clone(),
+            model: None,
+            instructions: "x".into(),
+            primer: nixxa_contracts::Primer::default(),
+            messages: vec![
+                nixxa_contracts::Message::text(nixxa_contracts::Role::User, &long, nixxa_contracts::Timestamp(0)),
+                nixxa_contracts::Message::text(nixxa_contracts::Role::Agent, "ok", nixxa_contracts::Timestamp(0)),
+                nixxa_contracts::Message::text(nixxa_contracts::Role::User, "and?", nixxa_contracts::Timestamp(0)),
+            ],
+            sandbox_actions: vec![],
+            knowledge_tools: vec![],
+            planning: false,
+            limits: nixxa_contracts::Limits::default(),
+        };
+        use futures::StreamExt;
+        // Loaded at 128k, the profile's defaults: everything fits.
+        let brain = models.brain_for(&account).await.unwrap();
+        let _: Vec<_> = brain.think(context()).await.unwrap().collect().await;
+        assert!(replay.request_bodies()[0]["messages"].to_string().contains(&long));
+        // The profile caps it at 4096 and asks for its own settings: the long exchange goes.
+        let capped = Profile {
+            context_window: Some(4_096),
+            max_output_tokens: Some(512),
+            temperature: Some(0.2),
+            ..models.profile(&account).await.unwrap()
+        };
+        models.save_profile(&account, &capped).await.unwrap();
+        let brain = models.brain_for(&account).await.unwrap();
+        let _: Vec<_> = brain.think(context()).await.unwrap().collect().await;
+        let sent = replay.request_bodies()[1].clone();
+        assert!(!sent["messages"].to_string().contains(&long), "trimmed to the profile's 4096");
+        assert_eq!(
+            (sent["max_tokens"].clone(), sent["temperature"].clone()),
+            (serde_json::json!(512), serde_json::json!(0.2))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_cant_be_read_or_used_is_said_never_the_defaults() {
+        let models = replaying(&Replay::new());
+        let account = local_account();
+        models.credentials.add(account.clone(), Credential::Local { base_url: LOCAL_URL.into() }).await.unwrap();
+        assert_eq!(models.profile(&account).await, Ok(Profile::default()), "none saved: the server's own");
+        models.credentials.set_setting(&profile_setting(&account), Some("{not json")).await.unwrap();
+        assert!(models.profile(&account).await.unwrap_err().contains("can't be read"));
+        models.credentials.set_setting(&profile_setting(&account), Some(r#"{"temperature":9}"#)).await.unwrap();
+        assert!(models.profile(&account).await.unwrap_err().contains("temperature"));
+        models.credentials.set_setting(&model_setting(&account), Some("qwen3-8b")).await.unwrap();
+        assert!(models.brain_for(&account).await.err().unwrap().contains("can't be used"), "no brain on a bad profile");
+        let bad = Profile { top_p: Some(2.0), ..Profile::default() };
+        assert!(models.save_profile(&account, &bad).await.is_err(), "never saved");
+    }
+
+    #[tokio::test]
+    async fn the_profile_screen_hears_what_the_server_has_loaded() {
+        let replay = Replay::new();
+        replay.push(
+            200,
+            r#"{"id":"openai/gpt-oss-20b","object":"model","state":"not-loaded","max_context_length":131072}"#,
+        );
+        let models = replaying(&replay);
+        let account = local_account();
+        models.credentials.add(account.clone(), Credential::Local { base_url: LOCAL_URL.into() }).await.unwrap();
+        models.credentials.set_setting(&model_setting(&account), Some("openai/gpt-oss-20b")).await.unwrap();
+        let data = models.profile_view(&account).await.unwrap();
+        assert_eq!(data.context, Ok(ServerContext::NotLoaded { max: Some(131_072) }));
+        assert_eq!(data.preset.map(|(name, _)| name), Some("gpt-oss"));
+        assert_eq!(data.model, "openai/gpt-oss-20b");
+    }
+
     /// Stage 3, offline, with a local model: the real wiring picks the local brain for the saved
     /// account, it proposes a sandbox action, it is approved, and the answer streams in, at no cost.
     #[tokio::test]
     async fn stage_three_end_to_end_with_a_recorded_local_model() {
         let replay = Replay::new();
+        // Before each step the brain asks LM Studio what context the model is loaded with (D-109).
+        let loaded = r#"{"id":"qwen3-8b","object":"model","state":"loaded","loaded_context_length":32768}"#;
         replay
             .push_fixture("openai_compat/fixtures/models_local.json")
+            .push(200, loaded)
             .push_fixture("openai_compat/fixtures/tool_call.sse")
+            .push(200, loaded)
             .push_fixture("openai_compat/fixtures/text.sse");
         let models = replaying(&replay);
         models.save_local(LOCAL_URL, "qwen3-8b").await.unwrap();
+        assert_eq!(
+            models.profile(&local_account()).await,
+            Ok(nixxa_brain::preset("qwen3-8b").unwrap().1),
+            "its preset"
+        );
         let account = models.start_account().await.unwrap();
         let brain = models.brain_for(&account).await.unwrap();
 
