@@ -768,3 +768,169 @@ async fn mistral_says_which_models_call_functions_and_custom_servers_cost_nothin
     assert_eq!(usage.unwrap().cost_micro_usd, None, "never guessed");
     assert_eq!(fixtures.sent()[0].url, "https://llm.example.com/v1/chat/completions");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Local-model profiles (#13, D-109 to D-111)
+// ---------------------------------------------------------------------------------------------
+
+fn json_canned(status: u16, value: Value) -> Result<Canned, String> {
+    Ok(Canned { status, body: serde_json::to_vec(&value).unwrap() })
+}
+
+fn lm_studio(loaded: Option<u64>) -> Result<Canned, String> {
+    let mut model = json!({ "id": "openai/gpt-oss-20b", "object": "model", "max_context_length": 131_072 });
+    if let Some(n) = loaded {
+        model["loaded_context_length"] = json!(n);
+    }
+    json_canned(200, model)
+}
+
+fn profiled(fixtures: &Arc<Fixtures>, profile: crate::Profile) -> OpenAiCompatBrain {
+    OpenAiCompatBrain::with_transport(
+        Arc::new(OneAccount(local(), Credential::Local { base_url: format!("{LOCAL_URL}/") })),
+        OpenAiCompatConfig::local("openai/gpt-oss-20b", profile),
+        fixtures.clone(),
+    )
+}
+
+/// Two long exchanges (about 5k tokens each), then a short question.
+fn long_history() -> Context {
+    let long = "x".repeat(20_000);
+    context(vec![
+        Message::text(Role::User, &long, Timestamp(0)),
+        Message::text(Role::Agent, "ok", Timestamp(0)),
+        Message::text(Role::User, &long, Timestamp(0)),
+        Message::text(Role::Agent, "ok", Timestamp(0)),
+        Message::text(Role::User, "and now?", Timestamp(0)),
+    ])
+}
+
+fn small_output() -> crate::Profile {
+    crate::Profile { max_output_tokens: Some(1_024), ..crate::Profile::default() }
+}
+
+#[tokio::test]
+async fn a_local_model_is_trimmed_to_the_context_it_is_loaded_with() {
+    // Loaded at 8k: the two long exchanges don't fit and go.
+    let fixtures = Fixtures::with(vec![lm_studio(Some(8_192)), fixture("text.sse")]);
+    ok(collect(&profiled(&fixtures, small_output()), long_history()).await);
+    let sent = fixtures.sent();
+    assert_eq!(sent[0].url, "http://localhost:1234/api/v0/models/openai/gpt-oss-20b", "asked before the step");
+    let messages = sent[1].body.as_ref().unwrap()["messages"].to_string();
+    assert!(messages.contains("trimmed") && !messages.contains(&"x".repeat(20_000)), "trimmed to 8k");
+
+    // Loaded at 128k: everything fits.
+    let fixtures = Fixtures::with(vec![lm_studio(Some(131_072)), fixture("text.sse")]);
+    ok(collect(&profiled(&fixtures, small_output()), long_history()).await);
+    let messages = fixtures.sent()[1].body.as_ref().unwrap()["messages"].to_string();
+    assert_eq!(messages.matches(&"x".repeat(20_000)).count(), 2, "nothing trimmed");
+
+    // The profile caps what the server has loaded.
+    let capped = crate::Profile { context_window: Some(8_192), ..small_output() };
+    let fixtures = Fixtures::with(vec![lm_studio(Some(131_072)), fixture("text.sse")]);
+    ok(collect(&profiled(&fixtures, capped), long_history()).await);
+    assert!(!fixtures.sent()[1].body.as_ref().unwrap()["messages"].to_string().contains(&"x".repeat(20_000)));
+}
+
+#[tokio::test]
+async fn ollama_says_through_api_ps_and_a_context_too_small_for_nixxa_is_said() {
+    // Not LM Studio (404), Ollama: loaded at 8k.
+    let ps = json!({ "models": [{ "name": "openai/gpt-oss-20b", "context_length": 8_192 }] });
+    let fixtures = Fixtures::with(vec![json_canned(404, json!({})), json_canned(200, ps), fixture("text.sse")]);
+    ok(collect(&profiled(&fixtures, small_output()), long_history()).await);
+    let sent = fixtures.sent();
+    assert_eq!(sent[1].url, "http://localhost:1234/api/ps");
+    assert!(!sent[2].body.as_ref().unwrap()["messages"].to_string().contains(&"x".repeat(20_000)));
+
+    // A preset's 8k of output on a model loaded at 8k: halved, so the conversation still fits.
+    let big_output = crate::Profile { max_output_tokens: Some(8_192), ..crate::Profile::default() };
+    let fixtures = Fixtures::with(vec![lm_studio(Some(8_192)), fixture("text.sse")]);
+    ok(collect(&profiled(&fixtures, big_output), hello()).await);
+    assert_eq!(fixtures.sent()[1].body.as_ref().unwrap()["max_tokens"], 4_096);
+
+    // Loaded at 1k: not even the instructions and tools fit, and the user is told what to do.
+    let fixtures = Fixtures::with(vec![lm_studio(Some(1_024))]);
+    let err = profiled(&fixtures, small_output()).think(hello()).await.err().expect("refused");
+    assert!(
+        err.to_string().contains("context (1024 tokens) has no room")
+            && err.to_string().contains("OLLAMA_CONTEXT_LENGTH"),
+        "{err}"
+    );
+    assert_eq!(fixtures.sent().len(), 1, "nothing sent to the model");
+}
+
+#[tokio::test]
+async fn the_profile_reaches_the_request() {
+    let profile = crate::Profile {
+        temperature: Some(0.6),
+        top_p: Some(0.9),
+        reasoning_effort: Some("high".into()),
+        parallel_tool_calls: Some(false),
+        extra_instructions: Some("Answer in French.".into()),
+        ..small_output()
+    };
+    let fixtures = Fixtures::with(vec![lm_studio(Some(32_768)), fixture("text.sse")]);
+    ok(collect(&profiled(&fixtures, profile), hello()).await);
+    let body = fixtures.sent()[1].body.clone().unwrap();
+    assert_eq!((body["temperature"].clone(), body["top_p"].clone()), (json!(0.6), json!(0.9)));
+    assert_eq!((body["reasoning_effort"].clone(), body["parallel_tool_calls"].clone()), (json!("high"), json!(false)));
+    assert_eq!(body["max_tokens"], 1_024);
+    assert!(body["messages"][0]["content"].as_str().unwrap().ends_with("Answer in French."));
+    // An empty profile adds nothing.
+    let fixtures = Fixtures::with(vec![lm_studio(Some(32_768)), fixture("text.sse")]);
+    ok(collect(&profiled(&fixtures, crate::Profile::default()), hello()).await);
+    let body = fixtures.sent()[1].body.clone().unwrap();
+    for key in ["temperature", "top_p", "reasoning_effort", "parallel_tool_calls"] {
+        assert!(body.get(key).is_none(), "{key}");
+    }
+}
+
+/// A stream whose answer is `text`.
+fn answer(text: &str) -> Result<Canned, String> {
+    let chunk = json!({ "choices": [{ "index": 0, "delta": { "content": text } }] });
+    let end = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": 50, "completion_tokens": 20 } });
+    Ok(Canned { status: 200, body: format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n").into_bytes() })
+}
+
+#[tokio::test]
+async fn a_prompted_model_gets_its_tools_in_words_and_its_json_block_is_the_call() {
+    let prompted = crate::Profile { tool_mode: crate::ToolMode::Prompted, ..small_output() };
+    let reply = "Let me look.\n\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}}\n```";
+    let fixtures = Fixtures::with(vec![lm_studio(Some(32_768)), answer(reply)]);
+    let events = ok(collect(&profiled(&fixtures, prompted.clone()), hello()).await);
+    let body = fixtures.sent()[1].body.clone().unwrap();
+    assert!(body.get("tools").is_none(), "no native tools");
+    assert!(body["messages"][0]["content"].as_str().unwrap().contains("- `read_file`:"), "described in words");
+    let said = intents(&events);
+    assert_eq!(said[0], Intent::Say { text: "Let me look.".into() });
+    let Intent::Act { request } = &said[1] else { panic!("{said:?}") };
+    assert_eq!(
+        request.action,
+        nixxa_contracts::Action::Sandbox { action: nixxa_contracts::SandboxAction::ReadFile { path: "a.rs".into() } }
+    );
+    assert!(request.id.as_str().starts_with("prompted-"));
+    assert_eq!(said.len(), 2, "a call, so not done");
+
+    // Without a block, it is the answer.
+    let fixtures = Fixtures::with(vec![lm_studio(Some(32_768)), answer("All done.")]);
+    let events = ok(collect(&profiled(&fixtures, prompted), hello()).await);
+    assert_eq!(intents(&events), [Intent::Say { text: "All done.".into() }, Intent::Done { summary: "done".into() }]);
+}
+
+/// gpt-oss writes its calls in a format of its own; with no tools declared, LM Studio drops them
+/// and streams only the reasoning (seen live, 2026-12-04). That is said, never "done".
+#[tokio::test]
+async fn a_prompted_answer_with_nothing_in_it_is_said_never_done() {
+    let prompted = crate::Profile { tool_mode: crate::ToolMode::Prompted, ..small_output() };
+    let thought = json!({ "choices": [{ "index": 0, "delta": { "reasoning": "Use read_file." } }] });
+    let end = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": 50, "completion_tokens": 20 } });
+    let body = format!("data: {thought}\n\ndata: {end}\n\ndata: [DONE]\n\n").into_bytes();
+    let fixtures = Fixtures::with(vec![lm_studio(Some(32_768)), Ok(Canned { status: 200, body })]);
+    let events = collect(&profiled(&fixtures, prompted), hello()).await;
+    let Some(Err(BrainError::Provider(why))) = events.last() else { panic!("{events:?}") };
+    assert!(why.contains("no JSON tool call") && why.contains("native"), "{why}");
+    assert!(events.iter().any(|e| matches!(e, Ok(BrainEvent::Usage { .. }))), "its usage is still counted");
+    assert!(!events.iter().any(|e| matches!(e, Ok(BrainEvent::Intent { intent: Intent::Done { .. } }))));
+}

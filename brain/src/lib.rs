@@ -13,5 +13,6 @@ pub use providers::common::replay::Replay;
 pub use providers::gemini::{GEMINI_URL, GeminiBrain, GeminiConfig};
 pub use providers::openai::{OPENAI_URL, OpenAiBrain, OpenAiConfig};
 pub use providers::openai_compat::{
-    GROQ_URL, MISTRAL_URL, ModelInfo, OPENROUTER_URL, OpenAiCompatBrain, OpenAiCompatConfig, Prices, Quirks,
+    EFFORTS, GROQ_URL, MAX_EXTRA_INSTRUCTIONS, MISTRAL_URL, ModelInfo, OPENROUTER_URL, OpenAiCompatBrain,
+    OpenAiCompatConfig, Prices, Profile, Quirks, ServerContext, ToolMode, preset,
 };

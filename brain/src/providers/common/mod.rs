@@ -13,6 +13,16 @@ pub(crate) mod trim;
 /// The longest provider message passed on.
 const MAX_MESSAGE: usize = 500;
 
+/// Percent-encodes text for a URL's path segment or query value.
+pub(crate) fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Removes the key from text that came back from a provider, and keeps it short.
 pub(crate) fn scrub(text: &str, key: &str) -> String {
     let mut text = if key.len() >= 8 { text.replace(key, "***") } else { text.to_string() };
