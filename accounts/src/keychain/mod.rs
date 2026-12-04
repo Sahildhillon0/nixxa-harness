@@ -33,6 +33,10 @@ use store::{MemoryStore, OsKeychain, Reach, SecretStore, StoreError};
 #[cfg(test)]
 use registry::INDEX as REGISTRY;
 
+/// Hears the fingerprints of every secret held whenever a new one is (a cloud session fetched,
+/// a sign-in token renewed), before that secret is handed out (D-114).
+pub type SecretsListener = Arc<dyn Fn(SecretFingerprints) + Send + Sync>;
+
 /// The label every environment-variable account gets: `<provider>:env`.
 pub const ENV_ACCOUNT: &str = "env";
 /// A token is renewed when it has less than this left (milliseconds).
@@ -125,8 +129,10 @@ struct Inner {
     /// One renewal at a time per account: later callers wait and use its result.
     renewing: Mutex<HashMap<AccountRef, Arc<tokio::sync::Mutex<()>>>>,
     cloud: Vec<Arc<dyn CloudSource>>,
-    /// Cloud sessions in use, until they are due again (ms since the epoch). Memory only.
-    sessions: Mutex<HashMap<AccountRef, (CloudSession, u64)>>,
+    /// Cloud sessions in use. Memory only.
+    sessions: Mutex<Sessions>,
+    /// Told about new secrets before they are handed out (the session's scrubber).
+    listener: RwLock<Option<SecretsListener>>,
 }
 
 impl fmt::Debug for KeychainCredentials {
@@ -177,7 +183,8 @@ impl KeychainCredentials {
                 issuers: config.issuers,
                 renewing: Mutex::new(HashMap::new()),
                 cloud: config.cloud,
-                sessions: Mutex::new(HashMap::new()),
+                sessions: Mutex::new(Sessions::default()),
+                listener: RwLock::new(None),
             }),
         }
     }
@@ -385,8 +392,8 @@ impl KeychainCredentials {
     /// process and in every other Nixxa sharing the lock file (D-089).
     async fn renewed(&self, account: &AccountRef) -> Result<Credential, CredentialsError> {
         let held = self.held(account).await?;
-        if let Credential::CloudProfile { profile } = &held.credential {
-            return self.cloud_session(account, profile).await.map(Credential::CloudSession);
+        if let Credential::CloudProfile { .. } = &held.credential {
+            return self.cloud_session(account).await.map(Credential::CloudSession);
         }
         if !needs_renewal(&held.credential) {
             return Ok(held.credential);
@@ -424,7 +431,29 @@ impl KeychainCredentials {
         let stored = Credential::BearerToken { token, expires_at, refresh: Some(refresh) };
         let target = account.clone();
         self.unlocked(move |inner| inner.replace_token(&target, &stored)).await?;
+        // Told with the accounts lock released: the fingerprints are read under it.
+        drop(_hold);
+        self.tell_listener(account).await?;
         Ok(fresh)
+    }
+
+    /// Hands `listener` the fingerprints of every secret held, each time a new one is, before it
+    /// is handed out; replaces any listener before.
+    pub fn on_new_secrets(&self, listener: SecretsListener) {
+        *self.inner.listener.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listener);
+    }
+
+    /// Tells the listener, if there is one, what is held now. A secret it can't be told about
+    /// isn't handed out: text holding it couldn't be scrubbed.
+    async fn tell_listener(&self, account: &AccountRef) -> Result<(), CredentialsError> {
+        let listener = self.inner.listener.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let Some(listener) = listener else { return Ok(()) };
+        let prints = self.fingerprints().await.map_err(|err| CredentialsError::RefreshFailed {
+            account: account.clone(),
+            why: format!("the new credentials couldn't be made known to the scrubber ({err})"),
+        })?;
+        listener(prints);
+        Ok(())
     }
 
     async fn held(&self, account: &AccountRef) -> Result<Held, CredentialsError> {
@@ -433,11 +462,13 @@ impl KeychainCredentials {
     }
 
     /// A cloud account's session: the one in use while it is good, else a new one from its
-    /// cloud's tool, asked once however many callers wait (D-114). Never stored.
-    async fn cloud_session(&self, account: &AccountRef, profile: &str) -> Result<CloudSession, CredentialsError> {
+    /// cloud's tool, asked once however many callers wait (D-114). Never stored. The scrubber is
+    /// told before it is handed out; a session fetched for a profile the account no longer has
+    /// (it was pointed elsewhere, or renamed, meanwhile) is never kept.
+    async fn cloud_session(&self, account: &AccountRef) -> Result<CloudSession, CredentialsError> {
         let cached = |inner: &Inner| {
             let sessions = inner.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            sessions.get(account).filter(|(_, due)| *due > now_ms()).map(|(session, _)| session.clone())
+            sessions.held.get(account).filter(|(_, due)| *due > now_ms()).map(|(session, _)| session.clone())
         };
         if let Some(session) = cached(&self.inner) {
             return Ok(session);
@@ -458,26 +489,59 @@ impl KeychainCredentials {
             .find(|source| source.provider() == account.provider)
             .cloned()
             .ok_or_else(|| failed(format!("Nixxa has no way to reach {} accounts", account.provider)))?;
-        let session = source.session(profile).await.map_err(failed)?;
-        let now = now_ms();
-        let due = match session.expires_at() {
-            Some(at) if at.0 <= now.saturating_add(CLOUD_MARGIN_MS) => {
-                return Err(failed("the credentials it gave have expired, or are about to".into()));
+        loop {
+            // The generation first, then the profile: a change after this is seen below.
+            let generation =
+                self.inner.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).generation(account);
+            let Credential::CloudProfile { profile } = self.held(account).await?.credential else {
+                return Err(failed("it isn't a cloud account any more".into()));
+            };
+            let session = source.session(&profile).await.map_err(failed)?;
+            let now = now_ms();
+            let due = match session.expires_at() {
+                Some(at) if at.0 <= now.saturating_add(CLOUD_MARGIN_MS) => {
+                    return Err(failed("the credentials it gave have expired, or are about to".into()));
+                }
+                Some(at) => at.0 - CLOUD_MARGIN_MS,
+                None => now.saturating_add(CLOUD_REUSE_MS),
+            };
+            {
+                let mut sessions = self.inner.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if sessions.generation(account) != generation {
+                    // Pointed at another profile while this one was asked: ask again.
+                    continue;
+                }
+                sessions.held.insert(account.clone(), (session.clone(), due));
             }
-            Some(at) => at.0 - CLOUD_MARGIN_MS,
-            None => now.saturating_add(CLOUD_REUSE_MS),
-        };
-        self.inner
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(account.clone(), (session.clone(), due));
-        Ok(session)
+            if let Err(err) = self.tell_listener(account).await {
+                self.forget_session(account);
+                return Err(err);
+            }
+            return Ok(session);
+        }
     }
 
-    /// Forgets a cloud account's session (it was renamed, replaced or removed).
+    /// Forgets a cloud account's session (it was renamed, replaced or removed), and any being
+    /// fetched for it.
     fn forget_session(&self, account: &AccountRef) {
-        self.inner.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(account);
+        let mut sessions = self.inner.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.held.remove(account);
+        *sessions.generations.entry(account.clone()).or_default() += 1;
+    }
+}
+
+/// Cloud sessions in use, in memory only, and a count per account of the times its session was
+/// forgotten, so one fetched before that is never kept.
+#[derive(Default)]
+struct Sessions {
+    /// Each session, with when it is due again (ms since the epoch).
+    held: HashMap<AccountRef, (CloudSession, u64)>,
+    generations: HashMap<AccountRef, u64>,
+}
+
+impl Sessions {
+    fn generation(&self, account: &AccountRef) -> u64 {
+        self.generations.get(account).copied().unwrap_or_default()
     }
 }
 
@@ -844,7 +908,7 @@ impl Credentials for KeychainCredentials {
             }
             // Cloud sessions in use are secrets held too, in memory.
             let sessions = inner.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (account, (session, _)) in sessions.iter() {
+            for (account, (session, _)) in &sessions.held {
                 crate::fingerprint::add(&mut prints, account, &Credential::CloudSession(session.clone()));
             }
             Ok(prints)

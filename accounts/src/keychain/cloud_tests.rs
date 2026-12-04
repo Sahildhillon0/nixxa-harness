@@ -103,7 +103,7 @@ async fn a_session_about_to_expire_is_asked_for_again_and_one_without_an_expiry_
     // Good for a minute past the margin: kept. Then it is due, and asked again.
     credentials.get(&vertex("work")).await.unwrap();
     assert_eq!(source.asked.load(Ordering::SeqCst), 1);
-    credentials.inner.sessions.lock().unwrap().get_mut(&vertex("work")).unwrap().1 = now_ms();
+    credentials.inner.sessions.lock().unwrap().held.get_mut(&vertex("work")).unwrap().1 = now_ms();
     assert_eq!(token(&credentials.get(&vertex("work")).await.unwrap()), "ya29.prod-token-2-not-real");
 
     // A tool that hands out what's already expired is refused, never used.
@@ -166,7 +166,43 @@ async fn renaming_replacing_or_removing_forgets_the_session() {
     credentials.rename(&vertex("work"), "team").await.unwrap();
     assert_eq!(token(&credentials.get(&vertex("team")).await.unwrap()), "ya29.dev-token-3-not-real");
     credentials.remove(&vertex("team")).await.unwrap();
-    assert!(credentials.inner.sessions.lock().unwrap().is_empty(), "nothing of a removed account is held");
+    assert!(credentials.inner.sessions.lock().unwrap().held.is_empty(), "nothing of a removed account is held");
     let prints = credentials.fingerprints().await.unwrap();
     assert!(prints.find("ya29.dev-token-3-not-real").is_empty());
+}
+
+#[tokio::test]
+async fn the_listener_hears_a_new_session_before_it_is_handed_out() {
+    let (store, source) = (Arc::new(MemoryStore::default()), Source::new(Some(3_600_000)));
+    let credentials = keychain(&store, &source);
+    credentials.add(vertex("work"), Credential::CloudProfile { profile: "prod".into() }).await.unwrap();
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let slot = heard.clone();
+    credentials.on_new_secrets(Arc::new(move |prints| slot.lock().unwrap().push(prints)));
+    let token = token(&credentials.get(&vertex("work")).await.unwrap());
+    {
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.len(), 1, "told once, for the new session");
+        assert_eq!(heard[0].find(&format!("ran it: {token}")).len(), 1, "the bare token is known");
+    }
+    credentials.get(&vertex("work")).await.unwrap();
+    assert_eq!(heard.lock().unwrap().len(), 1, "a session already known isn't told again");
+}
+
+#[tokio::test]
+async fn a_session_fetched_for_a_profile_the_account_no_longer_has_is_never_kept() {
+    let (store, source) = (Arc::new(MemoryStore::default()), Source::new(Some(3_600_000)));
+    let credentials = Arc::new(keychain(&store, &source));
+    credentials.add(vertex("work"), Credential::CloudProfile { profile: "prod".into() }).await.unwrap();
+    // The fetch for `prod` is under way when the account is pointed at `dev`.
+    let fetching = {
+        let credentials = credentials.clone();
+        tokio::spawn(async move { credentials.get(&vertex("work")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    credentials.add(vertex("work"), Credential::CloudProfile { profile: "dev".into() }).await.unwrap();
+    let got = token(&fetching.await.unwrap().unwrap());
+    assert!(got.starts_with("ya29.dev-"), "the new profile's session, not the old one's: {got}");
+    assert_eq!(token(&credentials.get(&vertex("work")).await.unwrap()), got, "and it is the one kept");
+    assert_eq!(source.asked.load(Ordering::SeqCst), 2, "asked again for the new profile");
 }

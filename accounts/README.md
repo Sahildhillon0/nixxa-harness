@@ -72,8 +72,12 @@ claude-mem or the model's context. See [ARCHITECTURE.md § 6](../ARCHITECTURE.md
   `gcloud auth print-access-token` or `az account get-access-token`, with a fixed argument list,
   no shell, no input and a one-minute limit, behind a `Runner` that tests replace. One run however
   many callers wait; the session is reused until two minutes before it expires (ten minutes when
-  the tool gives no expiry), fingerprinted while held, forgotten on rename, replace or removal,
-  and never stored (`add` refuses it). A profile name must be letters, digits and `. _ - @ +`.
+  the tool gives no expiry), fingerprinted while held, forgotten on rename, replace or removal
+  (a fetch under way for the old profile isn't kept), and never stored (`add` refuses it). A
+  profile name must be letters, digits and `. _ - @ +`.
+- **New secrets are told (`on_new_secrets`):** whenever a cloud session is fetched or a sign-in
+  token renewed, the listener gets the fingerprints of everything held, before the secret is
+  handed out; the harness gives them to the session's scrubber (D-114).
 - **Checks:** keys are checked locally (non-empty, no spaces or control characters).
 - **Settings:** `setting` / `set_setting` keep small non-secret values next to the accounts
   (`active_account`; an account's `model.<provider>:<label>`, kept with that account) (D-035).
