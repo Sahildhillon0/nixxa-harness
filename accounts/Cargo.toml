@@ -20,7 +20,7 @@ ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["net", "time", "io-util", "sync"] }
+tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "process"] }
 zeroize = { workspace = true }
 
 # The OS keychain, one native backend per OS. Linux uses the pure-Rust Secret Service client

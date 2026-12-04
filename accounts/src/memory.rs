@@ -41,6 +41,11 @@ impl Credentials for MemoryCredentials {
                 }
                 Ok(Credential::BearerToken { token, expires_at, refresh: None })
             }
+            // The fake runs no cloud tools: a cloud account gets no session (D-114).
+            Credential::CloudProfile { .. } => Err(CredentialsError::RefreshFailed {
+                account: account.clone(),
+                why: "the in-memory fake has no cloud tools".into(),
+            }),
             other => Ok(other),
         }
     }
@@ -54,6 +59,9 @@ impl Credentials for MemoryCredentials {
     }
 
     async fn add(&self, account: AccountRef, credential: Credential) -> Result<AccountInfo, CredentialsError> {
+        if matches!(credential, Credential::CloudSession(_)) {
+            return Err(CredentialsError::Invalid("a cloud session is never stored".into()));
+        }
         let mut all = self.accounts.lock().unwrap();
         let first = !all.iter().any(|(info, _)| info.account.provider == account.provider);
         let is_default = match all.iter().position(|(info, _)| info.account == account) {

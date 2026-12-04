@@ -245,14 +245,6 @@ async fn names_that_differ_only_in_case_cannot_coexist() {
 }
 
 #[tokio::test]
-async fn cloud_profiles_wait_for_their_routes() {
-    let credentials = KeychainCredentials::in_memory(KeychainConfig::default());
-    let profile = Credential::CloudProfile { profile: "default".into() };
-    let err = credentials.add(AccountRef::new("bedrock", "work"), profile).await.unwrap_err();
-    assert!(matches!(err, CredentialsError::Unsupported(_)), "{err:?}");
-}
-
-#[tokio::test]
 async fn a_sign_in_key_is_stored_like_a_key_and_comes_back_as_a_bearer_token() {
     let store = Arc::new(MemoryStore::default());
     let account = AccountRef::new("openrouter", "default");
