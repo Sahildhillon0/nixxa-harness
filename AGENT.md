@@ -14,7 +14,8 @@ Linux, macOS and Windows. See
 
 ## Current stage
 
-**Stage 9 — Accounts, providers and local-model profiles: in progress.** Four PRs, each merged
+**Stage 9 — Accounts, providers and local-model profiles: done (its last PR, D, in review).**
+**Next: Stage 10, code intelligence.** Four PRs, each merged
 before the next: A, the accounts core (many accounts per provider, the encrypted-file fallback,
 renewing and revoking tokens); B, the providers (Gemini first, then OpenAI, Mistral, Groq and any
 OpenAI-compatible server); C1, the accounts screen, switching and per-account cost; C2,
@@ -32,9 +33,12 @@ local-model profiles; D, the cloud routes (Bedrock, Vertex AI, Azure).
   zero (D-103); switching accounts within a session (D-104); pins outside the workspace (D-105);
   the accounts screen, `ctrl-a` (D-106); a tool call that can't run goes back to the model
   (D-107); tool-call ids every provider takes back (D-108); the Stage 9 exit test.
-- PR C2, local-model profiles (in review): the context the server has loaded (D-109); profiles
+- PR C2, local-model profiles (merged, #36): the context the server has loaded (D-109); profiles
   and presets, `e` on the accounts screen (D-110); prompted tool calls (D-111); local steps cost
   nothing (D-112); keychain writes read back (D-113).
+- PR D, the cloud routes (in review): cloud accounts keep a profile's name, credentials from
+  the cloud's own CLI in memory only (D-114); Claude on Bedrock, Gemini and Claude on Vertex AI,
+  OpenAI models and Claude on Azure / Foundry (D-115). Not run live: issues #37, #38, #39.
 
 **Stage 8 — Plan mode and the verify loop: done (PR #31).** Stage 7 is done.
 
