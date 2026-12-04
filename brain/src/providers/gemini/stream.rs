@@ -36,6 +36,10 @@ pub(crate) struct Decoder {
     finished: bool,
     /// Ids for calls Gemini sent without one (2.x models): unique to this answer and session.
     stamp: u128,
+    /// Whose reasoning this is: `gemini`, or `vertex` (D-115), so each sends back only its own.
+    own: &'static str,
+    /// Priced from the Gemini API's table; not on Vertex AI, which prices it its own way.
+    priced: bool,
 }
 
 /// What one event produced.
@@ -55,7 +59,14 @@ impl Decoder {
             usage: None,
             finished: false,
             stamp,
+            own: PROVIDER,
+            priced: true,
         }
+    }
+
+    /// Through Vertex AI (D-115): its reasoning tagged `vertex`, and no price.
+    pub(crate) fn vertex(self) -> Self {
+        Self { own: super::VERTEX, priced: false, ..self }
     }
 
     pub(crate) fn finished(&self) -> bool {
@@ -144,13 +155,13 @@ impl Decoder {
         let usage = Usage {
             input_tokens: tokens.input(),
             output_tokens: tokens.output(),
-            cost_micro_usd: pricing::cost_micro_usd(&self.model, &tokens),
+            cost_micro_usd: if self.priced { pricing::cost_micro_usd(&self.model, &tokens) } else { None },
         };
         Some(Ok(BrainEvent::Usage { usage }))
     }
 
-    fn reasoning(data: Value) -> Result<BrainEvent, BrainError> {
-        Ok(BrainEvent::Reasoning { provider: ProviderId::new(PROVIDER), data })
+    fn reasoning(&self, data: Value) -> Result<BrainEvent, BrainError> {
+        Ok(BrainEvent::Reasoning { provider: ProviderId::new(self.own), data })
     }
 
     fn finish(&mut self) -> Items {
@@ -179,7 +190,7 @@ impl Decoder {
         if !text.trim().is_empty() {
             if let Some(signature) = text_signature {
                 // Right before the text it belongs to: it goes back on that text's part.
-                items.push(Self::reasoning(json!({ "text": true, "signature": signature })));
+                items.push(self.reasoning(json!({ "text": true, "signature": signature })));
             }
             items.push(Ok(BrainEvent::Intent { intent: Intent::Say { text } }));
         }
@@ -195,7 +206,7 @@ impl Decoder {
                 match tools::to_intent(&self.tools, &call.name, call.id.clone(), call.args) {
                     Ok(intent) => {
                         if let Some(signature) = call.signature {
-                            items.push(Self::reasoning(json!({ "call": call.id, "signature": signature })));
+                            items.push(self.reasoning(json!({ "call": call.id, "signature": signature })));
                         }
                         acted = true;
                         items.push(Ok(BrainEvent::Intent { intent }));

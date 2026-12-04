@@ -86,7 +86,11 @@ impl Credentials for OneAccount {
         Ok(Vec::new())
     }
     async fn get(&self, account: &AccountRef) -> Result<Credential, CredentialsError> {
-        if account == &openai() { Ok(self.0.clone()) } else { Err(CredentialsError::NotFound(account.clone())) }
+        if account == &openai() || account == &azure() {
+            Ok(self.0.clone())
+        } else {
+            Err(CredentialsError::NotFound(account.clone()))
+        }
     }
     async fn default_account(&self, _provider: &ProviderId) -> Result<Option<AccountRef>, CredentialsError> {
         Ok(Some(openai()))
@@ -109,6 +113,10 @@ impl Credentials for OneAccount {
     async fn fingerprints(&self) -> Result<nixxa_contracts::SecretFingerprints, CredentialsError> {
         Err(CredentialsError::Unsupported("not needed by the brain".into()))
     }
+}
+
+fn azure() -> AccountRef {
+    AccountRef::new("azure", "default")
 }
 
 fn openai() -> AccountRef {
@@ -379,4 +387,61 @@ async fn live_openai_tool_loop() {
     let acted =
         ok(collect(&brain, ctx).await).iter().any(|e| matches!(e, BrainEvent::Intent { intent: Intent::Act { .. } }));
     assert!(acted, "the model called the tool");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Through Azure / Microsoft Foundry (D-115)
+// ---------------------------------------------------------------------------------------------
+
+const ENTRA_TOKEN: &str = "eyJ0eXAi-entra-token-never-shown-6d1f";
+
+fn on_azure(fixtures: &Arc<Fixtures>) -> OpenAiBrain {
+    let session = nixxa_contracts::CloudSession::Bearer { token: Secret::new(ENTRA_TOKEN), expires_at: None };
+    OpenAiBrain::with_transport(
+        Arc::new(OneAccount(Credential::CloudSession(session))),
+        OpenAiConfig::azure("https://my-res.openai.azure.com/", "gpt-team"),
+        fixtures.clone(),
+    )
+}
+
+#[tokio::test]
+async fn azure_takes_the_entra_token_and_the_deployment_and_its_reasoning_is_its_own() {
+    let fixtures = Fixtures::with(vec![fixture("tool_call.sse")]);
+    let events = ok(collect(&on_azure(&fixtures), Context { account: azure(), ..hello() }).await);
+    let sent = &fixtures.sent()[0];
+    assert_eq!(sent.url, "https://my-res.openai.azure.com/openai/v1/responses");
+    assert_eq!(sent.key.as_deref(), Some(format!("Bearer {ENTRA_TOKEN}").as_str()));
+    assert!(sent.key_sensitive);
+    let body = sent.body.as_ref().unwrap();
+    assert_eq!((body["model"].as_str(), body["store"].as_bool()), (Some("gpt-team"), Some(false)));
+    let tags: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            BrainEvent::Reasoning { provider, .. } => Some(provider.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tags, ["azure"], "Azure's encrypted reasoning goes back only to Azure");
+    assert!(events.iter().any(|e| matches!(e, BrainEvent::Usage { usage } if usage.cost_micro_usd.is_none())));
+}
+
+#[tokio::test]
+async fn azure_is_checked_with_a_short_request_and_lists_no_deployments() {
+    let fixtures = Fixtures::with(vec![Canned { status: 200, body: b"{}".to_vec() }]);
+    on_azure(&fixtures).verify(&azure()).await.unwrap();
+    let sent = &fixtures.sent()[0];
+    assert_eq!(sent.body.as_ref().unwrap()["max_output_tokens"], 16);
+    let missing = json!({ "error": { "code": "DeploymentNotFound", "message": "The API deployment for this resource does not exist." } });
+    let fixtures = Fixtures::with(vec![http_error(404, missing)]);
+    let err = on_azure(&fixtures).verify(&azure()).await.unwrap_err();
+    assert!(err.to_string().contains("deployment for this resource does not exist"), "{err}");
+    assert!(on_azure(&Fixtures::with(vec![])).list_models(&azure()).await.is_err());
+}
+
+#[test]
+fn an_endpoint_that_isnt_azures_never_gets_the_token() {
+    let credentials: Arc<dyn Credentials> = Arc::new(OneAccount(Credential::ApiKey(Secret::new(KEY))));
+    for bad in ["https://evil.com", "http://my-res.openai.azure.com", "https://my-res.openai.azure.com.evil.com"] {
+        assert!(OpenAiBrain::new(credentials.clone(), OpenAiConfig::azure(bad, "d")).is_err(), "{bad}");
+    }
 }

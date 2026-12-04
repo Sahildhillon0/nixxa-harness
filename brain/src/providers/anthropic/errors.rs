@@ -34,11 +34,9 @@ pub(crate) fn from_stream_error(data: &Value, key: &str) -> BrainError {
     }
 }
 
+/// The Claude API's `{"error": {"type", "message"}}`, or a cloud's own shape (D-115).
 fn parse_body(body: &[u8]) -> (Option<String>, Option<String>) {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else { return (None, None) };
-    let kind = value["error"]["type"].as_str().map(str::to_string);
-    let message = value["error"]["message"].as_str().map(str::to_string);
-    (kind, message)
+    crate::providers::common::cloud::error_parts(body)
 }
 
 /// A 400 that means the prompt doesn't fit the model's context window.

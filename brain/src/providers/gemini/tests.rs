@@ -33,6 +33,7 @@ struct Sent {
     url: String,
     key: Option<String>,
     key_sensitive: bool,
+    authorization: Option<String>,
     body: Option<Value>,
 }
 
@@ -60,6 +61,7 @@ impl Transport for Fixtures {
             url: request.url.clone(),
             key: key.and_then(|v| v.to_str().ok()).map(str::to_string),
             key_sensitive: key.is_some_and(|v| v.is_sensitive()),
+            authorization: request.headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string),
             body: request.body.as_deref().map(|b| serde_json::from_slice(b).unwrap()),
         });
         let canned = self.responses.lock().unwrap().pop_front().expect("a canned response");
@@ -87,7 +89,11 @@ impl Credentials for OneAccount {
         Ok(Vec::new())
     }
     async fn get(&self, account: &AccountRef) -> Result<Credential, CredentialsError> {
-        if account == &gemini() { Ok(self.0.clone()) } else { Err(CredentialsError::NotFound(account.clone())) }
+        if account == &gemini() || account == &vertex() {
+            Ok(self.0.clone())
+        } else {
+            Err(CredentialsError::NotFound(account.clone()))
+        }
     }
     async fn default_account(&self, _provider: &ProviderId) -> Result<Option<AccountRef>, CredentialsError> {
         Ok(Some(gemini()))
@@ -114,6 +120,10 @@ impl Credentials for OneAccount {
 
 fn gemini() -> AccountRef {
     AccountRef::new(PROVIDER, "default")
+}
+
+fn vertex() -> AccountRef {
+    AccountRef::new("vertex", "default")
 }
 
 fn brain(fixtures: &Arc<Fixtures>) -> GeminiBrain {
@@ -499,4 +509,105 @@ async fn live_gemini_tool_loop() {
         _ => None,
     });
     assert!(last.unwrap_or_default().contains("nixxa-live-check"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Through Vertex AI (D-115)
+// ---------------------------------------------------------------------------------------------
+
+const VERTEX_TOKEN: &str = "ya29.vertex-token-never-shown-3c8d";
+const T: Timestamp = Timestamp(0);
+
+fn on_vertex(fixtures: &Arc<Fixtures>) -> GeminiBrain {
+    let session = nixxa_contracts::CloudSession::Bearer { token: Secret::new(VERTEX_TOKEN), expires_at: None };
+    GeminiBrain::with_transport(
+        Arc::new(OneAccount(Credential::CloudSession(session))),
+        GeminiConfig::vertex("my-project", "global", "gemini-3.8-flash"),
+        fixtures.clone(),
+    )
+}
+
+fn vertex_context(messages: Vec<Message>) -> Context {
+    Context { account: vertex(), ..context(messages) }
+}
+
+#[tokio::test]
+async fn vertex_takes_the_gcloud_token_on_v1beta1_and_its_reasoning_is_its_own() {
+    let fixtures = Fixtures::with(vec![fixture("tool_call.sse")]);
+    let events = ok(collect(&on_vertex(&fixtures), vertex_context(vec![Message::text(Role::User, "go", T)])).await);
+    let sent = &fixtures.sent()[0];
+    assert_eq!(
+        sent.url,
+        "https://aiplatform.googleapis.com/v1beta1/projects/my-project/locations/global/publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(sent.authorization.as_deref(), Some(format!("Bearer {VERTEX_TOKEN}").as_str()));
+    assert!(sent.key.is_none(), "no API key header");
+    let reasoning: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            BrainEvent::Reasoning { provider, .. } => Some(provider.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasoning, ["vertex"], "Vertex's signatures are tagged as Vertex's");
+    assert!(events.iter().any(|e| matches!(e, BrainEvent::Usage { usage: Usage { cost_micro_usd: None, .. } })));
+}
+
+#[tokio::test]
+async fn vertex_sends_back_only_its_own_signatures() {
+    let request = |id: &str| ActionRequest {
+        id: ActionId::new(id),
+        action: Action::Sandbox { action: SandboxAction::ReadFile { path: "a.rs".into() } },
+        reason: None,
+    };
+    let observation = |id: &str| {
+        nixxa_contracts::Observation::new(
+            ActionId::new(id),
+            nixxa_contracts::Outcome::File { content: "x".into(), hash: "h".into() },
+        )
+    };
+    let mut messages = vec![Message::text(Role::User, "go", T)];
+    for (provider, id, signature) in [(PROVIDER, "c1", "SIG-AISTUDIO"), ("vertex", "c2", "SIG-VERTEX")] {
+        messages.push(Message {
+            role: Role::Agent,
+            content: Content::Reasoning {
+                provider: ProviderId::new(provider),
+                data: json!({ "call": id, "signature": signature }),
+            },
+            at: T,
+        });
+        messages.push(Message { role: Role::Agent, content: Content::Action { request: request(id) }, at: T });
+        messages.push(Message {
+            role: Role::Observation,
+            content: Content::Observation { observation: observation(id) },
+            at: T,
+        });
+    }
+    let fixtures = Fixtures::with(vec![fixture("text.sse")]);
+    let _ = collect(&on_vertex(&fixtures), vertex_context(messages)).await;
+    let body = fixtures.sent()[0].body.clone().unwrap().to_string();
+    assert!(body.contains("SIG-VERTEX") && !body.contains("SIG-AISTUDIO"), "{body}");
+    assert!(body.contains(NO_SIGNATURE), "the Gemini API's call gets the placeholder: {body}");
+}
+
+#[tokio::test]
+async fn vertex_is_checked_with_one_token_and_has_no_model_list() {
+    let fixtures = Fixtures::with(vec![Canned { status: 200, body: b"{}".to_vec() }]);
+    on_vertex(&fixtures).verify(&vertex()).await.unwrap();
+    let sent = &fixtures.sent()[0];
+    assert!(sent.url.ends_with("/publishers/google/models/gemini-3.8-flash:generateContent"), "{}", sent.url);
+    assert_eq!(sent.body.as_ref().unwrap()["generationConfig"]["maxOutputTokens"], 1);
+
+    let denied = json!({ "error": { "code": 403, "status": "PERMISSION_DENIED", "message": "aiplatform.endpoints.predict denied" } });
+    let fixtures = Fixtures::with(vec![http_error(403, denied)]);
+    let err = on_vertex(&fixtures).verify(&vertex()).await.unwrap_err();
+    assert!(matches!(&err, BrainError::Auth(why) if why.contains("predict denied")), "{err:?}");
+    assert!(on_vertex(&Fixtures::with(vec![])).list_models(&vertex()).await.is_err());
+}
+
+#[test]
+fn a_vertex_setting_that_could_change_the_url_is_refused() {
+    let credentials: Arc<dyn Credentials> = Arc::new(OneAccount(Credential::ApiKey(Secret::new(KEY))));
+    assert!(GeminiBrain::new(credentials.clone(), GeminiConfig::vertex("p/../x", "global", "m")).is_err());
+    assert!(GeminiBrain::new(credentials, GeminiConfig::vertex("p", "evil.com#", "m")).is_err());
 }

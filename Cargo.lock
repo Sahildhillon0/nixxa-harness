@@ -1372,10 +1372,12 @@ name = "nixxa-brain"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures",
  "nixxa-contracts",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

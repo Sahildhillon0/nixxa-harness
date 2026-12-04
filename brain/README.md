@@ -37,6 +37,26 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
   written from the documented formats, and every error is checked not to contain the key. Live
   tests (`live_gemini_tool_loop`, `live_openai_tool_loop`) are `#[ignore]`d and run by hand.
 
+## Stage 9 cloud routes (PR D, D-115)
+
+Each brain gains a route; only the URL, the auth and the framing change. The account's
+credentials come from `Credentials::get` as a `CloudSession` (D-114).
+- **Claude on Amazon Bedrock:** `AnthropicConfig::bedrock(region, model)`. `invoke-with-response-stream`,
+  the body without `model`/`stream` and with `anthropic_version: bedrock-2023-05-31`, signed with
+  SigV4 (`common/sigv4.rs`, checked against AWS's test-suite signatures), the response an AWS
+  event stream (`common/eventstream.rs`, both CRC-32s checked).
+- **On Google Vertex AI:** `AnthropicConfig::vertex(project, location, model)` (`streamRawPredict`,
+  `anthropic_version: vertex-2023-10-16`) and `GeminiConfig::vertex(project, location, model)`
+  (`v1beta1`, for function-call ids; reasoning tagged `vertex`), the gcloud token as a bearer.
+- **On Azure / Microsoft Foundry:** `OpenAiConfig::azure(endpoint, deployment)` (`/openai/v1/responses`,
+  reasoning tagged `azure`) and `AnthropicConfig::foundry(endpoint, deployment)`
+  (`/anthropic/v1/messages`), the Entra token as a bearer; only Azure endpoints get it.
+- Regions, projects, locations and endpoints are checked before they go into a URL
+  (`common/cloud.rs`). Cloud steps carry no price; refusal fallbacks and automatic prompt
+  caching are off. `verify` is a one-token request (16 on Azure's Responses API); no cloud lists
+  models here. Tests: `anthropic/cloud_tests.rs` and the Vertex and Azure tests in the Gemini and
+  OpenAI suites. Not run live: issues #37, #38, #39.
+
 ## Stage 3 status
 
 Two providers share `src/providers/common/`:

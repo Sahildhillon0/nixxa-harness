@@ -7,10 +7,12 @@
 pub mod fake;
 mod providers;
 
-pub use providers::anthropic::{AnthropicBrain, AnthropicConfig, DEFAULT_BASE_URL, DEFAULT_MODEL, Effort};
+pub use providers::anthropic::{
+    AnthropicBrain, AnthropicConfig, AnthropicRoute, DEFAULT_BASE_URL, DEFAULT_MODEL, Effort,
+};
 #[cfg(feature = "replay")]
 pub use providers::common::replay::Replay;
-pub use providers::gemini::{GEMINI_URL, GeminiBrain, GeminiConfig};
+pub use providers::gemini::{GEMINI_URL, GeminiBrain, GeminiConfig, VertexRoute};
 pub use providers::openai::{OPENAI_URL, OpenAiBrain, OpenAiConfig};
 pub use providers::openai_compat::{
     EFFORTS, GROQ_URL, MAX_EXTRA_INSTRUCTIONS, MISTRAL_URL, ModelInfo, OPENROUTER_URL, OpenAiCompatBrain,

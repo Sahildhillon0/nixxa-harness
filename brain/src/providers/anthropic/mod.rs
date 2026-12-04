@@ -1,10 +1,14 @@
-//! [`AnthropicBrain`]: Claude through the Messages API, over HTTP with streaming and tool use.
+//! [`AnthropicBrain`]: Claude through the Messages API, over HTTP with streaming and tool use:
+//! from the Claude API with a key, or through a cloud ([`AnthropicRoute`]: Amazon Bedrock, Google
+//! Vertex AI, Microsoft Foundry) with the account's cloud session (D-115).
 
 mod errors;
 mod pricing;
 mod request;
 mod stream;
 
+#[cfg(test)]
+mod cloud_tests;
 #[cfg(test)]
 mod tests;
 
@@ -18,17 +22,20 @@ use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
 use nixxa_contracts::{
-    AccountRef, Brain, BrainError, BrainEvent, BrainInfo, BrainStream, Context, Credential, Credentials,
+    AccountRef, Brain, BrainError, BrainEvent, BrainInfo, BrainStream, CloudSession, Context, Credential, Credentials,
     CredentialsError, ProviderId, Secret,
 };
 
 use self::stream::Decoder;
+use crate::providers::common::cloud::{self, check_azure_endpoint, check_id, vertex_host};
+use crate::providers::common::eventstream;
 use crate::providers::common::history;
-use crate::providers::common::scrub;
-use crate::providers::common::sse::SseParser;
+use crate::providers::common::sigv4;
+use crate::providers::common::sse::{SseEvent, SseParser};
 use crate::providers::common::tools;
 use crate::providers::common::transport::{Http, Method, Request, Response, Transport, header};
 use crate::providers::common::trim;
+use crate::providers::common::{percent_encode, scrub};
 
 /// The model used when neither the config nor the context names one: the current Sonnet.
 pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
@@ -42,6 +49,55 @@ const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const FALLBACK_MODELS: &[&str] = &["claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-1"];
 /// The most of an error response body that is read.
 const MAX_ERROR_BODY: usize = 64 * 1024;
+/// The Messages API version Bedrock takes in the body; models up to 4.6 refuse newer ones there.
+const BEDROCK_VERSION: &str = "bedrock-2023-05-31";
+/// The one Vertex AI takes in the body.
+const VERTEX_VERSION: &str = "vertex-2023-10-16";
+/// The `anthropic-version` Microsoft Foundry documents (and defaults to).
+const FOUNDRY_VERSION: &str = "2023-06-01";
+
+/// Where Claude is reached (D-115).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AnthropicRoute {
+    /// The Claude API, with an API key.
+    #[default]
+    Direct,
+    /// Amazon Bedrock (`InvokeModelWithResponseStream`), signed with the account's AWS keys.
+    /// The model is a Bedrock model or inference profile id (`global.anthropic.claude-…`).
+    Bedrock {
+        /// The AWS region, e.g. `us-east-1`.
+        region: String,
+    },
+    /// Google Vertex AI (`streamRawPredict`), with the account's gcloud token.
+    Vertex {
+        /// The Google Cloud project id.
+        project: String,
+        /// `global`, `us`, `eu` or a region.
+        location: String,
+    },
+    /// Microsoft Foundry (`/anthropic/v1/messages`), with the account's Entra ID token. The
+    /// model is the deployment's name.
+    Foundry {
+        /// `https://<resource>.services.ai.azure.com`.
+        endpoint: String,
+    },
+}
+
+/// How a request is authorised.
+enum Auth {
+    Key(Secret),
+    Cloud(CloudSession),
+}
+
+impl Auth {
+    /// What to scrub from text that came back.
+    fn secret(&self) -> String {
+        match self {
+            Self::Key(key) => key.expose().to_string(),
+            Self::Cloud(session) => cloud::travelling_secret(session),
+        }
+    }
+}
 
 /// How much the model thinks and spends per step (`output_config.effort`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +144,8 @@ pub struct AnthropicConfig {
     pub refusal_fallback: bool,
     /// Effort level; `None` leaves the model's default.
     pub effort: Option<Effort>,
+    /// Where Claude is reached.
+    pub route: AnthropicRoute,
 }
 
 impl Default for AnthropicConfig {
@@ -100,7 +158,46 @@ impl Default for AnthropicConfig {
             prompt_caching: true,
             refusal_fallback: true,
             effort: None,
+            route: AnthropicRoute::Direct,
         }
+    }
+}
+
+impl AnthropicConfig {
+    /// Claude on a cloud: no refusal fallbacks (the Claude API's alone) and no automatic prompt
+    /// caching (not documented on the clouds' Messages endpoints), and no price (each cloud
+    /// prices it its own way).
+    fn cloud(route: AnthropicRoute, model: impl Into<String>) -> Self {
+        Self { model: model.into(), prompt_caching: false, refusal_fallback: false, route, ..Self::default() }
+    }
+
+    /// Claude on Amazon Bedrock in `region`: `model` is a model or inference profile id.
+    pub fn bedrock(region: impl Into<String>, model: impl Into<String>) -> Self {
+        Self::cloud(AnthropicRoute::Bedrock { region: region.into() }, model)
+    }
+
+    /// Claude on Google Vertex AI.
+    pub fn vertex(project: impl Into<String>, location: impl Into<String>, model: impl Into<String>) -> Self {
+        Self::cloud(AnthropicRoute::Vertex { project: project.into(), location: location.into() }, model)
+    }
+
+    /// Claude in Microsoft Foundry: `deployment` is the deployment's name.
+    pub fn foundry(endpoint: impl Into<String>, deployment: impl Into<String>) -> Self {
+        Self::cloud(AnthropicRoute::Foundry { endpoint: endpoint.into() }, deployment)
+    }
+
+    /// The route's settings, checked before they go into a URL.
+    fn checked(mut self) -> Result<Self, BrainError> {
+        match &mut self.route {
+            AnthropicRoute::Direct => {}
+            AnthropicRoute::Bedrock { region } => check_id("AWS region", region)?,
+            AnthropicRoute::Vertex { project, location } => {
+                check_id("Google Cloud project id", project)?;
+                check_id("Vertex AI location", location)?;
+            }
+            AnthropicRoute::Foundry { endpoint } => *endpoint = check_azure_endpoint(endpoint)?,
+        }
+        Ok(self)
     }
 }
 
@@ -121,6 +218,7 @@ impl fmt::Debug for AnthropicBrain {
 impl AnthropicBrain {
     /// A brain that talks to the network.
     pub fn new(credentials: Arc<dyn Credentials>, config: AnthropicConfig) -> Result<Self, BrainError> {
+        let config = config.checked()?;
         let transport = Http::new().map_err(BrainError::Other)?;
         Ok(Self::with_transport(credentials, config, Arc::new(transport)))
     }
@@ -132,14 +230,35 @@ impl AnthropicBrain {
     ) -> Self {
         let mut config = config;
         config.base_url = config.base_url.trim_end_matches('/').to_string();
+        if let AnthropicRoute::Foundry { endpoint } = &mut config.route {
+            *endpoint = endpoint.trim_end_matches('/').to_string();
+        }
         Self { credentials, config, transport }
     }
 
-    /// A cheap live check that `account`'s key works and can use the configured model: reads the
-    /// model's entry from the Models API (no tokens are spent).
+    /// A cheap live check that `account` works and can use the configured model. On the Claude
+    /// API, the model's entry in the Models API (no tokens are spent). On a cloud, which has no
+    /// such API for Claude, a one-token request: the credentials, the region and the model are
+    /// all checked, for the price of a few tokens.
     pub async fn verify(&self, account: &AccountRef) -> Result<(), BrainError> {
-        let key = self.key(account).await?;
-        self.verify_key(&key).await
+        if self.config.route == AnthropicRoute::Direct {
+            let key = self.key(account).await?;
+            return self.verify_key(&key).await;
+        }
+        let auth = Auth::Cloud(cloud::session(&*self.credentials, account).await?);
+        let body = json!({
+            "model": self.config.model,
+            "max_tokens": 1,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Say OK." }],
+        });
+        let request = self.request(&auth, &self.config.model, body, false)?;
+        let response =
+            self.transport.send(request).await.map_err(|err| BrainError::Network(scrub(&err, &auth.secret())))?;
+        if response.status == 200 {
+            return Ok(());
+        }
+        Err(error_response(response, &auth.secret()).await)
     }
 
     /// Like [`AnthropicBrain::verify`], for a key that isn't stored yet (first-run setup checks a
@@ -156,6 +275,94 @@ impl AnthropicBrain {
             return Ok(());
         }
         Err(error_response(response, key.expose()).await)
+    }
+
+    /// How `account` authorises this route's requests.
+    async fn auth(&self, account: &AccountRef) -> Result<Auth, BrainError> {
+        match self.config.route {
+            AnthropicRoute::Direct => self.key(account).await.map(Auth::Key),
+            _ => cloud::session(&*self.credentials, account).await.map(Auth::Cloud),
+        }
+    }
+
+    /// The request for a body built for the Claude API, as this route takes it.
+    fn request(&self, auth: &Auth, model: &str, mut body: Value, fallback: bool) -> Result<Request, BrainError> {
+        let encode = |body: &Value| {
+            serde_json::to_vec(body).map_err(|err| BrainError::Other(format!("could not encode the request: {err}")))
+        };
+        match (&self.config.route, auth) {
+            (AnthropicRoute::Direct, Auth::Key(key)) => Ok(Request {
+                method: Method::Post,
+                url: format!("{}/v1/messages", self.config.base_url),
+                headers: self.headers(key, fallback)?,
+                body: Some(encode(&body)?),
+            }),
+            (
+                AnthropicRoute::Bedrock { region },
+                Auth::Cloud(CloudSession::Aws { access_key_id, secret_access_key, session_token, .. }),
+            ) => {
+                // The model is in the path and the endpoint streams: neither goes in the body.
+                if let Some(fields) = body.as_object_mut() {
+                    fields.remove("model");
+                    fields.remove("stream");
+                    fields.insert("anthropic_version".into(), json!(BEDROCK_VERSION));
+                }
+                let body = encode(&body)?;
+                let url = format!(
+                    "https://bedrock-runtime.{region}.amazonaws.com/model/{}/invoke-with-response-stream",
+                    percent_encode(model)
+                );
+                let fixed = [("content-type", "application/json"), ("accept", "application/vnd.amazon.eventstream")];
+                let keys = sigv4::Keys {
+                    access_key_id: access_key_id.expose(),
+                    secret_access_key: secret_access_key.expose(),
+                    session_token: session_token.as_ref().map(Secret::expose),
+                };
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                let signer = sigv4::Signer { keys, region, service: "bedrock", unix_seconds: now.as_secs() };
+                let signed = sigv4::sign(&signer, "POST", &url, &fixed, &body).map_err(BrainError::Other)?;
+                let mut headers = HeaderMap::new();
+                for (name, value) in fixed {
+                    header(&mut headers, name, value, false).map_err(BrainError::Other)?;
+                }
+                for (name, value) in &signed {
+                    let name: &'static str = match name.as_str() {
+                        "authorization" => "authorization",
+                        "x-amz-security-token" => "x-amz-security-token",
+                        _ => "x-amz-date",
+                    };
+                    header(&mut headers, name, value, name != "x-amz-date").map_err(BrainError::Auth)?;
+                }
+                Ok(Request { method: Method::Post, url, headers, body: Some(body) })
+            }
+            (AnthropicRoute::Vertex { project, location }, Auth::Cloud(session)) => {
+                if let Some(fields) = body.as_object_mut() {
+                    fields.remove("model");
+                    fields.insert("anthropic_version".into(), json!(VERTEX_VERSION));
+                }
+                let model = percent_encode(model).replace("%40", "@");
+                let url = format!(
+                    "https://{}/v1/projects/{project}/locations/{location}/publishers/anthropic/models/{model}:streamRawPredict",
+                    vertex_host(location)
+                );
+                Ok(Request {
+                    method: Method::Post,
+                    url,
+                    headers: bearer_headers(session, None)?,
+                    body: Some(encode(&body)?),
+                })
+            }
+            (AnthropicRoute::Foundry { endpoint }, Auth::Cloud(session)) => Ok(Request {
+                method: Method::Post,
+                url: format!("{endpoint}/anthropic/v1/messages"),
+                headers: bearer_headers(session, Some(FOUNDRY_VERSION))?,
+                body: Some(encode(&body)?),
+            }),
+            (AnthropicRoute::Bedrock { .. }, _) => {
+                Err(BrainError::Auth("Bedrock needs AWS keys, and the account gave something else".into()))
+            }
+            _ => Err(BrainError::Auth("this route and the account's credentials don't match".into())),
+        }
     }
 
     async fn key(&self, account: &AccountRef) -> Result<Secret, BrainError> {
@@ -243,22 +450,22 @@ impl Brain for AnthropicBrain {
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {
         let model = context.model.clone().unwrap_or_else(|| self.config.model.clone());
         let fallback = self.uses_fallback(&model);
-        let key = self.key(&context.account).await?;
+        let auth = self.auth(&context.account).await?;
+        let secret = auth.secret();
         let (body, map) = self.body(&context, &model, fallback)?;
-        let body = serde_json::to_vec(&body)
-            .map_err(|err| BrainError::Other(format!("could not encode the request: {err}")))?;
-        let request = Request {
-            method: Method::Post,
-            url: format!("{}/v1/messages", self.config.base_url),
-            headers: self.headers(&key, fallback)?,
-            body: Some(body),
-        };
-        let response =
-            self.transport.send(request).await.map_err(|err| BrainError::Network(scrub(&err, key.expose())))?;
+        let request = self.request(&auth, &model, body, fallback)?;
+        let response = self.transport.send(request).await.map_err(|err| BrainError::Network(scrub(&err, &secret)))?;
         if response.status != 200 {
-            return Err(error_response(response, key.expose()).await);
+            return Err(error_response(response, &secret).await);
         }
-        Ok(decode(response, Decoder::new(map, model, key.expose().to_string())))
+        let decoder = Decoder::new(map, model, secret.clone());
+        Ok(match &self.config.route {
+            AnthropicRoute::Direct => decode(response, decoder, Framing::Sse),
+            AnthropicRoute::Bedrock { .. } => decode(response, decoder.unpriced(), Framing::EventStream(secret)),
+            AnthropicRoute::Vertex { .. } | AnthropicRoute::Foundry { .. } => {
+                decode(response, decoder.unpriced(), Framing::Sse)
+            }
+        })
     }
 }
 
@@ -275,17 +482,82 @@ async fn error_response(response: Response, key: &str) -> BrainError {
     errors::from_status(status, retry_after.as_deref(), &bytes, key)
 }
 
+/// A cloud's request headers: its bearer token, JSON, and `anthropic-version` where it goes in a
+/// header.
+fn bearer_headers(session: &CloudSession, version: Option<&str>) -> Result<HeaderMap, BrainError> {
+    let mut headers = HeaderMap::new();
+    header(&mut headers, "authorization", &format!("Bearer {}", cloud::bearer(session)?), true)
+        .map_err(BrainError::Auth)?;
+    header(&mut headers, "content-type", "application/json", false).map_err(BrainError::Other)?;
+    if let Some(version) = version {
+        header(&mut headers, "anthropic-version", version, false).map_err(BrainError::Other)?;
+    }
+    Ok(headers)
+}
+
+/// How the response's events are framed.
+enum Framing {
+    /// Server-sent events: the Claude API, Vertex AI, Foundry.
+    Sse,
+    /// AWS event stream (Bedrock), each chunk an event's JSON in base64; with the secret to
+    /// scrub from an exception's message.
+    EventStream(String),
+}
+
+/// Bedrock's event stream message → the Claude API's event, or the error it carries.
+fn bedrock_event(message: &eventstream::Message, secret: &str) -> Result<Option<SseEvent>, BrainError> {
+    use base64::Engine;
+    let said = || {
+        let value: Value = serde_json::from_slice(&message.payload).unwrap_or(Value::Null);
+        scrub(value["message"].as_str().or(message.header(":error-message")).unwrap_or("no message"), secret)
+    };
+    match message.header(":message-type") {
+        Some("event") if message.header(":event-type") == Some("chunk") => {
+            let malformed = || BrainError::Provider("malformed response stream: a Bedrock chunk can't be read".into());
+            let value: Value = serde_json::from_slice(&message.payload).map_err(|_| malformed())?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(value["bytes"].as_str().ok_or_else(malformed)?)
+                .map_err(|_| malformed())?;
+            let data = String::from_utf8(bytes).map_err(|_| malformed())?;
+            let event =
+                serde_json::from_str::<Value>(&data).map_err(|_| malformed())?["type"].as_str().map(str::to_string);
+            Ok(Some(SseEvent { event, data }))
+        }
+        Some("event") => Ok(None),
+        Some("exception") => Err(match message.header(":exception-type").unwrap_or("exception") {
+            "throttlingException" => BrainError::RateLimited { retry_after_ms: None },
+            kind => BrainError::Provider(format!("Bedrock {kind}: {}", said())),
+        }),
+        _ => Err(BrainError::Provider(format!(
+            "Bedrock error {}: {}",
+            message.header(":error-code").unwrap_or("unknown"),
+            said()
+        ))),
+    }
+}
+
 /// The response body as a stream of brain events. The first `Err` ends it.
-fn decode(response: Response, decoder: Decoder) -> BrainStream {
+fn decode(response: Response, decoder: Decoder, framing: Framing) -> BrainStream {
     struct State {
         body: futures::stream::BoxStream<'static, Result<bytes::Bytes, String>>,
         parser: SseParser,
+        frames: Option<(eventstream::Parser, String)>,
         decoder: Decoder,
         queue: VecDeque<Result<BrainEvent, BrainError>>,
         done: bool,
     }
-    let state =
-        State { body: response.body, parser: SseParser::default(), decoder, queue: VecDeque::new(), done: false };
+    let frames = match framing {
+        Framing::Sse => None,
+        Framing::EventStream(secret) => Some((eventstream::Parser::default(), secret)),
+    };
+    let state = State {
+        body: response.body,
+        parser: SseParser::default(),
+        frames,
+        decoder,
+        queue: VecDeque::new(),
+        done: false,
+    };
     Box::pin(futures::stream::unfold(state, |mut state| async move {
         loop {
             if let Some(item) = state.queue.pop_front() {
@@ -299,6 +571,26 @@ fn decode(response: Response, decoder: Decoder) -> BrainStream {
                 return None;
             }
             match state.body.next().await {
+                Some(Ok(chunk)) if state.frames.is_some() => {
+                    let (frames, secret) = state.frames.as_mut().expect("checked");
+                    match frames.push(&chunk) {
+                        Ok(messages) => {
+                            for message in &messages {
+                                match bedrock_event(message, secret) {
+                                    Ok(Some(event)) => state.queue.extend(state.decoder.on_event(event)),
+                                    Ok(None) => {}
+                                    Err(err) => state.queue.push_back(Err(err)),
+                                }
+                            }
+                            if state.decoder.finished() {
+                                state.done = true;
+                            }
+                        }
+                        Err(why) => state
+                            .queue
+                            .push_back(Err(BrainError::Provider(format!("malformed response stream: {why}")))),
+                    }
+                }
                 Some(Ok(chunk)) => match state.parser.push(&chunk) {
                     Ok(events) => {
                         for event in events {
