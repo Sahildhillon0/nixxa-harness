@@ -28,10 +28,13 @@ local-model profiles; D, the cloud routes (Bedrock, Vertex AI, Azure).
   (D-098); Gemini through its native API, with thought signatures (D-099); OpenAI through the
   Responses API (D-100); Mistral, Groq and custom servers with their quirks (D-101); setup entries
   and env accounts for each (D-102).
-- PR C1, accounts (in review): usage kept per account, an interrupted step's as unknown, never
+- PR C1, accounts (merged, #35): usage kept per account, an interrupted step's as unknown, never
   zero (D-103); switching accounts within a session (D-104); pins outside the workspace (D-105);
   the accounts screen, `ctrl-a` (D-106); a tool call that can't run goes back to the model
   (D-107); tool-call ids every provider takes back (D-108); the Stage 9 exit test.
+- PR C2, local-model profiles (in review): the context the server has loaded (D-109); profiles
+  and presets, `e` on the accounts screen (D-110); prompted tool calls (D-111); local steps cost
+  nothing (D-112); keychain writes read back (D-113).
 
 **Stage 8 — Plan mode and the verify loop: done (PR #31).** Stage 7 is done.
 
