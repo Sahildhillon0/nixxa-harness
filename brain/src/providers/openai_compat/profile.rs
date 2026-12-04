@@ -127,18 +127,16 @@ pub enum ServerContext {
     Unknown,
 }
 
-/// What a model not loaded yet is assumed to get, for its first step: LM Studio's and Ollama's
-/// default context.
-pub const UNLOADED_CONTEXT: u64 = 4_096;
-
 impl ServerContext {
     /// The context window to trim to: the loaded size, capped by the profile; for a model not
-    /// loaded, [`UNLOADED_CONTEXT`]; when the server doesn't say, the profile's or `fallback`.
-    pub fn window(self, profile: Option<u64>, fallback: u64) -> u64 {
+    /// loaded, the profile's (the user said what their server loads it at; the next step reads the
+    /// real size); when the server doesn't say, the profile's or `fallback`. `None`: not loaded and
+    /// no profile value, so the size isn't known and isn't guessed (D-109).
+    pub fn window(self, profile: Option<u64>, fallback: u64) -> Option<u64> {
         match self {
-            Self::Loaded(n) => profile.map_or(n, |cap| cap.min(n)),
-            Self::NotLoaded { .. } => profile.map_or(UNLOADED_CONTEXT, |cap| cap.min(UNLOADED_CONTEXT)),
-            Self::Unknown => profile.unwrap_or(fallback),
+            Self::Loaded(n) => Some(profile.map_or(n, |cap| cap.min(n))),
+            Self::NotLoaded { .. } => profile,
+            Self::Unknown => Some(profile.unwrap_or(fallback)),
         }
     }
 }
@@ -178,12 +176,14 @@ mod tests {
 
     #[test]
     fn the_window_is_the_loaded_size_capped_by_the_profile() {
-        assert_eq!(ServerContext::Loaded(8_192).window(None, 32_768), 8_192);
-        assert_eq!(ServerContext::Loaded(131_072).window(Some(16_384), 32_768), 16_384);
-        assert_eq!(ServerContext::Loaded(8_192).window(Some(16_384), 32_768), 8_192, "never more than loaded");
-        assert_eq!(ServerContext::NotLoaded { max: Some(131_072) }.window(None, 32_768), 4_096);
-        assert_eq!(ServerContext::Unknown.window(None, 32_768), 32_768);
-        assert_eq!(ServerContext::Unknown.window(Some(65_536), 32_768), 65_536);
+        assert_eq!(ServerContext::Loaded(8_192).window(None, 32_768), Some(8_192));
+        assert_eq!(ServerContext::Loaded(131_072).window(Some(16_384), 32_768), Some(16_384));
+        assert_eq!(ServerContext::Loaded(8_192).window(Some(16_384), 32_768), Some(8_192), "never more than loaded");
+        let idle = ServerContext::NotLoaded { max: Some(131_072) };
+        assert_eq!(idle.window(Some(32_768), 32_768), Some(32_768), "not loaded: what the user said it loads at");
+        assert_eq!(idle.window(None, 32_768), None, "not loaded, nothing said: not guessed");
+        assert_eq!(ServerContext::Unknown.window(None, 32_768), Some(32_768));
+        assert_eq!(ServerContext::Unknown.window(Some(65_536), 32_768), Some(65_536));
     }
 
     #[test]

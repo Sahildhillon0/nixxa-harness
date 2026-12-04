@@ -20,6 +20,7 @@ mod tests;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -190,6 +191,25 @@ pub struct OpenAiCompatBrain {
     credentials: Arc<dyn Credentials>,
     config: OpenAiCompatConfig,
     transport: Arc<dyn Transport>,
+    /// Which server's API last said the context (1 + its place in [`Server::ALL`]), asked first
+    /// next time; 0 until one has.
+    answered: AtomicUsize,
+}
+
+/// How long a question about the context may take: a server that hangs on a path it doesn't
+/// know must not hold up the step for the profile's read timeout.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The servers whose own APIs say what context a model is loaded with.
+#[derive(Clone, Copy)]
+enum Server {
+    LmStudio,
+    Ollama,
+    LlamaCpp,
+}
+
+impl Server {
+    const ALL: [Self; 3] = [Self::LmStudio, Self::Ollama, Self::LlamaCpp];
 }
 
 impl fmt::Debug for OpenAiCompatBrain {
@@ -211,7 +231,7 @@ impl OpenAiCompatBrain {
         config: OpenAiCompatConfig,
         transport: Arc<dyn Transport>,
     ) -> Self {
-        Self { credentials, config, transport }
+        Self { credentials, config, transport, answered: AtomicUsize::new(0) }
     }
 
     /// The models the account's server offers.
@@ -321,26 +341,34 @@ impl OpenAiCompatBrain {
     async fn server_context(&self, endpoint: &Endpoint, model: &str) -> ServerContext {
         // The servers' own APIs sit beside `/v1`.
         let root = endpoint.base_url.strip_suffix("/v1").unwrap_or(&endpoint.base_url).to_string();
+        let at = Endpoint { base_url: root, key: endpoint.key.clone(), local: endpoint.local };
         let ask = |path: String| {
-            let root = root.clone();
+            let at = &at;
             async move {
-                let at = Endpoint { base_url: root, key: endpoint.key.clone(), local: endpoint.local };
-                let response = self.send(&at, Method::Get, &path, None).await.ok()?;
-                if response.status != 200 {
-                    return None;
-                }
-                serde_json::from_slice::<Value>(&read_body(response.body).await).ok()
+                let answer = async {
+                    let response = self.send(at, Method::Get, &path, None).await.ok()?;
+                    if response.status != 200 {
+                        return None;
+                    }
+                    serde_json::from_slice::<Value>(&read_body(response.body).await).ok()
+                };
+                tokio::time::timeout(PROBE_TIMEOUT, answer).await.ok().flatten()
             }
         };
         let id = model.split('/').map(percent_encode).collect::<Vec<_>>().join("/");
-        if let Some(found) = ask(format!("api/v0/models/{id}")).await.as_ref().and_then(profile::from_lm_studio) {
-            return found;
-        }
-        if let Some(found) = ask("api/ps".into()).await.as_ref().and_then(|v| profile::from_ollama(v, model)) {
-            return found;
-        }
-        if let Some(found) = ask("props".into()).await.as_ref().and_then(profile::from_llama_cpp) {
-            return found;
+        let last = self.answered.load(Ordering::Relaxed);
+        let mut order: Vec<usize> = (0..Server::ALL.len()).collect();
+        order.sort_by_key(|i| *i + 1 != last);
+        for i in order {
+            let found = match Server::ALL[i] {
+                Server::LmStudio => ask(format!("api/v0/models/{id}")).await.as_ref().and_then(profile::from_lm_studio),
+                Server::Ollama => ask("api/ps".into()).await.as_ref().and_then(|v| profile::from_ollama(v, model)),
+                Server::LlamaCpp => ask("props".into()).await.as_ref().and_then(profile::from_llama_cpp),
+            };
+            if let Some(found) = found {
+                self.answered.store(i + 1, Ordering::Relaxed);
+                return found;
+            }
         }
         ServerContext::Unknown
     }
@@ -423,6 +451,13 @@ impl Brain for OpenAiCompatBrain {
             self.server_context(&endpoint, &model)
                 .await
                 .window(self.config.profile.context_window, self.config.context_window)
+                .ok_or_else(|| {
+                    BrainError::Provider(format!(
+                        "`{model}` isn't loaded on the server, so the context it will get isn't known; load it \
+                         (LM Studio: load the model; Ollama: run it once), or set its context window in its \
+                         profile (ctrl-a, then e) to what the server loads it at"
+                    ))
+                })?
         } else {
             self.config.context_window
         };

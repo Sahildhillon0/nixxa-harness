@@ -809,6 +809,25 @@ fn small_output() -> crate::Profile {
     crate::Profile { max_output_tokens: Some(1_024), ..crate::Profile::default() }
 }
 
+/// Ollama unloads an idle model after five minutes and LM Studio after a JIT model's TTL, so a
+/// model not loaded is common. Its size is the profile's when the user set one, never guessed.
+#[tokio::test]
+async fn a_model_not_loaded_runs_at_the_profiles_window_or_says_it_isnt_loaded() {
+    let set = crate::Profile { context_window: Some(32_768), max_output_tokens: Some(8_192), ..Default::default() };
+    let fixtures = Fixtures::with(vec![lm_studio(None), fixture("text.sse")]);
+    ok(collect(&profiled(&fixtures, set), long_history()).await);
+    let body = fixtures.sent()[1].body.clone().unwrap();
+    assert_eq!(body["max_tokens"], 8_192, "half of 32k: the preset's answer fits");
+    assert_eq!(body["messages"].to_string().matches(&"x".repeat(20_000)).count(), 2, "sized to 32k, not 4k");
+
+    let fixtures = Fixtures::with(vec![lm_studio(None)]);
+    let Err(BrainError::Provider(why)) = profiled(&fixtures, small_output()).think(hello()).await else {
+        panic!("a model not loaded, with no window set, isn't sized by a guess")
+    };
+    assert!(why.contains("isn't loaded") && why.contains("ctrl-a, then e"), "{why}");
+    assert_eq!(fixtures.sent().len(), 1, "no chat request");
+}
+
 #[tokio::test]
 async fn a_local_model_is_trimmed_to_the_context_it_is_loaded_with() {
     // Loaded at 8k: the two long exchanges don't fit and go.
@@ -857,6 +876,45 @@ async fn ollama_says_through_api_ps_and_a_context_too_small_for_nixxa_is_said() 
         "{err}"
     );
     assert_eq!(fixtures.sent().len(), 1, "nothing sent to the model");
+}
+
+/// A server that never answers LM Studio's path: Ollama's own server, say, behind a proxy.
+struct HangsOnLmStudio(Arc<Fixtures>);
+
+#[async_trait]
+impl Transport for HangsOnLmStudio {
+    async fn send(&self, request: Request) -> Result<Response, String> {
+        if request.url.contains("/api/v0/") {
+            std::future::pending::<()>().await;
+        }
+        self.0.send(request).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_hangs_on_a_probe_doesnt_hold_up_the_step_and_the_one_that_answered_is_asked_first() {
+    let ps = json!({ "models": [{ "name": "openai/gpt-oss-20b", "context_length": 8_192 }] });
+    let fixtures = Fixtures::with(vec![
+        json_canned(200, ps.clone()),
+        fixture("text.sse"),
+        json_canned(200, ps),
+        fixture("text.sse"),
+    ]);
+    let brain = OpenAiCompatBrain::with_transport(
+        Arc::new(OneAccount(local(), Credential::Local { base_url: format!("{LOCAL_URL}/") })),
+        OpenAiCompatConfig::local("openai/gpt-oss-20b", small_output()),
+        Arc::new(HangsOnLmStudio(fixtures.clone())),
+    );
+    let started = tokio::time::Instant::now();
+    ok(collect(&brain, hello()).await);
+    let waited = started.elapsed();
+    assert!(waited >= super::PROBE_TIMEOUT && waited < super::PROBE_TIMEOUT * 2, "{waited:?}");
+    let started = tokio::time::Instant::now();
+    ok(collect(&brain, hello()).await);
+    assert!(started.elapsed() < super::PROBE_TIMEOUT, "Ollama, which answered, is asked first");
+    let urls: Vec<String> = fixtures.sent().into_iter().map(|s| s.url).collect();
+    assert_eq!(urls[0], "http://localhost:1234/api/ps");
+    assert_eq!(urls[2], "http://localhost:1234/api/ps", "{urls:?}");
 }
 
 #[tokio::test]
@@ -916,6 +974,23 @@ async fn a_prompted_model_gets_its_tools_in_words_and_its_json_block_is_the_call
     let fixtures = Fixtures::with(vec![lm_studio(Some(32_768)), answer("All done.")]);
     let events = ok(collect(&profiled(&fixtures, prompted), hello()).await);
     assert_eq!(intents(&events), [Intent::Say { text: "All done.".into() }, Intent::Done { summary: "done".into() }]);
+}
+
+/// A block that names a tool but isn't valid JSON goes back to the model to write again; the
+/// turn goes on (D-107, D-111).
+#[tokio::test]
+async fn a_prompted_call_written_wrong_goes_back_to_the_model() {
+    let prompted = crate::Profile { tool_mode: crate::ToolMode::Prompted, ..small_output() };
+    let reply = "Reading.\n```json\n{\"tool\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}\n```";
+    let fixtures = Fixtures::with(vec![lm_studio(Some(32_768)), answer(reply)]);
+    let events = ok(collect(&profiled(&fixtures, prompted), hello()).await);
+    let said = intents(&events);
+    assert_eq!(said[0], Intent::Say { text: "Reading.".into() });
+    let Intent::Act { request } = &said[1] else { panic!("{said:?}") };
+    let nixxa_contracts::Action::Unavailable { tool, why, .. } = &request.action else { panic!("{request:?}") };
+    assert_eq!(tool, "read_file");
+    assert!(why.contains("isn't valid JSON") && why.contains("Write it again"), "{why}");
+    assert_eq!(said.len(), 2, "not done: the model gets it back");
 }
 
 /// gpt-oss writes its calls in a format of its own; with no tools declared, LM Studio drops them
