@@ -1280,17 +1280,21 @@ fn draw_profile(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
         ),
         Ok(ServerContext::NotLoaded { max }) => (
             format!(
-                "Not loaded yet: the server loads it at its own default on the next request; {} tokens are assumed \
-                 until then{}.",
-                nixxa_brain::ServerContext::NotLoaded { max: *max }.window(cap, 0),
-                max.map(|m| format!(" (the model takes up to {m})")).unwrap_or_default()
+                "Not loaded yet{}: {}",
+                max.map(|m| format!(" (the model takes up to {m} tokens)")).unwrap_or_default(),
+                match cap {
+                    Some(cap) => format!("{cap} tokens are assumed (the context window below) until it is."),
+                    None => "load it, or set the context window below to what the server loads it at; until \
+                             then Nixxa can't size a request for it."
+                        .to_string(),
+                }
             ),
             theme.pending(),
         ),
         Ok(ServerContext::Unknown) => (
             format!(
                 "The server doesn't say what context it loads with: {} tokens are assumed (the context window below).",
-                ServerContext::Unknown.window(cap, 32_768)
+                cap.unwrap_or(32_768)
             ),
             theme.pending(),
         ),
