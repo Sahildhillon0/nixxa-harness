@@ -1198,9 +1198,9 @@ Every stage ends with something that runs and a checklist that must be true befo
     models and Claude on Azure / Microsoft Foundry; a setup form per cloud. **Not run live**
     (no account at hand): issues #37 (Bedrock), #38 (Vertex AI), #39 (Azure) ask for it. Gaps:
     Bedrock API keys and non-Claude models, Foundry's non-OpenAI models, Azure API keys, model
-    listing. In review.
+    listing. Merged (PR #40).
 
-### Stage 10 — Code intelligence
+### Stage 10 — Code intelligence *(in progress)*
 - **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and
   hover as actions.
 - **The repo map.**
