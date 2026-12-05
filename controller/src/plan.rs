@@ -7,11 +7,15 @@ use nixxa_contracts::{
 };
 
 /// The sandbox actions investigation may use: they read, and change nothing.
-pub(crate) const READ_ONLY: [SandboxActionKind; 4] = [
+pub(crate) const READ_ONLY: [SandboxActionKind; 8] = [
     SandboxActionKind::ReadFile,
     SandboxActionKind::ListDir,
     SandboxActionKind::JobStatus,
     SandboxActionKind::JobOutput,
+    SandboxActionKind::Diagnostics,
+    SandboxActionKind::Definition,
+    SandboxActionKind::References,
+    SandboxActionKind::Hover,
 ];
 
 /// Told when the agent tries anything else while planning.
@@ -216,6 +220,8 @@ mod tests {
             },
         };
         assert!(reads_only(&read, &tools));
+        let lsp = Action::Sandbox { action: SandboxAction::Diagnostics { paths: vec!["a.rs".into()] } };
+        assert!(reads_only(&lsp, &tools), "the language server only reads (#8)");
         assert!(!reads_only(&exec, &tools), "commands aren't investigation (D-083)");
         assert!(reads_only(&call("search"), &tools));
         assert!(!reads_only(&call("write"), &tools), "a mutating tool");
