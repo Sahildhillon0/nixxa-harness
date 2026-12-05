@@ -26,8 +26,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use nixxa_contracts::{Outcome, SandboxAction, SandboxEvent, TerminalSize};
 
-/// The protocol version both ends must agree on. 5: `Patch`, and reads carry the file's hash.
-pub(crate) const VERSION: u32 = 5;
+use crate::lsp::LspConfig;
+
+/// The protocol version both ends must agree on. 6: language servers (`Limits::lsp`, and the
+/// language-server actions); 5: `Patch`, and reads carry the file's hash.
+pub(crate) const VERSION: u32 = 6;
 
 /// The largest frame either end sends or accepts, in bytes (the JSON body, without the prefix).
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -59,6 +62,8 @@ pub(crate) struct Limits {
     pub job_prefix: String,
     /// Whether commands get the network proxy (the policy isn't `Off`).
     pub network: bool,
+    /// The language servers: their commands and time limits.
+    pub lsp: LspConfig,
 }
 
 /// Per-process resource limits (`setrlimit`, soft = hard, so a command can't raise them).
@@ -309,6 +314,7 @@ mod tests {
             max_background_jobs: 14,
             job_prefix: "2-".into(),
             network: true,
+            lsp: crate::lsp::LspConfig::default(),
         }
     }
 

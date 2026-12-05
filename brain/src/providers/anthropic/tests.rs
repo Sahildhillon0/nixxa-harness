@@ -386,6 +386,10 @@ async fn the_request_carries_key_version_tools_caching_and_fallback() {
             "job_status",
             "job_output",
             "job_stop",
+            "diagnostics",
+            "find_definition",
+            "find_references",
+            "hover",
             "notes__search"
         ]
     );

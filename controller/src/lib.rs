@@ -22,6 +22,7 @@
 #![warn(missing_docs)]
 
 mod checks;
+mod diagnostics;
 mod jobs;
 mod network;
 mod plan;
@@ -55,6 +56,9 @@ pub const DEFAULT_MAX_WAKES: u32 = 3;
 /// How long the controller waits, once a job it should wake the agent for has ended, for others
 /// ending close behind it: they all go into one turn.
 pub const DEFAULT_WAKE_DELAY: Duration = Duration::from_secs(1);
+/// How long the controller waits for the language server to report on a file the agent edited
+/// before it goes on without (#8).
+pub const DEFAULT_DIAGNOSTICS_WAIT: Duration = Duration::from_secs(10);
 
 /// What opens a turn the controller starts itself (D-068). The job notes follow it.
 const WAKE: &str = "This turn started without a message from the user: background jobs you started have ended \
@@ -218,6 +222,9 @@ pub struct ControllerConfig {
     pub checks_still_confirmed: Option<StillConfirmed>,
     /// How much a loop of checks and fix turns may take (D-086).
     pub check_budget: CheckBudget,
+    /// How long to wait for the language server's diagnostics of an edited file: past it, Nixxa
+    /// says so and goes on (#8).
+    pub diagnostics_wait: Duration,
 }
 
 impl ControllerConfig {
@@ -241,6 +248,7 @@ impl ControllerConfig {
             checks: Vec::new(),
             check_budget: CheckBudget::default(),
             checks_still_confirmed: None,
+            diagnostics_wait: DEFAULT_DIAGNOSTICS_WAIT,
         }
     }
 }
@@ -350,6 +358,10 @@ pub struct Controller {
     failing: Vec<String>,
     /// Plans proposed so far in the session: each plan's steps get ids of their own.
     plans: u64,
+    /// What the language server said about the files the agent edited (#8).
+    watch: diagnostics::Watch,
+    /// The files a patch or a write changed in this turn.
+    edited: Vec<String>,
 }
 
 impl Controller {
@@ -386,6 +398,8 @@ impl Controller {
             fixing: false,
             failing: Vec::new(),
             plans: 0,
+            watch: diagnostics::Watch::default(),
+            edited: Vec::new(),
         }
     }
 
@@ -713,7 +727,7 @@ impl Controller {
     /// runs them; returns the note for a fix turn when they fail and the budget allows one.
     async fn after_turn(&mut self, turn: &TurnId) -> Option<String> {
         let fixing = std::mem::take(&mut self.fixing);
-        if self.config.checks.is_empty() || self.session.is_none() {
+        if (self.config.checks.is_empty() && !self.lsp_available()) || self.session.is_none() {
             return None;
         }
         if !self.changed().await {
@@ -729,7 +743,7 @@ impl Controller {
             }
             return None;
         }
-        if let Some(still) = &self.config.checks_still_confirmed {
+        if let Some(still) = self.config.checks_still_confirmed.as_ref().filter(|_| !self.config.checks.is_empty()) {
             if !(still.0)(&self.config.checks) {
                 // Off until the user confirms them again; the harness finds the change after
                 // this turn and asks.
@@ -747,7 +761,13 @@ impl Controller {
         }
         let now = std::time::Instant::now();
         self.spend.started.get_or_insert(now);
-        let ran = self.run_checks(turn).await;
+        let mut ran = self.run_checks(turn).await;
+        ran.extend(self.lsp_check(turn).await);
+        if ran.is_empty() {
+            self.spend = checks::Spend::default();
+            self.failing.clear();
+            return None;
+        }
         let failing = checks::failing(&ran);
         if failing.is_empty() {
             let commands: Vec<&str> = ran.iter().map(|check| check.command.as_str()).collect();
@@ -1219,6 +1239,7 @@ impl Controller {
     /// follow at its first step.
     async fn run_turn(&mut self, opening: Opening, turn: &TurnId) {
         self.files_changed = false;
+        self.edited.clear();
         self.plan_ran = false;
         self.fixing = matches!(opening, Opening::Fix(_));
         self.turn_start = None;
@@ -1461,6 +1482,10 @@ impl Controller {
             if let Action::Sandbox { action } = &request.action {
                 if action.changes_files() {
                     self.files_changed = true;
+                    if let Some(path) = diagnostics::edit_path(action) {
+                        let path = path.to_string();
+                        self.lsp_baseline(turn, &path).await;
+                    }
                     let cancel = self.cancel.clone();
                     match cancellable(&cancel, self.checkpoint(turn, Some(&request))).await {
                         Some(taken) => checkpoint = taken,
@@ -1502,7 +1527,19 @@ impl Controller {
             }
         };
         let outcome = observation.outcome.clone();
+        let edited = match (&verdict, &outcome, &request.action) {
+            (Verdict::Allow, Outcome::Written { .. } | Outcome::Patched { .. }, Action::Sandbox { action }) => {
+                diagnostics::edit_path(action).map(str::to_string)
+            }
+            _ => None,
+        };
         self.finish_action(turn, request, verdict, observation, checkpoint).await;
+        if let Some(path) = edited {
+            if !self.edited.contains(&path) {
+                self.edited.push(path.clone());
+            }
+            self.lsp_after_edit(turn, &path).await;
+        }
         (flow, outcome)
     }
 
@@ -1712,7 +1749,18 @@ impl Controller {
             Outcome::Recorded { location: Some(text) }
             | Outcome::Denied { reason: text }
             | Outcome::Failed { message: text } => clean(text),
-            Outcome::Recorded { location: None } | Outcome::Written { .. } | Outcome::Started { .. } => {}
+            Outcome::Diagnostics { diagnostics, .. } => {
+                for diagnostic in diagnostics {
+                    clean(&mut diagnostic.path);
+                    clean(&mut diagnostic.message);
+                }
+            }
+            Outcome::Locations { locations } => locations.iter_mut().for_each(|location| clean(&mut location.path)),
+            Outcome::Hover { text: Some(text) } | Outcome::NoLanguageServer { why: text } => clean(text),
+            Outcome::Hover { text: None }
+            | Outcome::Recorded { location: None }
+            | Outcome::Written { .. }
+            | Outcome::Started { .. } => {}
         }
         let network = RedactionSource::NetworkRequest { action: observation.action_id.clone() };
         for request in &mut observation.network {

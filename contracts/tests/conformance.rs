@@ -174,6 +174,20 @@ struct MemSandbox {
     protects: bool,
     protect_bug: Option<ProtectBug>,
     protected: Mutex<Vec<String>>,
+    /// Answers the language-server actions (there is no server: a valid query is `Failed`). Not a bug.
+    lsp: bool,
+    lsp_bug: Option<LspBug>,
+}
+
+/// One way to get the language-server actions wrong.
+#[derive(Clone, Copy, PartialEq)]
+enum LspBug {
+    /// Lists only `Diagnostics` of the four kinds.
+    PartialKinds,
+    /// Answers for a path outside the workspace.
+    AnswersEscapes,
+    /// A query leaves a file behind (a server's cache).
+    WritesAFile,
 }
 
 /// One way to get protected paths wrong.
@@ -443,6 +457,35 @@ impl MemSandbox {
         policy.protecting(path).is_some()
     }
 
+    fn lsp(&self, id: ActionId, action: &SandboxAction) -> Result<Observation, SandboxError> {
+        if !self.lsp {
+            return Err(SandboxError::Unsupported("no language servers here".into()));
+        }
+        let (paths, position) = match action {
+            SandboxAction::Diagnostics { paths } if paths.is_empty() => {
+                return Ok(Observation::failed(id, "Diagnostics needs at least one path"));
+            }
+            SandboxAction::Diagnostics { paths } => (paths.clone(), None),
+            SandboxAction::Definition { path, position }
+            | SandboxAction::Hover { path, position }
+            | SandboxAction::References { path, position, .. } => (vec![path.clone()], Some(*position)),
+            _ => unreachable!(),
+        };
+        if self.lsp_bug != Some(LspBug::AnswersEscapes) && paths.iter().any(|path| self.confine(path).is_none()) {
+            return Ok(Observation::failed(id, "path is outside the workspace"));
+        }
+        if position.is_some_and(|p| p.line == 0 || p.column == 0) {
+            return Ok(Observation::failed(id, "lines and columns count from 1"));
+        }
+        if self.lsp_bug == Some(LspBug::WritesAFile) {
+            self.files.lock().unwrap().insert("conformance/.cache".into(), String::new());
+        }
+        if self.lsp_bug == Some(LspBug::AnswersEscapes) {
+            return Ok(Observation::new(id, Outcome::Hover { text: None }));
+        }
+        Ok(Observation::new(id, Outcome::NoLanguageServer { why: "`mem-ls` is not installed".into() }))
+    }
+
     fn confine(&self, path: &str) -> Option<String> {
         if self.no_confinement {
             return Some(path.to_owned());
@@ -457,6 +500,31 @@ impl MemSandbox {
 #[async_trait]
 impl Sandbox for MemSandbox {
     fn capabilities(&self) -> SandboxCapabilities {
+        let mut actions = if self.jobs {
+            SandboxActionKind::ALL.to_vec()
+        } else if self.echo_exec || self.wedge_on_drop || self.job_bug.is_some() {
+            vec![
+                SandboxActionKind::Exec,
+                SandboxActionKind::ReadFile,
+                SandboxActionKind::WriteFile,
+                SandboxActionKind::Patch,
+                SandboxActionKind::ListDir,
+            ]
+        } else {
+            vec![
+                SandboxActionKind::ReadFile,
+                SandboxActionKind::WriteFile,
+                SandboxActionKind::Patch,
+                SandboxActionKind::ListDir,
+            ]
+        };
+        actions.retain(|kind| !kind.is_lsp());
+        if self.lsp {
+            match self.lsp_bug {
+                Some(LspBug::PartialKinds) => actions.push(SandboxActionKind::Diagnostics),
+                _ => actions.extend(SandboxActionKind::LSP),
+            }
+        }
         SandboxCapabilities {
             backend: "memory".into(),
             isolated: true,
@@ -468,24 +536,8 @@ impl Sandbox for MemSandbox {
             jobs: self.jobs,
             terminal: self.terminal,
             checkpoints: self.checkpoints,
-            actions: if self.jobs {
-                SandboxActionKind::ALL.to_vec()
-            } else if self.echo_exec || self.wedge_on_drop || self.job_bug.is_some() {
-                vec![
-                    SandboxActionKind::Exec,
-                    SandboxActionKind::ReadFile,
-                    SandboxActionKind::WriteFile,
-                    SandboxActionKind::Patch,
-                    SandboxActionKind::ListDir,
-                ]
-            } else {
-                vec![
-                    SandboxActionKind::ReadFile,
-                    SandboxActionKind::WriteFile,
-                    SandboxActionKind::Patch,
-                    SandboxActionKind::ListDir,
-                ]
-            },
+            lsp: self.lsp,
+            actions,
         }
     }
     async fn set_network(&self, policy: NetworkPolicy) -> Result<(), SandboxError> {
@@ -543,6 +595,10 @@ impl Sandbox for MemSandbox {
             SandboxAction::JobStatus { .. } | SandboxAction::JobOutput { .. } | SandboxAction::JobStop { .. } => {
                 return Err(SandboxError::Unsupported("job".into()));
             }
+            SandboxAction::Diagnostics { .. }
+            | SandboxAction::Definition { .. }
+            | SandboxAction::References { .. }
+            | SandboxAction::Hover { .. } => return self.lsp(id, &action),
             SandboxAction::ReadFile { path }
             | SandboxAction::WriteFile { path, .. }
             | SandboxAction::Patch { path, .. }
@@ -619,7 +675,11 @@ impl Sandbox for MemSandbox {
                 }
                 Outcome::Listing { entries }
             }
-            SandboxAction::Exec { .. } => unreachable!(),
+            SandboxAction::Exec { .. }
+            | SandboxAction::Diagnostics { .. }
+            | SandboxAction::Definition { .. }
+            | SandboxAction::References { .. }
+            | SandboxAction::Hover { .. } => unreachable!(),
         };
         Ok(Observation::new(id, outcome))
     }
@@ -1345,6 +1405,33 @@ fn sandbox_suite_catches_a_patch_that_takes_the_first_of_several_matches() {
 #[should_panic(expected = "all the edits apply, or none do")]
 fn sandbox_suite_catches_a_partly_applied_patch() {
     block_on(conformance::sandbox::run(|| with_patch_bug(PatchBug::Partial)));
+}
+
+#[test]
+fn sandbox_reference_with_lsp_passes() {
+    block_on(conformance::sandbox::run(|| MemSandbox { lsp: true, ..Default::default() }));
+}
+
+fn with_lsp_bug(bug: LspBug) -> MemSandbox {
+    MemSandbox { lsp: true, lsp_bug: Some(bug), ..Default::default() }
+}
+
+#[test]
+#[should_panic(expected = "must be listed exactly when `lsp` is set")]
+fn sandbox_suite_catches_only_some_language_server_kinds_listed() {
+    block_on(conformance::sandbox::run(|| with_lsp_bug(LspBug::PartialKinds)));
+}
+
+#[test]
+#[should_panic(expected = "must be refused")]
+fn sandbox_suite_catches_a_language_server_query_answering_for_a_path_outside_the_workspace() {
+    block_on(conformance::sandbox::run(|| with_lsp_bug(LspBug::AnswersEscapes)));
+}
+
+#[test]
+#[should_panic(expected = "never adds or removes a file")]
+fn sandbox_suite_catches_a_language_server_query_leaving_a_file() {
+    block_on(conformance::sandbox::run(|| with_lsp_bug(LspBug::WritesAFile)));
 }
 
 fn with_checkpoint_bug(bug: CheckpointBug) -> MemSandbox {

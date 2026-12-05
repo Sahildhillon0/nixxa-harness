@@ -268,7 +268,8 @@ impl Sandbox for FakeSandbox {
             jobs: true,
             terminal: true,
             checkpoints: true,
-            actions: SandboxActionKind::ALL.to_vec(),
+            lsp: false,
+            actions: SandboxActionKind::ALL.into_iter().filter(|kind| !kind.is_lsp()).collect(),
         }
     }
 
@@ -286,6 +287,12 @@ impl Sandbox for FakeSandbox {
             }
             SandboxAction::JobOutput { job, tail_bytes } => {
                 return Ok(Observation::new(id, self.job_action(&job, Some(tail_bytes))));
+            }
+            SandboxAction::Diagnostics { .. }
+            | SandboxAction::Definition { .. }
+            | SandboxAction::References { .. }
+            | SandboxAction::Hover { .. } => {
+                return Err(SandboxError::Unsupported("the fake sandbox runs no language servers".into()));
             }
             SandboxAction::ReadFile { ref path }
             | SandboxAction::WriteFile { ref path, .. }

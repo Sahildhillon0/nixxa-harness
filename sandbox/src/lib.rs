@@ -17,6 +17,7 @@ pub mod host;
 #[cfg(unix)]
 mod host_terminal;
 mod job;
+mod lsp;
 pub mod network;
 mod patch;
 mod protect;
@@ -24,6 +25,8 @@ mod protect;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod proxy;
+
+pub use lsp::{LspConfig, LspLanguage};
 
 use std::time::Duration;
 

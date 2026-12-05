@@ -97,7 +97,8 @@ impl Sandbox for EchoSandbox {
             jobs: false,
             terminal: false,
             checkpoints: false,
-            actions: SandboxActionKind::ALL.to_vec(),
+            lsp: false,
+            actions: SandboxActionKind::ALL.into_iter().filter(|kind| !kind.is_lsp()).collect(),
         }
     }
 

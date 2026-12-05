@@ -37,6 +37,9 @@ pub(crate) struct Supervise {
     /// For the user's terminal: the PTY to run the shell on, e.g. `/dev/pts/0`. The command is
     /// then the shell itself, run as a login shell.
     pub pty: Option<String>,
+    /// A language server: its stdin and stdout are the socket this process was given as its
+    /// stdout, so its JSON-RPC reaches the daemon without touching the status socket.
+    pub stdio: bool,
 }
 
 /// Runs the supervisor. Returns the process's exit code.
@@ -73,9 +76,10 @@ pub(crate) fn limited(spec: &str, command: &str) -> i32 {
             return 126;
         }
     }
-    let started = match &spec.pty {
-        Some(pty) => shell_on(pty, command),
-        None => Command::new("/bin/sh").arg("-c").arg(command).stdin(Stdio::null()).spawn().map_err(|err| {
+    let started = match (&spec.pty, spec.stdio) {
+        (Some(pty), _) => shell_on(pty, command),
+        (None, true) => shell_on_socket(command),
+        (None, false) => Command::new("/bin/sh").arg("-c").arg(command).stdin(Stdio::null()).spawn().map_err(|err| {
             eprintln!("nixxa-sandboxd: could not run /bin/sh: {err}");
             127
         }),
@@ -115,6 +119,27 @@ pub(crate) fn limited(spec: &str, command: &str) -> i32 {
             _ => return 0,
         }
     }
+}
+
+/// Runs `command` with its stdin and stdout both on the socket this process was given as its
+/// stdout. Its stderr stays the daemon's pipe.
+fn shell_on_socket(command: &str) -> Result<std::process::Child, i32> {
+    let fail = |what: &str, err: &dyn std::fmt::Display| {
+        eprintln!("nixxa-sandboxd: the server's socket: {what}: {err}");
+        126
+    };
+    let socket = rustix::io::dup(std::io::stdout().as_fd()).map_err(|err| fail("dup", &err))?;
+    let again = socket.try_clone().map_err(|err| fail("dup", &err))?;
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(Stdio::from(socket))
+        .stdout(Stdio::from(again))
+        .spawn()
+        .map_err(|err| {
+            eprintln!("nixxa-sandboxd: could not run /bin/sh: {err}");
+            127
+        })
 }
 
 /// Starts `shell` as an interactive login shell with the terminal `pty` as its controlling

@@ -121,12 +121,17 @@ impl Sandbox for PlantedSandbox {
             jobs: true,
             terminal: false,
             checkpoints: false,
-            actions: SandboxActionKind::ALL.to_vec(),
+            lsp: false,
+            actions: SandboxActionKind::ALL.into_iter().filter(|kind| !kind.is_lsp()).collect(),
         }
     }
 
     async fn execute(&self, id: ActionId, action: SandboxAction) -> Result<Observation, SandboxError> {
         let outcome = match action {
+            SandboxAction::Diagnostics { .. }
+            | SandboxAction::Definition { .. }
+            | SandboxAction::References { .. }
+            | SandboxAction::Hover { .. } => return Err(SandboxError::Unsupported("language servers".into())),
             SandboxAction::Exec { background: true, .. } => {
                 let job = JobId::new("j1");
                 if let Some(tx) = self.ended.lock().unwrap().as_ref() {

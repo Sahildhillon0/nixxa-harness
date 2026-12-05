@@ -40,7 +40,7 @@ Replace one, and the rest never notice.
 > session, per-account cost, local-model profiles, and cloud accounts (Amazon Bedrock, Google
 > Vertex AI, Azure / Microsoft Foundry) through your own `aws`, `gcloud` or `az` sign-in. The
 > cloud routes haven't been run against the real clouds yet: issues #37, #38 and #39 ask for
-> it. Next: Stage 10, code intelligence.
+> it. Stage 10, code intelligence, is in progress.
 >
 > **Stage 8 — Plan mode and the verify loop: done.** `shift-tab` now cycles Ask → **Plan**
 > → Auto. In Plan the agent only reads, then proposes the whole change as one **plan**: each edit
@@ -166,9 +166,9 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 5 | Real memory | SQLite store, session resume, transcript search | done |
 | 6 | Working in the sandbox | **Network allowlist** through a logging host-side proxy (crates.io, npm, PyPI…, or open), the **`ctrl+t` terminal**, background jobs and notifications | **done** |
 | 7 | Safe edits | **Patch** action and **undo** (checkpoints), **secret redaction**, the **`AGENTS.md`** project policy | **done** |
-| 8 | Plan mode & verify loop | Approve a whole **plan** (dry run) instead of each step; the **test/lint loop** within a budget | **in review** |
+| 8 | Plan mode & verify loop | Approve a whole **plan** (dry run) instead of each step; the **test/lint loop** within a budget | **done** |
 | 9 | Accounts & providers | All major providers, multiple accounts per provider, cloud accounts, sign-in where permitted, account switcher, per-account usage, **local-model profiles** | done |
-| 10 | Code intelligence | **LSP diagnostics**, a **repo map**, **CodeGraph** + **Context7** | planned |
+| 10 | Code intelligence | **LSP diagnostics**, a **repo map**, **CodeGraph** + **Context7** | **in progress** |
 | 11 | Knowledge — personal | MCP client, **Obsidian vault** + **claude-mem**, cross-OS discovery, session write-back | planned |
 | 12 | Extensibility | User-added **MCP servers**, **skills**, **slash commands** | planned |
 | 13 | Parallel & background agents | Tabs, **git worktrees** each in its own sandbox with a merge review, background sessions | planned |

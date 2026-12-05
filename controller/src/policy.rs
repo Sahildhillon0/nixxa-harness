@@ -69,29 +69,49 @@ fn decide(request: &ActionRequest, policy: &ProjectPolicy, root: &Path) -> (Verd
             }
         }
         SandboxAction::ReadFile { path } => {
-            if let Some(rule) = policy.asking_to_read(&workspace_path(path, root)) {
-                return (
-                    Verdict::Ask(format!(
-                        "approval needed to read `{path}`, asked even in Auto: the project policy asks first for {}",
-                        project::rule(rule)
-                    )),
-                    Asking::Always,
-                );
+            if let Some(asking) = ask_to_read(path, policy, root) {
+                return asking;
             }
-            if let Some(pattern) = sensitive::pattern(path) {
-                return (
-                    Verdict::Ask(format!(
-                        "approval needed to read `{path}`, asked even in Auto: files like this (`{pattern}`) usually \
-                         hold secrets. Known kinds of secret are replaced before the agent sees the file, but others \
-                         would reach the model provider"
-                    )),
-                    Asking::Always,
-                );
-            }
+        }
+        SandboxAction::Diagnostics { paths } => {
+            return paths
+                .iter()
+                .find_map(|path| ask_to_read(path, policy, root))
+                .unwrap_or((Verdict::Allow, Asking::ByMode));
+        }
+        SandboxAction::Definition { path, .. }
+        | SandboxAction::References { path, .. }
+        | SandboxAction::Hover { path, .. } => {
+            return ask_to_read(path, policy, root).unwrap_or((Verdict::Allow, Asking::ByMode));
         }
         _ => {}
     }
     (Verdict::Ask(format!("approval needed to {}", describe(&request.action))), Asking::ByMode)
+}
+
+/// Asks, even in Auto, before a path the project policy asks first for or one that usually holds
+/// secrets is read (D-076). The language-server actions read the files they name too, so they
+/// ask for the same ones; any other file they read is free in every mode.
+fn ask_to_read(path: &str, policy: &ProjectPolicy, root: &Path) -> Option<(Verdict, Asking)> {
+    if let Some(rule) = policy.asking_to_read(&workspace_path(path, root)) {
+        return Some((
+            Verdict::Ask(format!(
+                "approval needed to read `{path}`, asked even in Auto: the project policy asks first for {}",
+                project::rule(rule)
+            )),
+            Asking::Always,
+        ));
+    }
+    sensitive::pattern(path).map(|pattern| {
+        (
+            Verdict::Ask(format!(
+                "approval needed to read `{path}`, asked even in Auto: files like this (`{pattern}`) usually hold \
+                 secrets. Known kinds of secret are replaced before the agent sees the file, but others would reach \
+                 the model provider"
+            )),
+            Asking::Always,
+        )
+    })
 }
 
 /// A short, human-readable description of an action for approval prompts.
@@ -111,6 +131,18 @@ pub(crate) fn describe(action: &Action) -> String {
             SandboxAction::JobStatus { job } => format!("check on job `{job}`"),
             SandboxAction::JobOutput { job, .. } => format!("read the output of job `{job}`"),
             SandboxAction::JobStop { job } => format!("stop job `{job}`"),
+            SandboxAction::Diagnostics { paths } => {
+                format!("ask the language server about `{}`", paths.join("`, `"))
+            }
+            SandboxAction::Definition { path, position } => {
+                format!("find the definition of the symbol at `{path}` {}:{}", position.line, position.column)
+            }
+            SandboxAction::References { path, position, .. } => {
+                format!("find the uses of the symbol at `{path}` {}:{}", position.line, position.column)
+            }
+            SandboxAction::Hover { path, position } => {
+                format!("ask the language server about the symbol at `{path}` {}:{}", position.line, position.column)
+            }
         },
         Action::Knowledge { action } => match action {
             KnowledgeAction::Call { source, tool, .. } => format!("call `{tool}` on {source}"),
@@ -283,5 +315,21 @@ mod tests {
             gate(&request(exec), &none(), root()).0,
             Verdict::Ask("approval needed to run `ls` in the sandbox".into())
         );
+    }
+
+    #[test]
+    fn language_server_queries_are_free_but_ask_where_a_read_would() {
+        let at = nixxa_contracts::Position { line: 1, column: 1 };
+        let query = |action| gate(&sandbox(action), &none(), root());
+        let free = (Verdict::Allow, Asking::ByMode);
+        assert_eq!(query(SandboxAction::Diagnostics { paths: vec!["src/a.rs".into()] }), free);
+        assert_eq!(query(SandboxAction::Definition { path: "src/a.rs".into(), position: at }), free);
+        let references = SandboxAction::References { path: "src/a.rs".into(), position: at, include_declaration: true };
+        assert_eq!(query(references), free);
+        assert_eq!(query(SandboxAction::Hover { path: "src/a.rs".into(), position: at }), free);
+
+        let (verdict, asking) = query(SandboxAction::Diagnostics { paths: vec!["src/a.rs".into(), ".env".into()] });
+        assert!(matches!(verdict, Verdict::Ask(_)), "a file that usually holds secrets asks, as a read does");
+        assert_eq!(asking, Asking::Always);
     }
 }

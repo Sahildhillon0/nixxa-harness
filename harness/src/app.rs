@@ -2296,6 +2296,7 @@ pub(crate) mod tests {
                 jobs: false,
                 terminal: true,
                 checkpoints: false,
+                lsp: false,
                 actions: Vec::new(),
             },
         });
@@ -2322,6 +2323,7 @@ pub(crate) mod tests {
                 jobs: true,
                 terminal: true,
                 checkpoints: false,
+                lsp: false,
                 actions: Vec::new(),
             },
         });
@@ -2580,6 +2582,7 @@ pub(crate) mod tests {
                 jobs: true,
                 terminal: true,
                 checkpoints: true,
+                lsp: false,
                 actions: nixxa_contracts::SandboxActionKind::ALL.to_vec(),
             },
         });

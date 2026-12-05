@@ -9,7 +9,7 @@ use futures::stream::BoxStream;
 
 use super::id;
 use crate::{
-    CheckpointId, DomainRule, Edit, EntryState, JobId, NetworkAccess, NetworkPolicy, OpenTerminal, Outcome,
+    CheckpointId, DomainRule, Edit, EntryState, JobId, NetworkAccess, NetworkPolicy, OpenTerminal, Outcome, Position,
     ProtectionKind, Sandbox, SandboxAction, SandboxActionKind, SandboxError, SandboxEvent, TerminalEvent, TerminalSize,
     WorkspaceDiff,
 };
@@ -40,12 +40,26 @@ fn sample(kind: SandboxActionKind) -> SandboxAction {
         SandboxActionKind::JobStatus => SandboxAction::JobStatus { job: JobId::new("conformance") },
         SandboxActionKind::JobOutput => SandboxAction::JobOutput { job: JobId::new("conformance"), tail_bytes: 64 },
         SandboxActionKind::JobStop => SandboxAction::JobStop { job: JobId::new("conformance") },
+        SandboxActionKind::Diagnostics => SandboxAction::Diagnostics { paths: vec!["conformance/hello.txt".into()] },
+        SandboxActionKind::Definition => SandboxAction::Definition {
+            path: "conformance/hello.txt".into(),
+            position: Position { line: 1, column: 1 },
+        },
+        SandboxActionKind::References => SandboxAction::References {
+            path: "conformance/hello.txt".into(),
+            position: Position { line: 1, column: 1 },
+            include_declaration: true,
+        },
+        SandboxActionKind::Hover => {
+            SandboxAction::Hover { path: "conformance/hello.txt".into(), position: Position { line: 1, column: 1 } }
+        }
     }
 }
 
 /// Runs every scenario, each on a fresh sandbox (with an empty workspace) from `fresh`.
 pub async fn run<S: Sandbox, F: Fn() -> S>(fresh: F) {
     describes_itself(&fresh()).await;
+    lsp_is_declared_consistently(&fresh()).await;
     unsupported_kinds_error(&fresh()).await;
     ids_are_echoed(&fresh()).await;
     write_read_list(&fresh()).await;
@@ -71,6 +85,62 @@ pub async fn run<S: Sandbox, F: Fn() -> S>(fresh: F) {
     checkpoints_restore_what_commands_did(&fresh()).await;
     older_checkpoints_restore_after_newer(&fresh()).await;
     protected_paths_stay_as_they_are(&fresh()).await;
+    lsp_refuses_bad_arguments_and_changes_nothing(&fresh()).await;
+}
+
+async fn lsp_is_declared_consistently(sandbox: &dyn Sandbox) {
+    let caps = sandbox.capabilities();
+    for kind in SandboxActionKind::LSP {
+        assert_eq!(
+            caps.actions.contains(&kind),
+            caps.lsp,
+            "{kind:?} must be listed exactly when `lsp` is set, together with the other language-server kinds"
+        );
+    }
+}
+
+async fn lsp_refuses_bad_arguments_and_changes_nothing(sandbox: &dyn Sandbox) {
+    let caps = sandbox.capabilities();
+    if !(caps.lsp && caps.actions.contains(&SandboxActionKind::WriteFile)) {
+        return;
+    }
+    let at = |line, column| Position { line, column };
+    let hello = || "conformance/hello.txt".to_string();
+    let bad = [
+        SandboxAction::Diagnostics { paths: vec![] },
+        SandboxAction::Diagnostics { paths: vec!["../outside.txt".into()] },
+        SandboxAction::Definition { path: "../outside.txt".into(), position: at(1, 1) },
+        SandboxAction::References { path: "/etc/passwd".into(), position: at(1, 1), include_declaration: false },
+        SandboxAction::Hover { path: "../outside.txt".into(), position: at(1, 1) },
+        SandboxAction::Definition { path: hello(), position: at(0, 1) },
+        SandboxAction::Hover { path: hello(), position: at(1, 0) },
+    ];
+    let w = sandbox.execute(id(1), sample(SandboxActionKind::WriteFile)).await.expect("write");
+    assert!(matches!(w.outcome, Outcome::Written { .. }), "write: {w:?}");
+    let listing = |n: u32| async move {
+        sandbox.execute(id(n), SandboxAction::ListDir { path: "conformance".into() }).await.expect("list").outcome
+    };
+    let before = listing(2).await;
+    for (n, action) in bad.into_iter().enumerate() {
+        match sandbox.execute(id(10 + n as u32), action.clone()).await {
+            Ok(obs) => assert!(
+                matches!(obs.outcome, Outcome::Failed { .. } | Outcome::Denied { .. }),
+                "{action:?} must be refused, got {obs:?}"
+            ),
+            Err(SandboxError::Unsupported(why)) => panic!("{action:?}: lsp is set, yet unsupported: {why}"),
+            Err(_) => {}
+        }
+    }
+    for kind in SandboxActionKind::LSP {
+        let _ = sandbox.execute(id(30), sample(kind)).await;
+    }
+    let after = sandbox.execute(id(40), sample(SandboxActionKind::ReadFile)).await.expect("read");
+    assert_eq!(
+        after.outcome,
+        Outcome::File { content: "hello nixxa\n".into(), hash: HELLO_HASH.into() },
+        "a language-server query never changes a file"
+    );
+    assert_eq!(before, listing(41).await, "a language-server query never adds or removes a file");
 }
 
 async fn describes_itself(sandbox: &dyn Sandbox) {

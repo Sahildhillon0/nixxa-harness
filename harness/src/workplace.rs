@@ -19,10 +19,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nixxa_contracts::{ProjectPolicy, Sandbox, WorkspaceInfo};
-use nixxa_sandbox::JobLimits;
 use nixxa_sandbox::checkpoint::{CheckpointConfig, DEFAULT_CAP};
 use nixxa_sandbox::fake::FakeSandbox;
 use nixxa_sandbox::host::{HostConfig, HostSandbox};
+use nixxa_sandbox::{JobLimits, LspConfig};
 
 use crate::paths::{self, Platform};
 use crate::place::Place;
@@ -212,6 +212,7 @@ fn here(workspace: &WorkspaceInfo, checkpoints: Option<CheckpointConfig>) -> Res
         // The terminal runs the user's own shell.
         shell: std::env::var_os("SHELL").filter(|shell| !shell.is_empty()).map(PathBuf::from),
         checkpoints,
+        lsp: LspConfig::default(),
     };
     let sandbox = HostSandbox::new(config).map_err(|err| format!("can't work in this directory: {err}"))?;
     Ok(Workplace {
