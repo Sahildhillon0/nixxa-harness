@@ -105,11 +105,13 @@ pub(crate) fn observation_text(observation: &Observation) -> (String, bool) {
                     )
                 })
                 .collect();
-            if lines.is_empty() {
-                lines.push("No diagnostics.".to_string());
-            }
             if !settled {
+                if lines.is_empty() {
+                    lines.push("No diagnostics yet.".to_string());
+                }
                 lines.push("[the language server had not finished checking: this may be incomplete]".to_string());
+            } else if lines.is_empty() {
+                lines.push("No diagnostics.".to_string());
             }
             (lines.join("\n"), false)
         }
