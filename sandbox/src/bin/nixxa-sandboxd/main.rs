@@ -455,6 +455,13 @@ mod daemon {
                     log(format_args!("list id={id} ok={}", !matches!(outcome, Outcome::Failed { .. })));
                     self.outcome(id, outcome);
                 }
+                SandboxAction::Diagnostics { .. }
+                | SandboxAction::Definition { .. }
+                | SandboxAction::References { .. }
+                | SandboxAction::Hover { .. } => {
+                    let message = "the daemon runs no language servers yet".to_string();
+                    self.outcome(id, Outcome::Failed { message });
+                }
             }
         }
 

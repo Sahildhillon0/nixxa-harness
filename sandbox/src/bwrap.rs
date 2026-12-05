@@ -888,7 +888,8 @@ impl Sandbox for BwrapSandbox {
             // kept away from the terminal (D-066).
             terminal: landlock || !self.inner.started.load(Ordering::Relaxed),
             checkpoints: self.inner.checkpoints.is_some(),
-            actions: SandboxActionKind::ALL.to_vec(),
+            lsp: false,
+            actions: SandboxActionKind::ALL.into_iter().filter(|kind| !kind.is_lsp()).collect(),
         }
     }
 
@@ -905,6 +906,9 @@ impl Sandbox for BwrapSandbox {
     }
 
     async fn execute(&self, id: ActionId, action: SandboxAction) -> Result<Observation, SandboxError> {
+        if action.is_lsp() {
+            return Err(SandboxError::Unsupported("language servers are not served by the daemon yet".into()));
+        }
         let started = Instant::now();
         let config = &self.inner.config;
         let (limit, foreground) = match &action {
