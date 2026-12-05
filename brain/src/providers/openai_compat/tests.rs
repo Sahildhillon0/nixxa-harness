@@ -319,6 +319,10 @@ async fn a_local_request_goes_to_the_account_url_without_auth() {
             "job_status",
             "job_output",
             "job_stop",
+            "diagnostics",
+            "find_definition",
+            "find_references",
+            "hover",
             "notes__search"
         ]
     );

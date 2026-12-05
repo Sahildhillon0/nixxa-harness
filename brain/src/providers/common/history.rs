@@ -88,6 +88,42 @@ pub(crate) fn observation_text(observation: &Observation) -> (String, bool) {
         Outcome::Recorded { location } => {
             (location.as_ref().map_or_else(|| "Recorded.".to_string(), |l| format!("Recorded at {l}.")), false)
         }
+        Outcome::Diagnostics { diagnostics, settled } => {
+            let mut lines: Vec<String> = diagnostics
+                .iter()
+                .map(|d| {
+                    let severity = match d.severity {
+                        nixxa_contracts::Severity::Error => "error",
+                        nixxa_contracts::Severity::Warning => "warning",
+                        nixxa_contracts::Severity::Info => "info",
+                        nixxa_contracts::Severity::Hint => "hint",
+                    };
+                    let code = d.code.as_deref().map(|code| format!("[{code}]")).unwrap_or_default();
+                    format!(
+                        "{}:{}:{}: {severity}{code}: {}",
+                        d.path, d.range.start.line, d.range.start.column, d.message
+                    )
+                })
+                .collect();
+            if lines.is_empty() {
+                lines.push("No diagnostics.".to_string());
+            }
+            if !settled {
+                lines.push("[the language server had not finished checking: this may be incomplete]".to_string());
+            }
+            (lines.join("\n"), false)
+        }
+        Outcome::Locations { locations } => {
+            let lines: Vec<String> = locations
+                .iter()
+                .map(|l| format!("{}:{}:{}", l.path, l.range.start.line, l.range.start.column))
+                .collect();
+            (if lines.is_empty() { "No locations.".to_string() } else { lines.join("\n") }, false)
+        }
+        Outcome::Hover { text } => {
+            (text.clone().unwrap_or_else(|| "The language server knows nothing there.".into()), false)
+        }
+        Outcome::NoLanguageServer { why } => (format!("No language server answered: {why}"), false),
         Outcome::Denied { reason } => (format!("Denied: {reason}"), true),
         Outcome::Failed { message } => (format!("Failed: {message}"), true),
         Outcome::Started { job } => {
