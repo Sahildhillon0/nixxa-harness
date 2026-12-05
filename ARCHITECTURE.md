@@ -345,13 +345,30 @@ removes what was created since; an older checkpoint restores after a newer one; 
   reference; `RefreshFailed` when there is none); `add` refuses it, so it is never stored (D-114).
   The suite checks both, with two buggy fakes it catches.
 
+### Contract changes made in Stage 10
+- **Language servers (PR A, #8):** `SandboxAction::{Diagnostics { paths }, Definition { path,
+  position }, References { path, position, include_declaration }, Hover { path, position }}`, their
+  `SandboxActionKind`s (`SandboxActionKind::LSP` lists the four; `is_lsp`) and
+  `SandboxCapabilities::lsp`: a backend lists all four kinds when it runs language servers, none
+  otherwise (then `execute` is `Unsupported` with the reason). They are read-only. Answers:
+  `Outcome::Diagnostics { diagnostics, settled }` (`settled: false` when the server hadn't
+  settled in time: a clean file then proves nothing), `Outcome::Locations { locations }` and
+  `Outcome::Hover { text }`, with `Diagnostic { path, range, severity, message, code }`,
+  `Location { path, range }`, `Range`, `Severity`. A project with no server for a file's language
+  is a `Failed` that names the server needed. **Positions (D-119):** `Position { line, column }`,
+  1-based line, 1-based column counted in Unicode scalar values, in the file as `ReadFile` returns
+  it; paths are workspace-relative with `/`; line or column 0 is refused; the sandbox converts to
+  and from the server's UTF-16 offsets at its edge, so no caller sees UTF-16. The suite checks
+  that the kinds are listed together exactly when `lsp` is set, that bad paths and positions
+  are refused, and that a query never changes or adds a file, with three buggy fakes it catches.
+
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
 `feat(contracts)` commit with conformance tests.
 
 | Change | For |
 |---|---|
-| `SandboxAction::{Diagnostics, Definition, References, RepoMap}` | LSP and repo map (#8) |
+| `SandboxAction::RepoMap` | the repo map (#8) |
 | `Verdict` provenance (`user`, `auto`, `plan`, `policy:<rule>`, `ci`) on every `ActionRecord` | audit (#4), CI (#12) |
 | `Event::NetworkRequest` | network log (#1) |
 

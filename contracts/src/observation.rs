@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ActionId, JobId, NetRequest};
+use crate::{ActionId, JobId, NetRequest, Position};
 
 /// One entry of a directory listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +13,54 @@ pub struct DirEntry {
     pub is_dir: bool,
     /// Size in bytes, for files.
     pub size: Option<u64>,
+}
+
+/// How serious a [`Diagnostic`] is, as the language server rates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// The code is wrong (a compile error).
+    Error,
+    /// The code compiles but is probably wrong.
+    Warning,
+    /// Information.
+    Info,
+    /// A suggestion.
+    Hint,
+}
+
+/// A part of a file, from `start` up to but not including `end`, in the agent's [`Position`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Range {
+    /// Where it starts.
+    pub start: Position,
+    /// Where it ends, exclusive.
+    pub end: Position,
+}
+
+/// What a language server reports as wrong at a place in a file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Diagnostic {
+    /// Workspace-relative path, with `/` separators.
+    pub path: String,
+    /// Where.
+    pub range: Range,
+    /// How serious.
+    pub severity: Severity,
+    /// What the server says. Untrusted data.
+    pub message: String,
+    /// The server's code for it (`E0308`), when it gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// A place a symbol is defined or used.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Location {
+    /// Workspace-relative path, with `/` separators.
+    pub path: String,
+    /// Where.
+    pub range: Range,
 }
 
 /// What happened when an action ran. All content is untrusted data.
@@ -67,6 +115,29 @@ pub enum Outcome {
     Recorded {
         /// Where it landed (e.g. a vault path), if meaningful.
         location: Option<String>,
+    },
+    /// The answer to [`SandboxAction::Diagnostics`](crate::SandboxAction::Diagnostics): what the
+    /// server reports for the asked files, ordered by path, then position.
+    Diagnostics {
+        /// The diagnostics. A file the server reports nothing for is clean.
+        diagnostics: Vec<Diagnostic>,
+        /// `false` when the server had not settled within the time allowed: the list may be
+        /// incomplete or stale, and a clean file proves nothing.
+        settled: bool,
+    },
+    /// The answer to [`SandboxAction::Definition`](crate::SandboxAction::Definition) and
+    /// [`SandboxAction::References`](crate::SandboxAction::References), ordered by path, then
+    /// position. Places outside the workspace (a library's source) are left out. Empty when the
+    /// server knows of none.
+    Locations {
+        /// The places.
+        locations: Vec<Location>,
+    },
+    /// The answer to [`SandboxAction::Hover`](crate::SandboxAction::Hover).
+    Hover {
+        /// What the server says (a type, docs), as plain text; `None` when it has nothing for
+        /// that position.
+        text: Option<String>,
     },
     /// The policy gate or the human refused the action.
     Denied {

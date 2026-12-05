@@ -29,6 +29,10 @@ pub struct SandboxCapabilities {
     /// Whether [`Sandbox::checkpoint`], [`Sandbox::restore`] and [`Sandbox::diff`] work: undo.
     #[serde(default)]
     pub checkpoints: bool,
+    /// Whether the backend runs language servers: [`SandboxActionKind::LSP`] are all listed, or
+    /// none is. Whether there is a server for this project is told by each action's answer.
+    #[serde(default)]
+    pub lsp: bool,
     /// Supported action kinds.
     pub actions: Vec<SandboxActionKind>,
 }
@@ -112,6 +116,23 @@ pub enum ProtectionKind {
 /// Files: a `ReadFile` answers [`Outcome::File`](crate::Outcome::File), with the hash a
 /// [`SandboxAction::Patch`] sends back (the lowercase hex SHA-256 of the file's raw bytes).
 /// Patches, when [`SandboxActionKind::Patch`] is listed, follow [`SandboxAction::Patch`].
+///
+/// Language servers, when [`SandboxCapabilities::lsp`] is set:
+/// * [`SandboxActionKind::LSP`] are all listed; they are read-only, never change a file, and
+///   answer with [`Outcome::Diagnostics`](crate::Outcome::Diagnostics),
+///   [`Outcome::Locations`](crate::Outcome::Locations) or
+///   [`Outcome::Hover`](crate::Outcome::Hover), positions as in [`Position`](crate::Position);
+/// * the server runs where commands run (inside the sandbox when isolated), is started on first
+///   need and kept until [`reset`](Sandbox::reset) or the sandbox ends;
+/// * what the server sees is the files as they are on disk when the action is called;
+/// * a path outside the workspace, a line or column of 0, or a `Diagnostics` with no paths is
+///   an [`Outcome::Failed`](crate::Outcome::Failed), as is a file with no server for its
+///   language (the message names the server that would be needed);
+/// * every request has a time limit: a server that doesn't answer in time is a `Failed` saying
+///   so, and diagnostics that hadn't settled come back with `settled: false`.
+///
+/// Without it, [`SandboxActionKind::LSP`] aren't listed and `execute` returns
+/// [`SandboxError::Unsupported`] with the reason.
 ///
 /// Checkpoints, when [`SandboxCapabilities::checkpoints`] is set:
 /// * [`checkpoint`](Sandbox::checkpoint) records the workspace as it is now (files, their
