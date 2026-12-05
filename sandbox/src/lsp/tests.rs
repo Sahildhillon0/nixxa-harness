@@ -20,6 +20,7 @@ struct Behavior {
     progress_never_ends: bool,
     die_after_initialize: bool,
     ignore_hover: bool,
+    publishes_only_changes: bool,
 }
 
 fn range(line: u32, from: u32, to: u32) -> Value {
@@ -30,6 +31,7 @@ async fn serve(io: DuplexStream, behavior: Behavior, answered: Arc<AtomicBool>) 
     let (read, mut write) = split(io);
     let mut read = BufReader::new(read);
     let mut documents: HashMap<String, (String, i64)> = HashMap::new();
+    let mut last_sent: HashMap<String, Vec<Value>> = HashMap::new();
     while let Ok(Some(message)) = read_message(&mut read).await {
         let id = message.get("id").cloned();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
@@ -71,8 +73,12 @@ async fn serve(io: DuplexStream, behavior: Behavior, answered: Arc<AtomicBool>) 
                             Some(json!({"range": range(line as u32, from, from + 5), "severity": 1, "code": "E0001", "message": "found ERROR"}))
                         })
                         .collect();
-                    let published = json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": version, "diagnostics": found}});
-                    let _ = write_message(&mut write, &published).await;
+                    let unchanged = behavior.publishes_only_changes && last_sent.get(&uri) == Some(&found);
+                    if !unchanged {
+                        let published = json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": version, "diagnostics": found}});
+                        last_sent.insert(uri.clone(), found);
+                        let _ = write_message(&mut write, &published).await;
+                    }
                 }
                 if !behavior.progress_never_ends {
                     let _ = write_message(&mut write, &progress("end")).await;
@@ -254,6 +260,17 @@ async fn a_changed_file_is_asked_again_and_a_clean_one_is_clean() {
     f.files.set("src/lib.rs", "fn demo() {}\n");
     assert_eq!(f.diagnostics("src/lib.rs").await, Outcome::Diagnostics { diagnostics: vec![], settled: true });
     assert_eq!(f.spawned(), 1, "one server for the language, kept");
+}
+
+#[tokio::test]
+async fn a_server_that_only_publishes_changes_settles_on_a_clean_edit_of_a_clean_file() {
+    let f = fixture(Behavior { publishes_only_changes: true, ..Behavior::default() }, true, config(), true);
+    assert_eq!(f.diagnostics("src/lib.rs").await, Outcome::Diagnostics { diagnostics: vec![], settled: true });
+    f.files.set("src/lib.rs", "fn demo() {}\nlet t = 2;\n");
+    let again = tokio::time::timeout(Duration::from_secs(5), f.diagnostics("src/lib.rs"))
+        .await
+        .expect("a clean answer comes well before the settle limit");
+    assert_eq!(again, Outcome::Diagnostics { diagnostics: vec![], settled: true });
 }
 
 #[tokio::test]

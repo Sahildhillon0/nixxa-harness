@@ -29,6 +29,10 @@ pub(crate) struct Timeouts {
     pub request: Duration,
     /// How long the server must be silent for its diagnostics to count as settled.
     pub quiet: Duration,
+    /// How long after a change a publish for an older version of the document stands as the
+    /// current answer: a server that publishes only what changed (rust-analyzer) says nothing
+    /// for an edit that leaves a file as clean as it was.
+    pub stale: Duration,
 }
 
 /// What a document sync did.
@@ -183,7 +187,8 @@ impl Client {
             let (items, settled, closed) = {
                 let state = locked(&self.shared.state);
                 let published = state.published.get(uri);
-                let current = published.is_none_or(|p| p.version.is_none_or(|version| version >= synced.version));
+                let current = since.elapsed() >= self.timeouts.stale
+                    || published.is_none_or(|p| p.version.is_none_or(|version| version >= synced.version));
                 let silent = state.last_activity.is_none_or(|at| at.elapsed() >= self.timeouts.quiet);
                 let waited = !synced.changed || since.elapsed() >= self.timeouts.quiet;
                 let items = published.map(|p| p.items.clone()).unwrap_or_default();

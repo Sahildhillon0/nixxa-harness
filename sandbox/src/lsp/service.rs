@@ -33,6 +33,8 @@ const MAX_MESSAGE: usize = 2_000;
 const MAX_HOVER: usize = 16 * 1024;
 /// How long a server must be silent for its diagnostics to count as settled.
 const QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long after a change a publish for an older version of the file is taken as the answer.
+const STALE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The pipes of a started server.
 pub(crate) struct Transport {
@@ -151,7 +153,7 @@ impl Lsp {
     }
 
     fn timeouts(&self) -> Timeouts {
-        Timeouts { start: self.config.start_timeout, request: self.config.request_timeout, quiet: QUIET }
+        Timeouts { start: self.config.start_timeout, request: self.config.request_timeout, quiet: QUIET, stale: STALE }
     }
 
     async fn client_for(&self, language: LspLanguage) -> Result<Arc<Client>, Outcome> {
