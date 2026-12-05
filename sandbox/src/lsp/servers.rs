@@ -4,8 +4,10 @@
 use std::path::Path;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 /// A language Nixxa knows a language server for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LspLanguage {
     /// `.rs`, in a project with a `Cargo.toml`: rust-analyzer.
     Rust,
@@ -72,7 +74,7 @@ impl LspLanguage {
 
 /// What the harness tells a sandbox about language servers (it reads them from its config; the
 /// sandbox reads no files of its own).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspConfig {
     /// A command (program, then arguments) that replaces the default servers of a language.
     pub commands: Vec<(LspLanguage, Vec<String>)>,

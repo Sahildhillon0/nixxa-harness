@@ -19,6 +19,10 @@ mod jobs;
 #[cfg(target_os = "linux")]
 mod landlock;
 #[cfg(target_os = "linux")]
+#[path = "../../lsp/mod.rs"]
+#[allow(dead_code, unused_imports)]
+mod lsp;
+#[cfg(target_os = "linux")]
 mod network;
 #[cfg(target_os = "linux")]
 #[path = "../../patch.rs"]
@@ -74,9 +78,12 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod daemon {
     use std::os::fd::OwnedFd;
-    use std::sync::Arc;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use async_trait::async_trait;
     use tokio::io::Stdout;
     use tokio::sync::{mpsc, oneshot};
     use tokio::task::JoinHandle;
@@ -84,10 +91,13 @@ mod daemon {
     use nixxa_contracts::{Outcome, SandboxAction, TerminalSize};
 
     use crate::files;
-    use crate::job::{End, Table, no_such_job};
+    use crate::job::{End, Table, Tail, no_such_job};
     use crate::jobs::{self, Capture, Spec, Supervisors};
+    use crate::lsp::{Files, Lsp, Spawn, Transport, on_path};
     use crate::network::{self, Forwarder};
-    use crate::protocol::{FrameError, FromDaemon, Limits, Op, Reply, ToDaemon, VERSION, read_frame, write_frame};
+    use crate::protocol::{
+        FrameError, FromDaemon, Limits, Op, Reply, Rlimits, ToDaemon, VERSION, read_frame, write_frame,
+    };
     use crate::terminal::{self, Terminal};
 
     /// How often orphans of a dead supervisor are looked for.
@@ -170,10 +180,22 @@ mod daemon {
 
         let background =
             Table::new(limits.max_background_jobs as usize, limits.background_output_cap as usize, &limits.job_prefix);
+        // A language server runs for the whole session: its CPU time is limited like a long build's.
+        let mut server_rlimits = limits.rlimits;
+        server_rlimits.cpu_secs = server_rlimits.cpu_secs.max(limits.background_max_timeout_ms / 1000);
+        let spawner = DaemonSpawn {
+            supervisors: supervisors.clone(),
+            rlimits: server_rlimits,
+            self_exe: self_exe.clone(),
+            confine: landlock_ok,
+            network: forwarder.as_ref().map(Forwarder::switch),
+        };
+        let lsp = Arc::new(Lsp::new(PathBuf::from(files::WORKSPACE), limits.lsp.clone(), Box::new(spawner)));
         let mut daemon = Daemon {
             out,
             limits,
-            root,
+            root: Arc::new(root),
+            lsp,
             self_exe,
             supervisors,
             background,
@@ -248,10 +270,96 @@ mod daemon {
         }
     }
 
+    /// Starts language servers as supervised jobs the agent can't see: the same rlimits,
+    /// Landlock layer and network proxy as its commands, with a socket for stdin and stdout.
+    struct DaemonSpawn {
+        supervisors: Supervisors,
+        rlimits: Rlimits,
+        self_exe: String,
+        confine: bool,
+        network: Option<Arc<AtomicBool>>,
+    }
+
+    /// A running language server: dropping it stops the job, and with it everything it started.
+    struct ServerJob {
+        stop: Option<oneshot::Sender<()>>,
+        _task: JoinHandle<()>,
+    }
+
+    impl Drop for ServerJob {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+        }
+    }
+
+    fn quoted(part: &str) -> String {
+        format!("'{}'", part.replace('\'', "'\\''"))
+    }
+
+    #[async_trait]
+    impl Spawn for DaemonSpawn {
+        fn installed(&self, program: &str) -> bool {
+            on_path(program)
+        }
+
+        async fn spawn(&self, command: &[String]) -> Result<Transport, String> {
+            let env = match &self.network {
+                Some(on) if on.load(Ordering::Relaxed) => network::env(),
+                _ => Vec::new(),
+            };
+            let spec = Spec {
+                command: format!("exec {}", command.iter().map(|part| quoted(part)).collect::<Vec<_>>().join(" ")),
+                cwd: files::WORKSPACE.into(),
+                limit: None,
+                rlimits: self.rlimits,
+                self_exe: self.self_exe.clone(),
+                owner: "lsp".into(),
+                env,
+                confine: self.confine,
+                pty: None,
+            };
+            let (io, socket) = oneshot::channel();
+            let capture = Capture::Stdio { io: Some(io), stderr: Arc::new(Mutex::new(Tail::new(8 * 1024))) };
+            let (stop, stopped) = oneshot::channel();
+            let supervisors = self.supervisors.clone();
+            let task = tokio::spawn(async move {
+                let ran = jobs::run(spec, capture, &supervisors, stopped).await;
+                log(format_args!("language server ended: {:?} ms={}", ran.end, ran.duration.as_millis()));
+            });
+            let socket = socket.await.map_err(|_| "the job did not start".to_string())?;
+            socket.set_nonblocking(true).map_err(|err| err.to_string())?;
+            let socket = tokio::net::UnixStream::from_std(socket).map_err(|err| err.to_string())?;
+            let (reader, writer) = socket.into_split();
+            let job = ServerJob { stop: Some(stop), _task: task };
+            Ok(Transport { reader: Box::new(reader), writer: Box::new(writer), guard: Box::new(job) })
+        }
+    }
+
+    /// Reads the files the language servers are given, confined to the workspace.
+    struct DaemonFiles {
+        root: Arc<OwnedFd>,
+        read_cap: u64,
+    }
+
+    #[async_trait]
+    impl Files for DaemonFiles {
+        async fn read(&self, path: &str) -> Result<String, String> {
+            match files::read(&self.root, path, self.read_cap) {
+                Outcome::File { content, .. } => Ok(content),
+                Outcome::Failed { message } => Err(message),
+                _ => Err("the file could not be read".into()),
+            }
+        }
+    }
+
     struct Daemon {
         out: mpsc::UnboundedSender<FromDaemon>,
         limits: Limits,
-        root: OwnedFd,
+        root: Arc<OwnedFd>,
+        /// The language servers, started when first asked.
+        lsp: Arc<Lsp>,
         self_exe: String,
         supervisors: Supervisors,
         background: Table,
@@ -315,6 +423,7 @@ mod daemon {
             for job in self.background.stop_all() {
                 job.wait().await;
             }
+            self.lsp.stop().await;
         }
 
         async fn handle(&mut self, id: u64, op: Op) {
@@ -459,8 +568,13 @@ mod daemon {
                 | SandboxAction::Definition { .. }
                 | SandboxAction::References { .. }
                 | SandboxAction::Hover { .. } => {
-                    let message = "the daemon runs no language servers yet".to_string();
-                    self.outcome(id, Outcome::Failed { message });
+                    let (lsp, out) = (Arc::clone(&self.lsp), self.out.clone());
+                    let files = DaemonFiles { root: Arc::clone(&self.root), read_cap: self.limits.read_cap };
+                    tokio::spawn(async move {
+                        let (outcome, truncated) = lsp.run(&action, &files).await;
+                        log(format_args!("lsp id={id} truncated={truncated}"));
+                        let _ = out.send(FromDaemon::Reply { id, reply: Reply::Outcome { outcome, truncated } });
+                    });
                 }
             }
         }

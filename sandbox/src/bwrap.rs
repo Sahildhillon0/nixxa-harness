@@ -130,6 +130,9 @@ pub struct BwrapConfig {
     /// Where checkpoints (undo) are kept, on the host, never mounted into the sandbox; `None`
     /// for none. Checkpoints and restores run on the host over the mounted directory.
     pub checkpoints: Option<crate::checkpoint::CheckpointConfig>,
+    /// Language servers, run inside the sandbox: the commands to use instead of the defaults
+    /// and the time limits.
+    pub lsp: crate::lsp::LspConfig,
     /// Tests only: names the network proxy resolves from this table instead of asking the
     /// system resolver. The harness leaves it empty.
     #[doc(hidden)]
@@ -158,6 +161,7 @@ impl BwrapConfig {
             open_files_max: 1024,
             jobs: JobLimits::default(),
             checkpoints: None,
+            lsp: crate::lsp::LspConfig::default(),
             hosts: std::collections::HashMap::new(),
         }
     }
@@ -182,6 +186,7 @@ impl BwrapConfig {
             max_background_jobs: self.jobs.max_running,
             job_prefix: String::new(),
             network: false,
+            lsp: self.lsp.clone(),
         }
     }
 }
@@ -888,8 +893,8 @@ impl Sandbox for BwrapSandbox {
             // kept away from the terminal (D-066).
             terminal: landlock || !self.inner.started.load(Ordering::Relaxed),
             checkpoints: self.inner.checkpoints.is_some(),
-            lsp: false,
-            actions: SandboxActionKind::ALL.into_iter().filter(|kind| !kind.is_lsp()).collect(),
+            lsp: true,
+            actions: SandboxActionKind::ALL.to_vec(),
         }
     }
 
@@ -906,9 +911,6 @@ impl Sandbox for BwrapSandbox {
     }
 
     async fn execute(&self, id: ActionId, action: SandboxAction) -> Result<Observation, SandboxError> {
-        if action.is_lsp() {
-            return Err(SandboxError::Unsupported("language servers are not served by the daemon yet".into()));
-        }
         let started = Instant::now();
         let config = &self.inner.config;
         let (limit, foreground) = match &action {
@@ -933,6 +935,10 @@ impl Sandbox for BwrapSandbox {
                     return Ok(Observation::failed(id, why));
                 }
                 (QUICK_TIMEOUT, false)
+            }
+            _ if action.is_lsp() => {
+                let lsp = &config.lsp;
+                (lsp.start_timeout + lsp.settle_timeout + lsp.request_timeout + GRACE, false)
             }
             _ => (QUICK_TIMEOUT, false),
         };
