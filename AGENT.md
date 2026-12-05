@@ -20,7 +20,8 @@ knowledge MCP client and CodeGraph; D, Context7.
 - PR A, LSP (in review): the position convention (D-119); language servers inside the sandbox,
   started on first need (D-120); which server answers a file, and a missing one an answer
   (D-121); queries free in every mode, asking where a read would (D-122); an edit's new errors
-  told once and joining the verify loop (D-123); the four tools (D-124).
+  told once and joining the verify loop (D-123); the four tools (D-124); when diagnostics
+  count as settled (D-125).
 
 **Stage 9 — Accounts, providers and local-model profiles: done (PR #40 merged).** Four PRs, each
 merged before the next: A, the accounts core (many accounts per provider, the encrypted-file fallback,
