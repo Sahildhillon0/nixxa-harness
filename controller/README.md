@@ -155,6 +155,21 @@ user's terminal, other sessions' jobs).
   (`fix_cancelled`).
 - **Tests:** `tests/plan.rs`, `tests/checks.rs` (with the Stage 8 exit test), `tests/common`.
 
+## Stage 10: language-server diagnostics (D-122, D-123)
+
+- **The gate** (`src/policy.rs`): the four queries are allowed in every mode, planning included,
+  except where a read of the same path would ask (`ask_to_read`).
+- **The edit loop** (`src/diagnostics.rs`): `lsp_baseline` before the first edit of a file,
+  `lsp_after_edit` after each patch or write (the errors it added, told once as a note at the
+  next step), `lsp_check` at the end of the turn (the errors still there, as the check
+  `language server diagnostics` of the verify loop). Each question waits at most
+  `ControllerConfig.diagnostics_wait` (10 s); an answer that doesn't come is said once.
+- **Tests:** `tests/diagnostics.rs` (the first Stage 10 exit test: the agent sees and fixes a
+  new error after an edit without a build; what the file already reported is never told; a
+  server that doesn't answer never holds the turn up; queries free in Ask and Plan; without a
+  server nothing is asked and nothing added); break-to-fail for the baseline, the settled flag
+  and the gate's asking.
+
 Not yet: token/time/cost budgets and LOCKED (Stage 14), retries, session write-back (Stage 11).
 
 Tests: `cargo test -p nixxa-controller`. The fakes live in `tests/controller.rs` because the

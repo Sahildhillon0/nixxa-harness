@@ -206,3 +206,8 @@ ANTHROPIC_API_KEY=… cargo test -p nixxa-brain -- --ignored live_tool_loop   # 
 (`to_intent`, shared by both streams) and becomes `Intent::Plan`. A stored `Content::Plan` is sent
 back as the agent's own text (`history::plan_text`). `ScriptedBrain` acts only with the tools it
 is offered and, while planning, proposes a one-step plan.
+
+**Language-server tools (Stage 10, D-124):** when the sandbox lists the language-server kinds,
+both providers offer `diagnostics`, `find_definition`, `find_references` and `hover`
+(`providers/common/tools.rs`). Arguments are checked strictly (positions from 1, every field
+present) and the history shows each call as the model made it.
