@@ -483,7 +483,7 @@ impl MemSandbox {
         if self.lsp_bug == Some(LspBug::AnswersEscapes) {
             return Ok(Observation::new(id, Outcome::Hover { text: None }));
         }
-        Ok(Observation::failed(id, "no language server for this file: install `mem-ls`"))
+        Ok(Observation::new(id, Outcome::NoLanguageServer { why: "`mem-ls` is not installed".into() }))
     }
 
     fn confine(&self, path: &str) -> Option<String> {

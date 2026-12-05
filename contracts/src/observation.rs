@@ -139,6 +139,14 @@ pub enum Outcome {
         /// that position.
         text: Option<String>,
     },
+    /// A language-server action that can't be answered for this file, though nothing is wrong
+    /// with the action: no server handles the file's type, the server isn't installed, the
+    /// project lacks the file it needs, or the server keeps dying. `why` says which, in words for
+    /// the agent.
+    NoLanguageServer {
+        /// Why there is no server to ask.
+        why: String,
+    },
     /// The policy gate or the human refused the action.
     Denied {
         /// Why.

@@ -126,8 +126,9 @@ pub enum ProtectionKind {
 ///   need and kept until [`reset`](Sandbox::reset) or the sandbox ends;
 /// * what the server sees is the files as they are on disk when the action is called;
 /// * a path outside the workspace, a line or column of 0, or a `Diagnostics` with no paths is
-///   an [`Outcome::Failed`](crate::Outcome::Failed), as is a file with no server for its
-///   language (the message names the server that would be needed);
+///   an [`Outcome::Failed`](crate::Outcome::Failed); a file with no server to ask (its type is
+///   not handled, the server isn't installed, the project lacks what it needs) is an
+///   [`Outcome::NoLanguageServer`](crate::Outcome::NoLanguageServer) saying why;
 /// * every request has a time limit: a server that doesn't answer in time is a `Failed` saying
 ///   so, and diagnostics that hadn't settled come back with `settled: false`.
 ///

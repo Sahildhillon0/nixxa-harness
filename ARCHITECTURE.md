@@ -354,8 +354,10 @@ removes what was created since; an older checkpoint restores after a newer one; 
   `Outcome::Diagnostics { diagnostics, settled }` (`settled: false` when the server hadn't
   settled in time: a clean file then proves nothing), `Outcome::Locations { locations }` and
   `Outcome::Hover { text }`, with `Diagnostic { path, range, severity, message, code }`,
-  `Location { path, range }`, `Range`, `Severity`. A project with no server for a file's language
-  is a `Failed` that names the server needed. **Positions (D-119):** `Position { line, column }`,
+  `Location { path, range }`, `Range`, `Severity`. A file with no server to ask (its type is
+  not handled, the server isn't installed, the project lacks the file it needs, it keeps dying)
+  is `Outcome::NoLanguageServer { why }`, not an error of the action; bad paths and positions are
+  `Failed`. **Positions (D-119):** `Position { line, column }`,
   1-based line, 1-based column counted in Unicode scalar values, in the file as `ReadFile` returns
   it; paths are workspace-relative with `/`; line or column 0 is refused; the sandbox converts to
   and from the server's UTF-16 offsets at its edge, so no caller sees UTF-16. The suite checks
