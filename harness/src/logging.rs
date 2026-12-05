@@ -169,6 +169,10 @@ fn action_kind(action: &Action) -> &'static str {
             nixxa_contracts::SandboxActionKind::JobStatus => "job-status",
             nixxa_contracts::SandboxActionKind::JobOutput => "job-output",
             nixxa_contracts::SandboxActionKind::JobStop => "job-stop",
+            nixxa_contracts::SandboxActionKind::Diagnostics => "diagnostics",
+            nixxa_contracts::SandboxActionKind::Definition => "definition",
+            nixxa_contracts::SandboxActionKind::References => "references",
+            nixxa_contracts::SandboxActionKind::Hover => "hover",
         },
         Action::Knowledge { action: KnowledgeAction::Call { .. } } => "knowledge-call",
         Action::Knowledge { action: KnowledgeAction::Record { .. } } => "knowledge-record",
@@ -217,6 +221,10 @@ fn outcome_kind(outcome: &Outcome) -> &'static str {
         Outcome::Denied { .. } => "denied",
         Outcome::Failed { .. } => "failed",
         Outcome::Started { .. } => "started",
+        Outcome::Diagnostics { .. } => "diagnostics",
+        Outcome::Locations { .. } => "locations",
+        Outcome::Hover { .. } => "hover",
+        Outcome::NoLanguageServer { .. } => "no-language-server",
     }
 }
 
