@@ -84,7 +84,7 @@ impl Controller {
             action: Action::Sandbox { action: action.clone() },
             reason: Some("the repo map the agent starts from".into()),
         };
-        if !matches!(policy::gate(&request, &self.config.policy, &self.config.workspace.root).0, Verdict::Allow) {
+        if !matches!(policy::gate(&request, &self.config.policy, &self.config.workspace.root, &[]).0, Verdict::Allow) {
             return;
         }
         let Some(answer) = cancellable(&self.cancel, self.sandbox.execute(request.id, action)).await else { return };

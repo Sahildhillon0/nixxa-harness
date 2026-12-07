@@ -762,11 +762,14 @@ async fn knowledge_actions_route_to_knowledge() {
             exec_observation("x-1", "echo found"),
         ]
     );
-    assert!(events.contains(&Event::ApprovalNeeded {
-        turn: t0(),
-        request: search_request("k-1"),
-        reason: "approval needed to call `search` on notes".into(),
-    }));
+    let asked: Vec<&ActionId> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalNeeded { request, .. } => Some(&request.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, [&ActionId::new("x-1")], "the read-only knowledge call asks nothing; the command asks");
 }
 
 #[tokio::test]

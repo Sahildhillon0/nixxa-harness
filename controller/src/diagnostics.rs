@@ -136,7 +136,7 @@ impl Controller {
             action: Action::Sandbox { action: action.clone() },
             reason: Some("the language server's view of an edited file".into()),
         };
-        if !matches!(policy::gate(&request, &self.config.policy, &self.config.workspace.root).0, Verdict::Allow) {
+        if !matches!(policy::gate(&request, &self.config.policy, &self.config.workspace.root, &[]).0, Verdict::Allow) {
             return Asked::NoServer;
         }
         let asking =
