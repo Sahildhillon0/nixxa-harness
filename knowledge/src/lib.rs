@@ -7,5 +7,7 @@
 mod codegraph;
 pub mod fake;
 mod mcp;
+mod sources;
 
 pub use codegraph::CodeGraph;
+pub use sources::Sources;
