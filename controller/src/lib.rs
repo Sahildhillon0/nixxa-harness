@@ -1589,6 +1589,10 @@ impl Controller {
     async fn route(&self, request: &ActionRequest) -> Result<Observation, String> {
         let id = request.id.clone();
         match &request.action {
+            Action::Sandbox { action: SandboxAction::RepoMap { budget, .. } } => {
+                let action = SandboxAction::RepoMap { budget: *budget, exclude: self.map_excludes() };
+                self.sandbox.execute(id, action).await.map_err(|e| e.to_string())
+            }
             Action::Sandbox { action } => self.sandbox.execute(id, action.clone()).await.map_err(|e| e.to_string()),
             Action::Knowledge { action: KnowledgeAction::Call { source, tool, args } } => {
                 self.knowledge.call(id, source, tool, args.clone()).await.map_err(|e| e.to_string())

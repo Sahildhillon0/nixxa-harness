@@ -12,7 +12,7 @@ use nixxa_contracts::{
     SandboxActionKind, TurnId, Verdict, WorkspaceDiff,
 };
 
-use crate::{Controller, cancellable, policy};
+use crate::{Controller, cancellable, policy, sensitive};
 
 /// How many files changed since the last map make it stale. The agent knows its own few edits;
 /// a branch switch, a generator or a rename of a directory is what it can't see.
@@ -63,6 +63,13 @@ impl Controller {
         }
     }
 
+    /// What every repo map leaves out, whoever asks for it: the paths the project asks about before
+    /// they are read, and the files that usually hold secrets, which a read asks about too (D-076).
+    pub(crate) fn map_excludes(&self) -> Vec<String> {
+        let asked = self.config.policy.ask_read.iter().map(|rule| rule.pattern.clone());
+        asked.chain(sensitive::globs()).collect()
+    }
+
     /// Gives the agent a repo map if it has none or the code changed a lot since, as a system
     /// message (it is scrubbed like every one). A map that can't be built is reported and not
     /// tried again until the code changes a lot.
@@ -71,8 +78,7 @@ impl Controller {
             return;
         }
         let first = !self.map.given;
-        let exclude = self.config.policy.ask_read.iter().map(|rule| rule.pattern.clone()).collect();
-        let action = SandboxAction::RepoMap { budget: REPO_MAP_BUDGET, exclude };
+        let action = SandboxAction::RepoMap { budget: REPO_MAP_BUDGET, exclude: self.map_excludes() };
         let request = ActionRequest {
             id: ActionId::new(format!("map-{turn}")),
             action: Action::Sandbox { action: action.clone() },

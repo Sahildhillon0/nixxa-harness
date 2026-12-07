@@ -78,9 +78,10 @@ async fn a_file_added_or_removed_is_a_large_change() {
 }
 
 #[tokio::test]
-async fn what_the_project_asks_about_before_reading_is_left_out_of_the_map() {
+async fn what_the_project_asks_about_before_reading_is_left_out_of_every_map() {
     let rig = Rig::start(Setup {
         sandbox: FakeSandbox::with_repo_map(MAP),
+        steps: vec![vec![act("m1", SandboxAction::RepoMap { budget: 300, exclude: Vec::new() })]],
         configure: Box::new(|config| {
             config.policy.ask_read.push(Rule {
                 pattern: "secrets/**".into(),
@@ -91,10 +92,13 @@ async fn what_the_project_asks_about_before_reading_is_left_out_of_the_map() {
     })
     .await;
     rig.turn("hello", 1).await;
-    assert_eq!(
-        asked(&rig),
-        [SandboxAction::RepoMap { budget: nixxa_contracts::REPO_MAP_BUDGET, exclude: vec!["secrets/**".into()] }]
-    );
+    let maps = asked(&rig);
+    assert_eq!(maps.len(), 2, "the session's own map, and the agent's: {maps:?}");
+    for map in maps {
+        let SandboxAction::RepoMap { exclude, .. } = map else { unreachable!() };
+        assert!(exclude.contains(&"secrets/**".to_string()), "the project's rule: {exclude:?}");
+        assert!(exclude.contains(&"**/secrets.*".to_string()), "files that usually hold secrets: {exclude:?}");
+    }
 }
 
 #[tokio::test]

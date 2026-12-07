@@ -34,6 +34,11 @@ pub(crate) const PATTERNS: &[&str] = &[
     ".docker/config.json",
 ];
 
+/// [`PATTERNS`] as globs that match at any depth, for what takes a list of paths to leave out.
+pub(crate) fn globs() -> Vec<String> {
+    PATTERNS.iter().map(|pattern| format!("**/{pattern}")).collect()
+}
+
 /// Endings that mark a template or a public half, not a secret: `.env.example`, `id_rsa.pub`.
 const NOT_SECRET: &[&str] = &[".pub", ".example", ".sample", ".template", ".dist"];
 
