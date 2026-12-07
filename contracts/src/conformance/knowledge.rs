@@ -6,7 +6,7 @@ use super::{id, workspace};
 use crate::{Knowledge, KnowledgeEntry, KnowledgeError, SourceId, SourceStatus};
 
 /// Runs every scenario on `knowledge`. Knowledge sources are external, so the suite only
-/// reads, except for one `record` against an unknown source (which must fail).
+/// reads, except for one `record` and one `index` against an unknown source (which must fail).
 pub async fn run(knowledge: &dyn Knowledge) {
     let sources = knowledge.sources().await;
     let ids: HashSet<_> = sources.iter().map(|s| s.id.clone()).collect();
@@ -31,6 +31,9 @@ pub async fn run(knowledge: &dyn Knowledge) {
     let entry = KnowledgeEntry { title: "t".into(), body: "b".into(), tags: vec![] };
     let r = knowledge.record(id(2), &ghost, entry).await;
     assert!(matches!(r, Err(KnowledgeError::SourceUnavailable(_))), "record to unknown source: got {r:?}");
+
+    let r = knowledge.index(&ghost, &workspace()).await;
+    assert!(matches!(r, Err(KnowledgeError::SourceUnavailable(_))), "index of an unknown source: got {r:?}");
 
     for source in sources.iter().filter(|s| s.status != SourceStatus::Ready) {
         let r = knowledge.call(id(3), &source.id, "anything", serde_json::json!({})).await;

@@ -374,6 +374,12 @@ removes what was created since; an older checkpoint restores after a newer one; 
   changes nothing, with three buggy fakes it catches. `REPO_MAP_BUDGET` (1024 tokens) is the
   budget of a map nobody sized: the agent's `repo_map` tool without one, and a session's start.
 
+- **Indexing a source (PR C, #8):** `Knowledge::index(source, workspace)` builds the index a
+  source keeps of a workspace (CodeGraph's `.codegraph/`) and answers with a line saying what it
+  did. It is for the user's own command only, never an agent tool. The default is for sources
+  that keep none: `Unsupported` for a known source, `SourceUnavailable` for an unknown one, which
+  is what the suite checks (it never indexes a real source).
+
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
 `feat(contracts)` commit with conformance tests.

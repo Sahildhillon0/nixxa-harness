@@ -50,7 +50,8 @@ pub struct ToolSpec {
 /// * an unknown or non-ready source returns [`KnowledgeError::SourceUnavailable`];
 /// * an unknown tool on a ready source returns [`KnowledgeError::UnknownTool`];
 /// * every primer section names a known source;
-/// * the returned observation's `action_id` equals the given `id`.
+/// * the returned observation's `action_id` equals the given `id`;
+/// * [`Knowledge::index`] on an unknown source returns [`KnowledgeError::SourceUnavailable`].
 #[async_trait]
 pub trait Knowledge: Send + Sync {
     /// All configured sources and their status.
@@ -78,4 +79,18 @@ pub trait Knowledge: Send + Sync {
         source: &SourceId,
         entry: KnowledgeEntry,
     ) -> Result<Observation, KnowledgeError>;
+
+    /// Builds or refreshes the index a source keeps of a workspace (CodeGraph's `.codegraph/`),
+    /// and says in a line what it did. Only a command of the user's runs it, never the agent:
+    /// whether to index is the user's decision. The default is for sources that keep no index:
+    /// [`KnowledgeError::Unsupported`] for a known source, [`KnowledgeError::SourceUnavailable`]
+    /// for an unknown one.
+    async fn index(&self, source: &SourceId, workspace: &WorkspaceInfo) -> Result<String, KnowledgeError> {
+        let _ = workspace;
+        if self.sources().await.iter().any(|known| known.id == *source) {
+            Err(KnowledgeError::Unsupported(format!("{source} keeps no index")))
+        } else {
+            Err(KnowledgeError::SourceUnavailable(source.clone()))
+        }
+    }
 }

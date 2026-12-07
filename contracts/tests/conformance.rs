@@ -1103,7 +1103,12 @@ fn sandbox_suite_catches_a_dropped_exec_wedging() {
 
 // ---------- Knowledge ----------
 
-struct MemKnowledge;
+/// A reference [`Knowledge`]; with `index_anything` it is a buggy one that "indexes" sources it
+/// has never heard of.
+#[derive(Default)]
+struct MemKnowledge {
+    index_anything: bool,
+}
 
 #[async_trait]
 impl Knowledge for MemKnowledge {
@@ -1148,11 +1153,67 @@ impl Knowledge for MemKnowledge {
         }
         Ok(Observation::new(id, Outcome::Recorded { location: None }))
     }
+    async fn index(&self, source: &SourceId, _: &WorkspaceInfo) -> Result<String, KnowledgeError> {
+        if self.index_anything {
+            return Ok("indexed".into());
+        }
+        match source.as_str() {
+            "notes" | "absent" => Err(KnowledgeError::Unsupported(format!("{source} keeps no index"))),
+            _ => Err(KnowledgeError::SourceUnavailable(source.clone())),
+        }
+    }
 }
 
 #[test]
 fn knowledge_reference_passes() {
-    block_on(conformance::knowledge::run(&MemKnowledge));
+    block_on(conformance::knowledge::run(&MemKnowledge::default()));
+}
+
+#[test]
+fn the_default_index_knows_only_the_sources_it_has() {
+    struct Plain;
+    #[async_trait]
+    impl Knowledge for Plain {
+        async fn sources(&self) -> Vec<SourceInfo> {
+            MemKnowledge::default().sources().await
+        }
+        async fn tools(&self) -> Vec<ToolSpec> {
+            Vec::new()
+        }
+        async fn primer(&self, _: &WorkspaceInfo) -> Result<Primer, KnowledgeError> {
+            Ok(Primer::default())
+        }
+        async fn call(
+            &self,
+            _: ActionId,
+            source: &SourceId,
+            _: &str,
+            _: serde_json::Value,
+        ) -> Result<Observation, KnowledgeError> {
+            Err(KnowledgeError::SourceUnavailable(source.clone()))
+        }
+        async fn record(
+            &self,
+            _: ActionId,
+            source: &SourceId,
+            _: KnowledgeEntry,
+        ) -> Result<Observation, KnowledgeError> {
+            Err(KnowledgeError::SourceUnavailable(source.clone()))
+        }
+    }
+    let workspace = WorkspaceInfo { name: "w".into(), root: "/w".into() };
+    block_on(async {
+        let known = Plain.index(&"notes".into(), &workspace).await;
+        assert!(matches!(known, Err(KnowledgeError::Unsupported(_))), "{known:?}");
+        let unknown = Plain.index(&"nowhere".into(), &workspace).await;
+        assert!(matches!(unknown, Err(KnowledgeError::SourceUnavailable(_))), "{unknown:?}");
+    });
+}
+
+#[test]
+#[should_panic(expected = "index of an unknown source")]
+fn knowledge_suite_catches_indexing_an_unknown_source() {
+    block_on(conformance::knowledge::run(&MemKnowledge { index_anything: true }));
 }
 
 // ---------- Credentials ----------
