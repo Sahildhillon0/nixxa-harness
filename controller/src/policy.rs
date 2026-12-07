@@ -329,6 +329,7 @@ mod tests {
         let references = SandboxAction::References { path: "src/a.rs".into(), position: at, include_declaration: true };
         assert_eq!(query(references), free);
         assert_eq!(query(SandboxAction::Hover { path: "src/a.rs".into(), position: at }), free);
+        assert_eq!(query(SandboxAction::RepoMap { budget: 1024, exclude: Vec::new() }), free);
 
         let (verdict, asking) = query(SandboxAction::Diagnostics { paths: vec!["src/a.rs".into(), ".env".into()] });
         assert!(matches!(verdict, Verdict::Ask(_)), "a file that usually holds secrets asks, as a read does");

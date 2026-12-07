@@ -223,6 +223,8 @@ mod tests {
         assert!(reads_only(&read, &tools));
         let lsp = Action::Sandbox { action: SandboxAction::Diagnostics { paths: vec!["a.rs".into()] } };
         assert!(reads_only(&lsp, &tools), "the language server only reads (#8)");
+        let map = Action::Sandbox { action: SandboxAction::RepoMap { budget: 1024, exclude: Vec::new() } };
+        assert!(reads_only(&map, &tools), "the repo map only reads (#8)");
         assert!(!reads_only(&exec, &tools), "commands aren't investigation (D-083)");
         assert!(reads_only(&call("search"), &tools));
         assert!(!reads_only(&call("write"), &tools), "a mutating tool");
