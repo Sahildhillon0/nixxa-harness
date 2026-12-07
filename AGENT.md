@@ -17,11 +17,14 @@ Linux, macOS and Windows. See
 **Stage 10 — Code intelligence: in progress.** Four PRs, each merged before the next: A, LSP
 (diagnostics, definition, references and hover as sandbox actions); B, the repo map; C, the
 knowledge MCP client and CodeGraph; D, Context7.
-- PR A, LSP (in review): the position convention (D-119); language servers inside the sandbox,
+- PR A, LSP (merged, PR #41): the position convention (D-119); language servers inside the sandbox,
   started on first need (D-120); which server answers a file, and a missing one an answer
   (D-121); queries free in every mode, asking where a read would (D-122); an edit's new errors
   told once and joining the verify loop (D-123); the four tools (D-124); when diagnostics
   count as settled (D-125); diagnostics filed by path (D-126).
+- PR B, the repo map (in review): tree-sitter grammars and their cost (D-127); ranking and the
+  budget (D-128); which files, and a cache by content (D-129); a message in the conversation,
+  refreshed after a large change (D-130).
 
 **Stage 9 — Accounts, providers and local-model profiles: done (PR #40 merged).** Four PRs, each
 merged before the next: A, the accounts core (many accounts per provider, the encrypted-file fallback,

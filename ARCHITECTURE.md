@@ -925,8 +925,11 @@ their stage.
   exposes `Diagnostics`, `Definition`, `References` and `Hover` as built-in actions, all
   read-only and free in every mode.
 - **The repo map** is a compact, ranked symbol outline of the workspace (tree-sitter tags,
-  ranked by references) within a token budget. It's built by the sandbox (`RepoMap`), included
-  in the context at session start, and refreshed after large changes.
+  ranked by references) within a token budget. It's built by the sandbox (`RepoMap`: Rust,
+  Python, JavaScript, TypeScript and Go; `.gitignore` respected; cached by content; the daemon
+  speaks protocol 7), given to the agent as a message at a session's first turn, and given
+  again, replacing the one before, after a large change (10 files, or one added or removed).
+  It's also the agent's read-only `repo_map` tool (D-127 to D-130).
 - **CodeGraph and Context7** (knowledge, §5) join this stage.
 
 ### #10 User MCP servers, skills and slash commands (knowledge + harness)
@@ -1231,7 +1234,8 @@ Every stage ends with something that runs and a checklist that must be true befo
 ### Stage 10 — Code intelligence *(in progress)*
 - **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and
   hover as actions.
-- **The repo map.**
+- **The repo map (#8):** the sandbox's `RepoMap`, given to the agent at a session's start and
+  after a large change, and as its `repo_map` tool.
 - **CodeGraph** (detect `.codegraph/`, its tools, a user-triggered indexing command) and
   **Context7** (resolve-library and query-docs, optional API key from `accounts`).
 - **Exit:**

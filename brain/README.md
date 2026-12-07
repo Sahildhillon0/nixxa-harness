@@ -211,3 +211,7 @@ is offered and, while planning, proposes a one-step plan.
 both providers offer `diagnostics`, `find_definition`, `find_references` and `hover`
 (`providers/common/tools.rs`). Arguments are checked strictly (positions from 1, every field
 present) and the history shows each call as the model made it.
+
+**The repo map tool (Stage 10, D-130):** when the sandbox lists `RepoMap`, both providers offer
+`repo_map`, whose only argument is an optional `budget` (default `REPO_MAP_BUDGET` tokens); the
+agent can't set which files are left out.

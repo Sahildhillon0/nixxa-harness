@@ -159,6 +159,11 @@ user's terminal, other sessions' jobs).
 
 - **The gate** (`src/policy.rs`): the four queries are allowed in every mode, planning included,
   except where a read of the same path would ask (`ask_to_read`).
+- **The repo map** (`src/repomap.rs`): `give_map` asks the sandbox for a `RepoMap` (the project's
+  ask-before-reading globs as `exclude`, `REPO_MAP_BUDGET` tokens) and records it as a system
+  message at the first turn and again when `Freshness` says the code changed a lot: 10 files
+  since the last map, or any added or removed, read from each turn's checkpoint diff by
+  `note_map_changes` (D-130). It never goes into the instructions, so the cached prefix holds.
 - **The edit loop** (`src/diagnostics.rs`): `lsp_baseline` before the first edit of a file,
   `lsp_after_edit` after each patch or write (the errors it added, told once as a note at the
   next step), `lsp_check` at the end of the turn (the errors still there, as the check
