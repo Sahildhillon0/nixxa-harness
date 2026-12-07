@@ -21,6 +21,7 @@ struct Behavior {
     die_after_initialize: bool,
     ignore_hover: bool,
     publishes_only_changes: bool,
+    reencodes_uris: bool,
 }
 
 fn range(line: u32, from: u32, to: u32) -> Value {
@@ -75,7 +76,8 @@ async fn serve(io: DuplexStream, behavior: Behavior, answered: Arc<AtomicBool>) 
                         .collect();
                     let unchanged = behavior.publishes_only_changes && last_sent.get(&uri) == Some(&found);
                     if !unchanged {
-                        let published = json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": version, "diagnostics": found}});
+                        let shown = if behavior.reencodes_uris { uri.replace("%2B", "+") } else { uri.clone() };
+                        let published = json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": shown, "version": version, "diagnostics": found}});
                         last_sent.insert(uri.clone(), found);
                         let _ = write_message(&mut write, &published).await;
                     }
@@ -162,7 +164,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("nixxa-lsp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let name = format!("nixxa+lsp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let path = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -260,6 +262,17 @@ async fn a_changed_file_is_asked_again_and_a_clean_one_is_clean() {
     f.files.set("src/lib.rs", "fn demo() {}\n");
     assert_eq!(f.diagnostics("src/lib.rs").await, Outcome::Diagnostics { diagnostics: vec![], settled: true });
     assert_eq!(f.spawned(), 1, "one server for the language, kept");
+}
+
+#[tokio::test]
+async fn a_server_that_spells_the_uri_differently_is_still_heard() {
+    let f = fixture(Behavior { reencodes_uris: true, ..Behavior::default() }, true, config(), true);
+    f.files.set("src/lib.rs", "ERROR\n");
+    let Outcome::Diagnostics { diagnostics, settled } = f.diagnostics("src/lib.rs").await else {
+        panic!("expected diagnostics")
+    };
+    assert!(settled);
+    assert_eq!(diagnostics.len(), 1, "a workspace path with a + in it must not make the answer empty");
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
-use super::rpc;
+use super::{rpc, uri};
 
 type Writer = Arc<tokio::sync::Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
 
@@ -66,6 +66,12 @@ struct Shared {
 struct Document {
     version: i64,
     text: String,
+}
+
+/// What a document is filed under: its path, because a server may spell the same URI differently
+/// from us (rust-analyzer leaves `+`, `@` and `(` unencoded, our encoder doesn't).
+fn key(uri: &str) -> String {
+    uri::to_path(uri).map_or_else(|| uri.to_string(), |path| path.to_string_lossy().into_owned())
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -186,7 +192,7 @@ impl Client {
             notified.as_mut().enable();
             let (items, settled, closed) = {
                 let state = locked(&self.shared.state);
-                let published = state.published.get(uri);
+                let published = state.published.get(&key(uri));
                 let current = since.elapsed() >= self.timeouts.stale
                     || published.is_none_or(|p| p.version.is_none_or(|version| version >= synced.version));
                 let silent = state.last_activity.is_none_or(|at| at.elapsed() >= self.timeouts.quiet);
@@ -308,7 +314,7 @@ async fn handle(message: &Value, writer: &Writer, shared: &Shared) {
             let items = params.get("diagnostics").and_then(Value::as_array).cloned().unwrap_or_default();
             let version = params.get("version").and_then(Value::as_i64);
             let mut state = locked(&shared.state);
-            state.published.insert(uri.to_string(), Published { version, items });
+            state.published.insert(key(uri), Published { version, items });
             state.last_activity = Some(Instant::now());
             drop(state);
             shared.changed.notify_waiters();
