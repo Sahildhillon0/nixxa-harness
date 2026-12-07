@@ -1,0 +1,374 @@
+//! The MCP client against servers that are scripted: in this process over a pair of pipes, in a
+//! child process, and over HTTP on a local port.
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, duplex, split};
+use tokio::net::TcpListener;
+
+use super::{Client, Http, McpError, McpTool, Spawn, Stdio, ToolResult};
+
+const QUICK: Duration = Duration::from_millis(300);
+const CHILD_ENV: &str = "NIXXA_MCP_TEST_CHILD";
+
+/// What a scripted server does with a request.
+enum Reply {
+    Result(Value),
+    Error(i64, &'static str),
+    Silent,
+    Hangup,
+}
+
+/// The handshake and a two-page tool list, which every scripted server shares.
+fn standard(method: &str, params: &Value) -> Option<Reply> {
+    Some(match method {
+        "initialize" => Reply::Result(json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "scripted", "version": "1" },
+            "instructions": "ask it who calls what",
+        })),
+        "tools/list" if params.get("cursor").is_none() => Reply::Result(json!({
+            "tools": [{ "name": "explore", "description": "Explores.", "inputSchema": { "type": "object" } }],
+            "nextCursor": "page-2",
+        })),
+        "tools/list" => Reply::Result(json!({ "tools": [{ "name": "status" }] })),
+        "tools/call" => match params["name"].as_str() {
+            Some("explore") => Reply::Result(json!({
+                "content": [
+                    { "type": "text", "text": format!("callers of {}", params["arguments"]["query"].as_str().unwrap_or("?")) },
+                    { "type": "image", "data": "AAAA", "mimeType": "image/png" },
+                ],
+            })),
+            Some("broken") => {
+                Reply::Result(json!({ "content": [{ "type": "text", "text": "it failed" }], "isError": true }))
+            }
+            Some("silent") => Reply::Silent,
+            Some("hangup") => Reply::Hangup,
+            _ => Reply::Error(-32602, "unknown tool"),
+        },
+        _ => return None,
+    })
+}
+
+/// Serves the pipes' other end until the client goes away, answering each request as `reply` says.
+async fn serve(
+    reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    reply: impl Fn(&str, &Value) -> Option<Reply>,
+    banner: bool,
+) {
+    if banner {
+        let _ = writer.write_all(b"starting up...\n").await;
+    }
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        let (Some(id), Some(method)) = (message.get("id"), message.get("method").and_then(Value::as_str)) else {
+            continue;
+        };
+        let out = match reply(method, &message["params"]) {
+            Some(Reply::Result(result)) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Some(Reply::Error(code, text)) => {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": text } })
+            }
+            Some(Reply::Silent) => continue,
+            Some(Reply::Hangup) => return,
+            None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "method not found" } }),
+        };
+        let _ = writer.write_all(format!("{out}\n").as_bytes()).await;
+    }
+}
+
+fn scripted(banner: bool, timeout: Duration) -> Stdio {
+    let (client_read, server_write) = duplex(64 * 1024);
+    let (server_read, client_write) = duplex(64 * 1024);
+    tokio::spawn(serve(server_read, server_write, standard, banner));
+    Stdio::over(client_read, client_write, timeout)
+}
+
+#[tokio::test]
+async fn a_client_shakes_hands_lists_every_page_of_tools_and_calls_one() {
+    let client = Client::connect(scripted(false, QUICK)).await.unwrap();
+    assert_eq!(client.instructions(), Some("ask it who calls what"));
+    let tools = client.tools().await.unwrap();
+    assert_eq!(
+        tools,
+        [
+            McpTool {
+                name: "explore".into(),
+                description: "Explores.".into(),
+                input_schema: json!({ "type": "object" })
+            },
+            McpTool { name: "status".into(), description: String::new(), input_schema: json!({ "type": "object" }) },
+        ]
+    );
+    let result = client.call("explore", json!({ "query": "parse" })).await.unwrap();
+    assert_eq!(result, ToolResult { text: "callers of parse\n[image content left out]".into(), is_error: false });
+}
+
+#[tokio::test]
+async fn what_a_tool_says_failed_and_what_a_server_refuses_are_different_answers() {
+    let client = Client::connect(scripted(false, QUICK)).await.unwrap();
+    assert_eq!(
+        client.call("broken", json!({})).await.unwrap(),
+        ToolResult { text: "it failed".into(), is_error: true }
+    );
+    let refused = client.call("nothing", json!({})).await.unwrap_err();
+    assert!(matches!(refused, McpError::Rpc { code: -32602, .. }), "{refused:?}");
+}
+
+#[tokio::test]
+async fn text_that_is_not_a_message_on_stdout_is_skipped() {
+    let client = Client::connect(scripted(true, QUICK)).await.unwrap();
+    assert_eq!(client.tools().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_server_that_does_not_answer_times_out_and_the_connection_stays_usable() {
+    let client = Client::connect(scripted(false, QUICK)).await.unwrap();
+    let slow = client.call("silent", json!({})).await.unwrap_err();
+    assert!(matches!(slow, McpError::Timeout(_)), "{slow:?}");
+    assert_eq!(
+        client.call("explore", json!({ "query": "x" })).await.unwrap().text,
+        "callers of x\n[image content left out]"
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_goes_away_is_closed_for_this_request_and_every_later_one() {
+    let client = Client::connect(scripted(false, Duration::from_secs(5))).await.unwrap();
+    let gone = client.call("hangup", json!({})).await.unwrap_err();
+    assert!(matches!(gone, McpError::Closed(_)), "{gone:?}");
+    let later = client.tools().await.unwrap_err();
+    assert!(matches!(later, McpError::Closed(_)), "{later:?}");
+}
+
+#[tokio::test]
+async fn a_request_of_the_servers_own_is_answered_so_it_never_waits_on_the_client() {
+    let (client_read, mut server_write) = duplex(4096);
+    let (server_read, client_write) = duplex(4096);
+    let _client = Stdio::over(client_read, client_write, QUICK);
+    server_write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"ping\"}\n").await.unwrap();
+    server_write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"s2\",\"method\":\"roots/list\"}\n").await.unwrap();
+    let mut lines = BufReader::new(server_read).lines();
+    let ping: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!((ping["id"].clone(), ping["result"].clone()), (json!("s1"), json!({})));
+    let roots: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(roots["error"]["code"], -32601);
+}
+
+/// Runs as the server of [`a_child_process_is_a_server_and_its_stderr_says_why_it_stopped`]: the
+/// test binary started again, which only does anything when it is told to.
+#[test]
+fn child_server() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(message) = serde_json::from_str::<Value>(&line.unwrap()) else { continue };
+        let (Some(id), Some(method)) = (message.get("id"), message.get("method").and_then(Value::as_str)) else {
+            continue;
+        };
+        if message["params"]["name"] == "crash" {
+            eprintln!("the child fell over");
+            std::process::exit(3);
+        }
+        let result = standard(method, &message["params"]).map_or_else(
+            || json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "method not found" } }),
+            |reply| match reply {
+                Reply::Result(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            },
+        );
+        writeln!(stdout, "\n{result}").unwrap();
+        stdout.flush().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_child_process_is_a_server_and_its_stderr_says_why_it_stopped() {
+    let mut env: Vec<(String, String)> = ["PATH", "SYSTEMROOT", "TMPDIR", "TEMP"]
+        .iter()
+        .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
+        .collect();
+    env.push((CHILD_ENV.into(), "1".into()));
+    let spec = Spawn {
+        program: std::env::current_exe().unwrap(),
+        args: ["--exact", "mcp::tests::child_server", "--nocapture", "--test-threads=1"].map(String::from).to_vec(),
+        cwd: std::env::temp_dir(),
+        env,
+    };
+    let client = Client::connect(Stdio::spawn(&spec, Duration::from_secs(20)).unwrap()).await.unwrap();
+    assert_eq!(client.tools().await.unwrap().len(), 2);
+    let crashed = client.call("crash", json!({})).await.unwrap_err();
+    assert!(matches!(&crashed, McpError::Closed(said) if said.contains("the child fell over")), "{crashed:?}");
+}
+
+#[tokio::test]
+async fn a_program_that_does_not_exist_is_a_clear_error() {
+    let spec =
+        Spawn { program: "/nowhere/nixxa-no-such-server".into(), args: vec![], cwd: std::env::temp_dir(), env: vec![] };
+    let err = Stdio::spawn(&spec, QUICK).err().expect("no such program");
+    assert!(matches!(&err, McpError::Spawn { program, .. } if program.contains("nixxa-no-such-server")), "{err:?}");
+}
+
+/// What a scripted HTTP server was asked.
+struct Asked {
+    headers: HashMap<String, String>,
+    body: Value,
+}
+
+struct Answer {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: String,
+    delay: Duration,
+}
+
+impl Answer {
+    fn json(body: Value) -> Self {
+        Self {
+            status: 200,
+            headers: vec![("Content-Type", "application/json".into())],
+            body: body.to_string(),
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn status(status: u16, body: &str) -> Self {
+        Self { status, headers: vec![], body: body.into(), delay: Duration::ZERO }
+    }
+}
+
+/// A server on a local port that answers each POST as `reply` says; returns its URL.
+async fn http_server(reply: impl Fn(Asked) -> Answer + Send + Sync + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let reply = Arc::new(reply);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { return };
+            let reply = Arc::clone(&reply);
+            tokio::spawn(async move {
+                let (read, mut write) = split(stream);
+                let mut reader = BufReader::new(read);
+                let mut headers = HashMap::new();
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    let Some((name, value)) = line.trim_end().split_once(':') else { break };
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
+                }
+                let length: usize = headers.get("content-length").and_then(|n| n.parse().ok()).unwrap_or(0);
+                let mut body = vec![0; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await.unwrap();
+                let answer = reply(Asked { headers, body: serde_json::from_slice(&body).unwrap_or(Value::Null) });
+                tokio::time::sleep(answer.delay).await;
+                let mut out = format!(
+                    "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    answer.status,
+                    answer.body.len()
+                );
+                for (name, value) in &answer.headers {
+                    out.push_str(&format!("{name}: {value}\r\n"));
+                }
+                out.push_str("\r\n");
+                out.push_str(&answer.body);
+                let _ = write.write_all(out.as_bytes()).await;
+                let _ = write.shutdown().await;
+            });
+        }
+    });
+    url
+}
+
+/// The scripted server's answers to MCP: the shared script, over HTTP with a session and a key.
+fn mcp_over_http(asked: Asked) -> Answer {
+    if asked.headers.get("authorization").map(String::as_str) != Some("Bearer the-key") {
+        return Answer::status(401, "no key");
+    }
+    let method = asked.body["method"].as_str().unwrap_or_default().to_string();
+    if method != "initialize" {
+        if asked.headers.get("mcp-session-id").map(String::as_str) != Some("session-1") {
+            return Answer::status(400, "no session");
+        }
+        if asked.headers.get("mcp-protocol-version").map(String::as_str) != Some("2025-06-18") {
+            return Answer::status(400, "no protocol version");
+        }
+    }
+    let Some(id) = asked.body.get("id") else { return Answer::status(202, "") };
+    let mut answer = match standard(&method, &asked.body["params"]) {
+        Some(Reply::Result(result)) => Answer::json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+        Some(Reply::Error(code, text)) => {
+            Answer::json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": text } }))
+        }
+        Some(Reply::Silent) => Answer { delay: Duration::from_secs(5), ..Answer::status(200, "") },
+        _ => Answer::status(500, "server fell over, and said so at some length"),
+    };
+    if method == "initialize" {
+        answer.headers.push(("Mcp-Session-Id", "session-1".into()));
+    }
+    answer
+}
+
+#[tokio::test]
+async fn http_carries_the_key_and_the_session_and_the_protocol_version() {
+    let url = http_server(mcp_over_http).await;
+    let client = Client::connect(Http::new(&url, Some("the-key".into()), QUICK)).await.unwrap();
+    assert_eq!(client.tools().await.unwrap().len(), 2);
+    assert_eq!(
+        client.call("explore", json!({ "query": "parse" })).await.unwrap().text,
+        "callers of parse\n[image content left out]"
+    );
+}
+
+#[tokio::test]
+async fn http_says_what_the_server_answered_when_it_is_not_a_success() {
+    let url = http_server(mcp_over_http).await;
+    let refused = Client::connect(Http::new(&url, None, QUICK)).await.err().expect("no key");
+    assert!(matches!(&refused, McpError::Http { status: 401, body } if body == "no key"), "{refused:?}");
+    let client = Client::connect(Http::new(&url, Some("the-key".into()), QUICK)).await.unwrap();
+    let broken = client.call("hangup", json!({})).await.unwrap_err();
+    assert!(matches!(&broken, McpError::Http { status: 500, .. }), "{broken:?}");
+}
+
+#[tokio::test]
+async fn http_gives_up_on_a_server_that_does_not_answer() {
+    let url = http_server(mcp_over_http).await;
+    let client = Client::connect(Http::new(&url, Some("the-key".into()), QUICK)).await.unwrap();
+    let slow = client.call("silent", json!({})).await.unwrap_err();
+    assert!(matches!(slow, McpError::Timeout(_)), "{slow:?}");
+}
+
+#[tokio::test]
+async fn http_reads_an_answer_that_comes_as_an_event_stream_after_other_events() {
+    let url = http_server(|asked| {
+        let method = asked.body["method"].as_str().unwrap_or_default().to_string();
+        let Some(id) = asked.body.get("id").cloned() else { return Answer::status(202, "") };
+        if method == "initialize" {
+            return Answer::json(json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": "2025-06-18" } }));
+        }
+        let progress = json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": { "progress": 1 } });
+        let answer = json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [{ "name": "explore" }] } });
+        Answer {
+            status: 200,
+            headers: vec![("Content-Type", "text/event-stream".into())],
+            body: format!(
+                "event: message\r\ndata: {progress}\r\n\r\n: keep-alive\r\n\r\nevent: message\r\ndata: {answer}\r\n\r\n"
+            ),
+            delay: Duration::ZERO,
+        }
+    })
+    .await;
+    let client = Client::connect(Http::new(&url, None, QUICK)).await.unwrap();
+    assert_eq!(client.tools().await.unwrap().len(), 1);
+}
