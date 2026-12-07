@@ -3,7 +3,9 @@
 //!
 //! It is a source only when the workspace has been indexed (a `.codegraph/` folder, which the
 //! user asks for) and the `codegraph` program is installed; otherwise it is missing, which is
-//! not an error. Its tools only read, so they are free in every mode.
+//! not an error. Its tools only read, but each call still goes through approval: an answer can
+//! quote any indexed file, including ones the project policy asks first for, and unlike the repo
+//! map it cannot be told to leave those out.
 
 #[cfg(test)]
 mod tests;

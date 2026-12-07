@@ -212,6 +212,10 @@ fn child_server() {
             eprintln!("the child fell over");
             std::process::exit(3);
         }
+        if params["name"] == "env" {
+            let seen = std::env::var_os("CARGO_MANIFEST_DIR").is_some();
+            return Some(Reply::Result(json!({ "content": [{ "type": "text", "text": seen.to_string() }] })));
+        }
         standard(method, params)
     });
 }
@@ -223,6 +227,14 @@ async fn a_child_process_is_a_server_and_its_stderr_says_why_it_stopped() {
     assert_eq!(client.tools().await.unwrap().len(), 2);
     let crashed = client.call("crash", json!({})).await.unwrap_err();
     assert!(matches!(&crashed, McpError::Closed(said) if said.contains("the child fell over")), "{crashed:?}");
+}
+
+#[tokio::test]
+async fn a_child_is_given_only_the_environment_it_was_told_to_have() {
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some(), "cargo sets it while it runs the tests");
+    let spec = child_spec("mcp::tests::child_server", std::env::temp_dir());
+    let client = Client::connect(Stdio::spawn(&spec, Duration::from_secs(20)).unwrap()).await.unwrap();
+    assert_eq!(client.call("env", json!({})).await.unwrap().text, "false");
 }
 
 #[tokio::test]
