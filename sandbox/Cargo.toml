@@ -24,7 +24,8 @@ sha2 = { workspace = true }
 similar = { workspace = true }
 # The repo map: tree-sitter parses each file, and each grammar's own tags query says what it
 # defines and what it refers to; `.gitignore` files say which files it leaves out.
-ignore = "0.4"
+# Before 0.4.30: from there on it uses let-chains, which need Rust 1.88 and the MSRV is 1.85.
+ignore = ">=0.4.23, <0.4.30"
 streaming-iterator = "0.1"
 tree-sitter = "0.26"
 tree-sitter-go = "0.25"
