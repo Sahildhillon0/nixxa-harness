@@ -527,10 +527,10 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
 | Action | LOCKED | ASK (default) | AUTO |
 |---|---|---|---|
 | Call a non-mutating tool (any source) | allow | allow | allow |
-| Call a mutating tool | deny | ask | allow |
-| Record / write (claude-mem, vault) by the agent | deny | ask | allow |
+| Call a mutating tool | deny | allow | allow |
+| Record / write (claude-mem, vault) by the agent | deny | allow | allow |
 
-A tool is non-mutating when its source says so (`ToolSpec::mutating`); a call to an unknown tool asks (D-132).
+Nothing in this table asks (D-132). A tool's `mutating` flag (`ToolSpec::mutating`) decides only Plan mode, which refuses writes, and LOCKED, which denies them (Stage 14).
 | Session-end write-back (configured by the user, not proposed by the agent) | per config | per config | per config |
 
 ---
