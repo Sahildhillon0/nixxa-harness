@@ -997,6 +997,12 @@ mod tests {
         for bad in [json!({ "job": "j1", "tail_bytes": 0 }), json!({ "job": "j1", "tail_bytes": "all" }), json!({})] {
             assert!(to_action(&map, "job_output", bad.clone()).is_err(), "{bad}");
         }
+        let repo_map = |budget| Action::Sandbox { action: SandboxAction::RepoMap { budget, exclude: Vec::new() } };
+        assert_eq!(to_action(&map, "repo_map", json!({})).unwrap(), repo_map(REPO_MAP_BUDGET));
+        assert_eq!(to_action(&map, "repo_map", json!({ "budget": 300 })).unwrap(), repo_map(300));
+        for bad in [json!({ "budget": 0 }), json!({ "budget": "big" }), json!({ "exclude": ["src/**"] })] {
+            assert!(to_action(&map, "repo_map", bad.clone()).is_err(), "{bad}: the agent only sizes the map");
+        }
     }
 
     #[test]
