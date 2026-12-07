@@ -362,6 +362,14 @@ impl Knowledge for FakeKnowledge {
     ) -> Result<Observation, KnowledgeError> {
         Ok(Observation::new(id, Outcome::Recorded { location: None }))
     }
+
+    async fn index(&self, source: &SourceId, _workspace: &WorkspaceInfo) -> Result<String, KnowledgeError> {
+        match source.as_str() {
+            "notes" => Ok("3 files indexed".into()),
+            "vault" => Err(KnowledgeError::Unsupported("vault keeps no index".into())),
+            _ => Err(KnowledgeError::SourceUnavailable(source.clone())),
+        }
+    }
 }
 
 /// Answers from a queue of verdicts (allowing once it runs dry), or never answers.
@@ -1472,6 +1480,56 @@ async fn a_note_is_recorded_between_turns_never_inside_one() {
     let observation = roles.iter().position(|(role, _)| *role == Role::Observation);
     let second = roles.iter().position(|(role, text)| *role == Role::User && text == "second");
     assert!(observation < note && note < second, "the note sits after the first turn: {roles:?}");
+}
+
+#[tokio::test]
+async fn an_index_the_user_asked_for_reports_every_source_again_and_is_noted_for_the_agent() {
+    let brain = ScriptedBrain::new(vec![step(vec![intent(Intent::Done { summary: "done".into() })])]);
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let status = |event: &Event| matches!(event, Event::SourceStatus { .. });
+    rig.sink.wait(2, status).await;
+    rig.tx.send(Command::Index(SourceId::new("notes"))).await.unwrap();
+    rig.sink.wait(4, status).await;
+    rig.turn("hello").await;
+    let told: Vec<String> = rig
+        .brain
+        .contexts()
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .filter_map(|m| match &m.content {
+            Content::Text { text } if m.role == Role::System => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        told.iter().any(|text| text.contains("indexed this workspace with notes: 3 files indexed")),
+        "the agent is told: {told:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_index_a_source_cannot_build_is_an_error_for_the_user_and_nothing_for_the_agent() {
+    let brain = ScriptedBrain::new(vec![step(vec![intent(Intent::Done { summary: "done".into() })])]);
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    rig.tx.send(Command::Index(SourceId::new("vault"))).await.unwrap();
+    rig.sink.wait(1, |event| matches!(event, Event::Error { .. })).await;
+    let message = rig.sink.all().into_iter().find_map(|event| match event {
+        Event::Error { turn: None, message } => Some(message),
+        _ => None,
+    });
+    assert_eq!(message.as_deref(), Some("could not index with vault: unsupported: vault keeps no index"));
+    rig.turn("hello").await;
+    let noted = rig
+        .brain
+        .contexts()
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .any(|m| matches!(&m.content, Content::Text { text } if text.contains("indexed this workspace")));
+    assert!(!noted, "a failed index is not something the agent is told happened");
 }
 
 // ---------------------------------------------------------------------------------------------
