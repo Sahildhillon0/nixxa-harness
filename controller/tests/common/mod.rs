@@ -256,7 +256,10 @@ impl Sandbox for FakeSandbox {
             terminal: false,
             checkpoints: true,
             lsp: self.lsp,
-            actions: SandboxActionKind::ALL.into_iter().filter(|kind| self.lsp || !kind.is_lsp()).collect(),
+            actions: SandboxActionKind::ALL
+                .into_iter()
+                .filter(|kind| (self.lsp || !kind.is_lsp()) && *kind != SandboxActionKind::RepoMap)
+                .collect(),
         }
     }
 
@@ -279,6 +282,7 @@ impl Sandbox for FakeSandbox {
             | SandboxAction::Definition { .. }
             | SandboxAction::References { .. }
             | SandboxAction::Hover { .. } => return Err(SandboxError::Unsupported("language servers".into())),
+            SandboxAction::RepoMap { .. } => return Err(SandboxError::Unsupported("a repo map".into())),
             SandboxAction::ReadFile { path } => match self.hash(&path) {
                 Some(hash) => Outcome::File { content: "old code".into(), hash },
                 None => Outcome::Failed { message: "no such file".into() },

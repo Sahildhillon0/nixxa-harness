@@ -7,7 +7,7 @@ use nixxa_contracts::{
 };
 
 /// The sandbox actions investigation may use: they read, and change nothing.
-pub(crate) const READ_ONLY: [SandboxActionKind; 8] = [
+pub(crate) const READ_ONLY: [SandboxActionKind; 9] = [
     SandboxActionKind::ReadFile,
     SandboxActionKind::ListDir,
     SandboxActionKind::JobStatus,
@@ -16,6 +16,7 @@ pub(crate) const READ_ONLY: [SandboxActionKind; 8] = [
     SandboxActionKind::Definition,
     SandboxActionKind::References,
     SandboxActionKind::Hover,
+    SandboxActionKind::RepoMap,
 ];
 
 /// Told when the agent tries anything else while planning.

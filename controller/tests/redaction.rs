@@ -122,7 +122,10 @@ impl Sandbox for PlantedSandbox {
             terminal: false,
             checkpoints: false,
             lsp: false,
-            actions: SandboxActionKind::ALL.into_iter().filter(|kind| !kind.is_lsp()).collect(),
+            actions: SandboxActionKind::ALL
+                .into_iter()
+                .filter(|kind| !kind.is_lsp() && *kind != SandboxActionKind::RepoMap)
+                .collect(),
         }
     }
 
@@ -132,6 +135,7 @@ impl Sandbox for PlantedSandbox {
             | SandboxAction::Definition { .. }
             | SandboxAction::References { .. }
             | SandboxAction::Hover { .. } => return Err(SandboxError::Unsupported("language servers".into())),
+            SandboxAction::RepoMap { .. } => return Err(SandboxError::Unsupported("a repo map".into())),
             SandboxAction::Exec { background: true, .. } => {
                 let job = JobId::new("j1");
                 if let Some(tx) = self.ended.lock().unwrap().as_ref() {
