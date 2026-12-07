@@ -22,6 +22,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use nixxa_contracts::{DirEntry, Outcome, glob_matches};
 
 use langs::Lang;
+pub(crate) use render::Cache;
 use render::build;
 
 /// The most source files one map reads.
@@ -156,12 +157,13 @@ pub(crate) async fn collect(tree: &dyn Tree, exclude: &[String]) -> Vec<(String,
 }
 
 /// The answer to `RepoMap` for the workspace behind `tree`.
-pub(crate) async fn run(tree: &dyn Tree, budget: u32, exclude: &[String]) -> Outcome {
+pub(crate) async fn run(tree: &dyn Tree, budget: u32, exclude: &[String], cache: &Cache) -> Outcome {
     if budget == 0 {
         return Outcome::Failed { message: "a budget of 0 outlines nothing".into() };
     }
     let files = collect(tree, exclude).await;
-    match tokio::task::spawn_blocking(move || build(&files, budget)).await {
+    let cache = cache.clone();
+    match tokio::task::spawn_blocking(move || build(&files, budget, &cache)).await {
         Ok(content) => Outcome::Text { content },
         Err(err) => Outcome::Failed { message: format!("the repo map could not be built: {err}") },
     }

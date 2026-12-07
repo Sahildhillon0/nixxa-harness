@@ -3,7 +3,11 @@
 use std::collections::HashMap;
 
 use super::langs::Lang;
-use super::{Tree, build, collect};
+use super::{Cache, Tree, collect};
+
+fn build(files: &[(String, String)], budget: u32) -> String {
+    super::build(files, budget, &Cache::default())
+}
 
 fn files(items: &[(&str, &str)]) -> Vec<(String, String)> {
     items.iter().map(|(path, text)| (path.to_string(), text.to_string())).collect()
@@ -99,6 +103,25 @@ fn the_same_files_give_the_same_map_in_any_order() {
     let first = build(&items, 500);
     items.reverse();
     assert_eq!(first, build(&items, 500));
+}
+
+#[test]
+fn a_map_built_again_parses_only_what_changed() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let cache = Cache::default();
+    let mut items =
+        files(&[("a.rs", "pub fn a() {}\n"), ("b.rs", "pub fn b() { a(); }\n"), ("c.py", "def c():\n    pass\n")]);
+    let first = super::build(&items, 500, &cache);
+    assert_eq!(cache.parses.load(SeqCst), 3);
+    assert_eq!(super::build(&items, 500, &cache), first);
+    assert_eq!(cache.parses.load(SeqCst), 3, "nothing changed, so nothing was parsed");
+    items[1].1 = "pub fn b() { a(); }\npub fn extra() {}\n".into();
+    assert!(super::build(&items, 500, &cache).contains("extra"));
+    assert_eq!(cache.parses.load(SeqCst), 4, "only the changed file was parsed");
+    items.remove(2);
+    let without = super::build(&items, 500, &cache);
+    assert!(!without.contains("c.py"), "{without}");
+    assert_eq!(cache.outlines.lock().unwrap().len(), 2, "a file that is gone is forgotten");
 }
 
 #[test]

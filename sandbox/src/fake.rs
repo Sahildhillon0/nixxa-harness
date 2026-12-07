@@ -290,7 +290,10 @@ impl Sandbox for FakeSandbox {
             }
             SandboxAction::RepoMap { budget, exclude } => {
                 let held = self.files.lock().unwrap().clone();
-                return Ok(Observation::new(id, crate::repomap::run(&held, budget, &exclude).await));
+                return Ok(Observation::new(
+                    id,
+                    crate::repomap::run(&held, budget, &exclude, &crate::repomap::Cache::default()).await,
+                ));
             }
             SandboxAction::Diagnostics { .. }
             | SandboxAction::Definition { .. }

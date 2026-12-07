@@ -103,6 +103,7 @@ pub struct HostSandbox {
     protected: Mutex<crate::protect::Rules>,
     /// The language servers, started when first asked.
     lsp: Lsp,
+    repo_map: crate::repomap::Cache,
 }
 
 /// Shell pids of the running jobs, by job.
@@ -151,6 +152,7 @@ impl HostSandbox {
             temp: std::sync::atomic::AtomicU64::new(0),
             protected: Mutex::default(),
             lsp,
+            repo_map: crate::repomap::Cache::default(),
         })
     }
 
@@ -679,7 +681,9 @@ impl Sandbox for HostSandbox {
                 let Some(path) = self.resolve(&path) else { return outside() };
                 self.list(&path).await
             }
-            SandboxAction::RepoMap { budget, exclude } => crate::repomap::run(&HostFiles(self), budget, &exclude).await,
+            SandboxAction::RepoMap { budget, exclude } => {
+                crate::repomap::run(&HostFiles(self), budget, &exclude, &self.repo_map).await
+            }
             SandboxAction::Diagnostics { .. }
             | SandboxAction::Definition { .. }
             | SandboxAction::References { .. }

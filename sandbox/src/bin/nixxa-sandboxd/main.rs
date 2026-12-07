@@ -200,6 +200,7 @@ mod daemon {
             limits,
             root: Arc::new(root),
             lsp,
+            repo_map: repomap::Cache::default(),
             self_exe,
             supervisors,
             background,
@@ -378,6 +379,7 @@ mod daemon {
         root: Arc<OwnedFd>,
         /// The language servers, started when first asked.
         lsp: Arc<Lsp>,
+        repo_map: repomap::Cache,
         self_exe: String,
         supervisors: Supervisors,
         background: Table,
@@ -584,9 +586,9 @@ mod daemon {
                 }
                 SandboxAction::RepoMap { budget, exclude } => {
                     let tree = DaemonFiles { root: Arc::clone(&self.root), read_cap: self.limits.read_cap };
-                    let out = self.out.clone();
+                    let (out, cache) = (self.out.clone(), self.repo_map.clone());
                     tokio::spawn(async move {
-                        let outcome = repomap::run(&tree, budget, &exclude).await;
+                        let outcome = repomap::run(&tree, budget, &exclude, &cache).await;
                         log(format_args!("repomap id={id} ok={}", !matches!(outcome, Outcome::Failed { .. })));
                         let _ = out.send(FromDaemon::Reply { id, reply: Reply::Outcome { outcome, truncated: false } });
                     });

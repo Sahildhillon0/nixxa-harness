@@ -6,6 +6,7 @@ use tree_sitter::{Parser, Query, QueryCursor};
 use super::langs::Lang;
 
 /// A name a file defines.
+#[derive(Debug)]
 pub(crate) struct Def {
     pub name: String,
     /// What it is, in a word or two (`fn`, `class`).
@@ -15,6 +16,7 @@ pub(crate) struct Def {
 }
 
 /// A file's definitions, and the names it refers to.
+#[derive(Debug)]
 pub(crate) struct Outline {
     pub defs: Vec<Def>,
     pub refs: Vec<String>,

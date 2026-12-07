@@ -1,16 +1,28 @@
 //! Ranking the files of a workspace and cutting the outline to a budget.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use tree_sitter::{Parser, Query};
 
 use super::langs::Lang;
-use super::outline::{Def, outline};
+use super::outline::{Def, Outline, outline};
 
 /// How many bytes a token is taken to be.
 const BYTES_PER_TOKEN: usize = 4;
 /// The most definitions one file shows, however many it has.
 const MAX_SYMBOLS_PER_FILE: usize = 24;
+
+type Known = HashMap<String, (String, Arc<Outline>)>;
+
+/// What was found in each file at the last map, by path and the hash of its text, so a map built
+/// again parses only the files that changed. It holds no file that is gone.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Cache {
+    pub(super) outlines: Arc<Mutex<Known>>,
+    #[cfg(test)]
+    pub(crate) parses: Arc<std::sync::atomic::AtomicUsize>,
+}
 
 struct Ranked<'a> {
     path: &'a str,
@@ -22,17 +34,29 @@ struct Ranked<'a> {
 /// The outline of `files` (workspace-relative path and text): the files other files refer to
 /// most first, each with the definitions that are referred to most, as many as fit in `budget`
 /// tokens, cut between lines. The same files give the same outline in any order.
-pub(crate) fn build(files: &[(String, String)], budget: u32) -> String {
+pub(crate) fn build(files: &[(String, String)], budget: u32, cache: &Cache) -> String {
     let mut parser = Parser::new();
     let mut queries: HashMap<Lang, Option<Query>> = HashMap::new();
     let mut outlined = Vec::new();
+    let mut known = std::mem::take(&mut *cache.outlines.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let mut kept = HashMap::new();
     for (path, text) in files {
         let Some(lang) = Lang::of_path(path) else { continue };
-        let Some(query) = queries.entry(lang).or_insert_with(|| lang.query()).as_ref() else { continue };
-        if let Some(outline) = outline(&mut parser, lang, query, text) {
-            outlined.push((path.as_str(), outline));
-        }
+        let hash = crate::patch::hash(text.as_bytes());
+        let found = match known.remove(path) {
+            Some((was, found)) if was == hash => found,
+            _ => {
+                let Some(query) = queries.entry(lang).or_insert_with(|| lang.query()).as_ref() else { continue };
+                #[cfg(test)]
+                cache.parses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(found) = outline(&mut parser, lang, query, text) else { continue };
+                Arc::new(found)
+            }
+        };
+        kept.insert(path.clone(), (hash, Arc::clone(&found)));
+        outlined.push((path.as_str(), found));
     }
+    *cache.outlines.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = kept;
 
     let mut referrers: HashMap<&str, HashSet<&str>> = HashMap::new();
     for (path, outline) in &outlined {
