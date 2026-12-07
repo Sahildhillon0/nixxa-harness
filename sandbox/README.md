@@ -44,7 +44,7 @@ The job table and the words the agent reads live in `src/job.rs`, shared by the 
 
 `bwrap::BwrapSandbox` (Linux, Stage 4) starts `nixxa-sandboxd`
 inside bubblewrap and talks to it over length-prefixed JSON frames on stdio (`src/protocol.rs`,
-protocol VERSION 5: requests carry ids and may overlap, the daemon pushes `Event` frames
+protocol VERSION 6: requests carry ids and may overlap, the daemon pushes `Event` frames
 between replies (D-062), and the user's terminal has its own requests and frames). The daemon applies Landlock (filesystem) and a seccomp deny-list to
 itself at start-up, and does reads, writes and listings itself with `openat2(RESOLVE_BENEATH)`
 beneath `/workspace`. Each command, foreground or background, runs under its own supervisor
@@ -56,7 +56,16 @@ output stream (the command is killed past it), rlimits, and a `systemd-run --use
 cgroup with memory and task caps when the user's systemd allows it (otherwise the backend is
 named `bubblewrap (rlimits only, no cgroup)`). It reports `isolated: true` only when
 namespaces, Landlock and seccomp are all active; a kernel without Landlock runs degraded and
-the backend name says so. Decisions: D-040 to D-046, D-061 to D-063, D-066.
+the backend name says so. Decisions: D-040 to D-046, D-061 to D-063, D-066, D-119 to D-121.
+
+**Language servers (D-119 to D-121):** `Diagnostics`, `Definition`, `References` and `Hover` are
+answered by an LSP client (`src/lsp/`) on the sandbox's side of the protocol: inside
+`nixxa-sandboxd` for `BwrapSandbox` (VERSION 6) and in the process for `HostSandbox`, so a
+server never runs outside the sandbox of a sandboxed place. `FakeSandbox` lists none
+(`capabilities().lsp` is false). Servers start on first need, one per language, with the time
+limits and the restart cap of `LspConfig`; an unhandled file type, a server that isn't
+installed and a project without its marker file are `Outcome::NoLanguageServer`. Positions are
+converted between the agent's and UTF-16 at the edge (`lsp/text.rs`).
 
 **Patches (D-070):** `SandboxAction::Patch` applies search/replace edits against the file's
 SHA-256 (every `ReadFile` returns it, as `Outcome::File`). A stale hash fails with the current
@@ -115,7 +124,11 @@ by seccomp. Without Landlock there is no terminal. `HostSandbox` runs the user's
 Unix only; Windows says it needs ConPTY), without the hidden variables, killed in `Drop`.
 `FakeSandbox` has a scripted one.
 
-Tests: `tests/undo.rs` (patches through the daemon never following a link; links the agent
+Tests: `src/lsp/tests.rs` (a fake server: positions in the agent's terms, a changed file asked
+again, work that never ends reported as not settled, no server as an answer, bad arguments
+refused before any server starts, a request with no answer failing in time, a server that keeps
+dying given up on until a reset), `tests/lsp.rs` (a server inside the sandbox, a reset, a
+missing server or project), `tests/undo.rs` (patches through the daemon never following a link; links the agent
 makes to host files never entering the store; a directory swapped for a link to the host before
 an undo; `.gitignore` hiding nothing; a FIFO not hanging a checkpoint), the store's own tests
 (`src/checkpoint/tests.rs`: links never read, special files, churn, file and directory swaps,

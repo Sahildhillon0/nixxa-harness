@@ -14,9 +14,17 @@ Linux, macOS and Windows. See
 
 ## Current stage
 
-**Stage 9 — Accounts, providers and local-model profiles: done (its last PR, D, in review).**
-**Next: Stage 10, code intelligence.** Four PRs, each merged
-before the next: A, the accounts core (many accounts per provider, the encrypted-file fallback,
+**Stage 10 — Code intelligence: in progress.** Four PRs, each merged before the next: A, LSP
+(diagnostics, definition, references and hover as sandbox actions); B, the repo map; C, the
+knowledge MCP client and CodeGraph; D, Context7.
+- PR A, LSP (in review): the position convention (D-119); language servers inside the sandbox,
+  started on first need (D-120); which server answers a file, and a missing one an answer
+  (D-121); queries free in every mode, asking where a read would (D-122); an edit's new errors
+  told once and joining the verify loop (D-123); the four tools (D-124); when diagnostics
+  count as settled (D-125); diagnostics filed by path (D-126).
+
+**Stage 9 — Accounts, providers and local-model profiles: done (PR #40 merged).** Four PRs, each
+merged before the next: A, the accounts core (many accounts per provider, the encrypted-file fallback,
 renewing and revoking tokens); B, the providers (Gemini first, then OpenAI, Mistral, Groq and any
 OpenAI-compatible server); C1, the accounts screen, switching and per-account cost; C2,
 local-model profiles; D, the cloud routes (Bedrock, Vertex AI, Azure).
@@ -36,7 +44,7 @@ local-model profiles; D, the cloud routes (Bedrock, Vertex AI, Azure).
 - PR C2, local-model profiles (merged, #36): the context the server has loaded (D-109); profiles
   and presets, `e` on the accounts screen (D-110); prompted tool calls (D-111); local steps cost
   nothing (D-112); keychain writes read back (D-113).
-- PR D, the cloud routes (in review): cloud accounts keep a profile's name, credentials from
+- PR D, the cloud routes (merged, #40): cloud accounts keep a profile's name, credentials from
   the cloud's own CLI in memory only (D-114); Claude on Bedrock, Gemini and Claude on Vertex AI,
   OpenAI models and Claude on Azure / Foundry (D-115). Not run live: issues #37, #38, #39.
 

@@ -64,6 +64,11 @@ impl Forwarder {
         self.on.store(on, Ordering::Relaxed);
     }
 
+    /// A handle on whether the network is on, for what starts later (a language server).
+    pub(crate) fn switch(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.on)
+    }
+
     pub(crate) fn is_on(&self) -> bool {
         self.on.load(Ordering::Relaxed)
     }

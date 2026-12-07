@@ -11,11 +11,12 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use nixxa_contracts::{
     AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalPort, Asking, Brain, BrainError, BrainEvent,
-    BrainInfo, BrainStream, CheckpointId, Context, EntryState, Event, EventSink, FileChange, Intent, JobId, Knowledge,
-    KnowledgeAction, KnowledgeEntry, KnowledgeError, Message, NetworkAccess, NewSession, Observation, Outcome, Plan,
-    PlanStep, PlanVerdict, Primer, ProviderId, Sandbox, SandboxAction, SandboxActionKind, SandboxCapabilities,
-    SandboxError, SandboxEvent, SearchHit, SessionId, SessionInfo, SessionRecord, SourceId, SourceInfo, SourceStatus,
-    Store, StoreError, Timestamp, ToolSpec, Usage, Verdict, WorkspaceDiff, WorkspaceInfo,
+    BrainInfo, BrainStream, CheckpointId, Context, Diagnostic, EntryState, Event, EventSink, FileChange, Intent, JobId,
+    Knowledge, KnowledgeAction, KnowledgeEntry, KnowledgeError, Message, NetworkAccess, NewSession, Observation,
+    Outcome, Plan, PlanStep, PlanVerdict, Position, Primer, ProviderId, Range, Sandbox, SandboxAction,
+    SandboxActionKind, SandboxCapabilities, SandboxError, SandboxEvent, SearchHit, SessionId, SessionInfo,
+    SessionRecord, Severity, SourceId, SourceInfo, SourceStatus, Store, StoreError, Timestamp, ToolSpec, Usage,
+    Verdict, WorkspaceDiff, WorkspaceInfo,
 };
 use nixxa_controller::scrub::Scrubber;
 use nixxa_controller::{Command, Controller, ControllerConfig};
@@ -118,6 +119,25 @@ pub fn plan(steps: Vec<PlanStep>) -> Intent {
 // Sandbox
 // ---------------------------------------------------------------------------------------------
 
+/// The errors the fake language server finds: one per line holding `ERROR`.
+fn errors_in(path: &str, text: &str) -> Vec<Diagnostic> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(line, content)| {
+            let at = content.find("ERROR")?;
+            let start = Position { line: line as u32 + 1, column: at as u32 + 1 };
+            let end = Position { line: start.line, column: start.column + 5 };
+            Some(Diagnostic {
+                path: path.into(),
+                range: Range { start, end },
+                severity: Severity::Error,
+                message: "mismatched types".into(),
+                code: Some("E0308".into()),
+            })
+        })
+        .collect()
+}
+
 /// Files with hashes (`h<version>`), scripted commands, background jobs ending after
 /// `job_delay`, and checkpoints: each a workspace version, so a diff says whether anything
 /// changed since.
@@ -132,6 +152,14 @@ pub struct FakeSandbox {
     pub slow: Mutex<Vec<String>>,
     /// Workspace versions, by checkpoint.
     checkpoints: Mutex<Vec<u32>>,
+    /// Runs language servers: `Diagnostics` reports an error for each line holding `ERROR`.
+    lsp: bool,
+    /// Diagnostics never answer (a server that hangs).
+    hang_diagnostics: bool,
+    /// The first `Diagnostics` never answers (a server still starting); the rest do.
+    hang_first_diagnostics: std::sync::atomic::AtomicBool,
+    /// What each written file holds, for the language server.
+    texts: Mutex<HashMap<String, String>>,
     version: Mutex<u32>,
     pub job_delay: Duration,
     tx: mpsc::UnboundedSender<SandboxEvent>,
@@ -147,6 +175,10 @@ impl FakeSandbox {
             commands: Mutex::default(),
             slow: Mutex::default(),
             checkpoints: Mutex::default(),
+            lsp: false,
+            hang_diagnostics: false,
+            hang_first_diagnostics: std::sync::atomic::AtomicBool::new(false),
+            texts: Mutex::default(),
             version: Mutex::new(0),
             job_delay: Duration::ZERO,
             tx,
@@ -159,6 +191,28 @@ impl FakeSandbox {
         let mut sandbox = Arc::try_unwrap(sandbox).ok().unwrap();
         sandbox.job_delay = delay;
         Arc::new(sandbox)
+    }
+
+    /// A sandbox whose language server reports an error for each line holding `ERROR`; with
+    /// `hang`, it never answers.
+    pub fn with_lsp(hang: bool) -> Arc<Self> {
+        let mut sandbox = Arc::try_unwrap(Self::new()).ok().unwrap();
+        sandbox.lsp = true;
+        sandbox.hang_diagnostics = hang;
+        Arc::new(sandbox)
+    }
+
+    /// A sandbox whose language server is still starting: its first `Diagnostics` never
+    /// answers, the ones after it do.
+    pub fn with_lsp_hanging_first() -> Arc<Self> {
+        let sandbox = Self::with_lsp(false);
+        sandbox.hang_first_diagnostics.store(true, std::sync::atomic::Ordering::SeqCst);
+        sandbox
+    }
+
+    /// What the file holds, before the agent touches it.
+    pub fn set_text(&self, path: &str, text: &str) {
+        self.texts.lock().unwrap().insert(path.into(), text.into());
     }
 
     /// `command` exits with each of `exits` in turn, printing `output`.
@@ -201,24 +255,47 @@ impl Sandbox for FakeSandbox {
             jobs: true,
             terminal: false,
             checkpoints: true,
-            actions: SandboxActionKind::ALL.to_vec(),
+            lsp: self.lsp,
+            actions: SandboxActionKind::ALL.into_iter().filter(|kind| self.lsp || !kind.is_lsp()).collect(),
         }
     }
 
     async fn execute(&self, id: ActionId, action: SandboxAction) -> Result<Observation, SandboxError> {
         self.ran.lock().unwrap().push(action.clone());
         let outcome = match action {
+            SandboxAction::Diagnostics { paths } if self.lsp => {
+                if self.hang_diagnostics || self.hang_first_diagnostics.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::future::pending::<()>().await;
+                }
+                let texts = self.texts.lock().unwrap();
+                let diagnostics = paths
+                    .iter()
+                    .flat_map(|path| texts.get(path).map(|text| errors_in(path, text)).unwrap_or_default())
+                    .collect();
+                Outcome::Diagnostics { diagnostics, settled: true }
+            }
+            SandboxAction::Diagnostics { .. }
+            | SandboxAction::Definition { .. }
+            | SandboxAction::References { .. }
+            | SandboxAction::Hover { .. } => return Err(SandboxError::Unsupported("language servers".into())),
             SandboxAction::ReadFile { path } => match self.hash(&path) {
                 Some(hash) => Outcome::File { content: "old code".into(), hash },
                 None => Outcome::Failed { message: "no such file".into() },
             },
             SandboxAction::WriteFile { path, content } => {
                 self.changed(&path);
+                self.texts.lock().unwrap().insert(path, content.clone());
                 Outcome::Written { bytes: content.len() as u64 }
             }
-            SandboxAction::Patch { path, expected_hash, .. } => match self.hash(&path) {
+            SandboxAction::Patch { path, expected_hash, edits } => match self.hash(&path) {
                 Some(hash) if hash == expected_hash => {
                     self.changed(&path);
+                    if let Some(text) = self.texts.lock().unwrap().get_mut(&path) {
+                        for edit in &edits {
+                            *text = text.replacen(&edit.search, &edit.replace, 1);
+                        }
+                    }
                     Outcome::Patched { diff: format!("--- {path}\n-old\n+new"), hash: self.hash(&path).unwrap() }
                 }
                 Some(hash) => Outcome::Failed { message: format!("the file changed: its hash is now {hash}") },

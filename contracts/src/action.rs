@@ -80,6 +80,54 @@ pub enum SandboxAction {
         /// Workspace-relative path. `""` or `"."` = workspace root.
         path: String,
     },
+    /// What the language server reports as wrong in these files, as they are on disk now:
+    /// errors, warnings and hints, each with a [`Position`]. The files must be inside the
+    /// workspace and `paths` must not be empty. Read-only. The answer is
+    /// [`Outcome::Diagnostics`](crate::Outcome::Diagnostics), which says when the server hadn't
+    /// settled in the time allowed.
+    Diagnostics {
+        /// Workspace-relative paths.
+        paths: Vec<String>,
+    },
+    /// Where the symbol at a position is defined. Read-only. The answer is
+    /// [`Outcome::Locations`](crate::Outcome::Locations).
+    Definition {
+        /// Workspace-relative path.
+        path: String,
+        /// The position of the symbol.
+        position: Position,
+    },
+    /// Where the symbol at a position is used. Read-only. The answer is
+    /// [`Outcome::Locations`](crate::Outcome::Locations).
+    References {
+        /// Workspace-relative path.
+        path: String,
+        /// The position of the symbol.
+        position: Position,
+        /// Whether the symbol's own declaration is among the answers.
+        include_declaration: bool,
+    },
+    /// What the language server says about the symbol at a position: its type and docs.
+    /// Read-only. The answer is [`Outcome::Hover`](crate::Outcome::Hover).
+    Hover {
+        /// Workspace-relative path.
+        path: String,
+        /// The position of the symbol.
+        position: Position,
+    },
+}
+
+/// A place in a text file, as the agent counts it: **1-based line, 1-based column counted in
+/// Unicode scalar values** (what a person sees as characters; a tab is one column), in the file
+/// as read by [`SandboxAction::ReadFile`]. Line 0 or column 0 is refused. The sandbox converts to
+/// the language server's UTF-16 offsets at the edge and back, so no caller ever sees UTF-16.
+/// A column past the end of its line means the end of the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Position {
+    /// The line, from 1.
+    pub line: u32,
+    /// The column, from 1, in Unicode scalar values.
+    pub column: u32,
 }
 
 /// One edit of a [`SandboxAction::Patch`]: `search` is replaced by `replace`.
@@ -111,11 +159,23 @@ pub enum SandboxActionKind {
     JobOutput,
     /// [`SandboxAction::JobStop`]
     JobStop,
+    /// [`SandboxAction::Diagnostics`]
+    Diagnostics,
+    /// [`SandboxAction::Definition`]
+    Definition,
+    /// [`SandboxAction::References`]
+    References,
+    /// [`SandboxAction::Hover`]
+    Hover,
 }
 
 impl SandboxActionKind {
+    /// The language-server kinds, which a backend lists together or not at all
+    /// ([`SandboxCapabilities::lsp`](crate::SandboxCapabilities::lsp)).
+    pub const LSP: [SandboxActionKind; 4] = [Self::Diagnostics, Self::Definition, Self::References, Self::Hover];
+
     /// Every kind, in a stable order.
-    pub const ALL: [SandboxActionKind; 8] = [
+    pub const ALL: [SandboxActionKind; 12] = [
         Self::Exec,
         Self::ReadFile,
         Self::WriteFile,
@@ -124,6 +184,10 @@ impl SandboxActionKind {
         Self::JobStatus,
         Self::JobOutput,
         Self::JobStop,
+        Self::Diagnostics,
+        Self::Definition,
+        Self::References,
+        Self::Hover,
     ];
 }
 
@@ -139,7 +203,16 @@ impl SandboxAction {
             Self::JobStatus { .. } => SandboxActionKind::JobStatus,
             Self::JobOutput { .. } => SandboxActionKind::JobOutput,
             Self::JobStop { .. } => SandboxActionKind::JobStop,
+            Self::Diagnostics { .. } => SandboxActionKind::Diagnostics,
+            Self::Definition { .. } => SandboxActionKind::Definition,
+            Self::References { .. } => SandboxActionKind::References,
+            Self::Hover { .. } => SandboxActionKind::Hover,
         }
+    }
+
+    /// Whether the action is a language-server query: read-only, and free in every mode.
+    pub fn is_lsp(&self) -> bool {
+        self.kind().is_lsp()
     }
 
     /// Whether the action can change state. `Exec` counts as mutating.
@@ -151,6 +224,13 @@ impl SandboxAction {
     /// `WriteFile`, `Patch` and every `Exec`, foreground or background.
     pub fn changes_files(&self) -> bool {
         matches!(self, Self::Exec { .. } | Self::WriteFile { .. } | Self::Patch { .. })
+    }
+}
+
+impl SandboxActionKind {
+    /// Whether this is one of the language-server kinds, [`SandboxActionKind::LSP`].
+    pub fn is_lsp(self) -> bool {
+        Self::LSP.contains(&self)
     }
 }
 

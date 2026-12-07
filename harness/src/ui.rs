@@ -420,6 +420,16 @@ pub(crate) fn describe(request: &ActionRequest) -> (String, String) {
             SandboxAction::JobStatus { job } => ("job-status".into(), job.to_string()),
             SandboxAction::JobOutput { job, .. } => ("job-output".into(), job.to_string()),
             SandboxAction::JobStop { job } => ("job-stop".into(), job.to_string()),
+            SandboxAction::Diagnostics { paths } => ("diagnostics".into(), paths.join(" ")),
+            SandboxAction::Definition { path, position } => {
+                ("definition".into(), format!("{path}:{}:{}", position.line, position.column))
+            }
+            SandboxAction::References { path, position, .. } => {
+                ("references".into(), format!("{path}:{}:{}", position.line, position.column))
+            }
+            SandboxAction::Hover { path, position } => {
+                ("hover".into(), format!("{path}:{}:{}", position.line, position.column))
+            }
         },
         Action::Knowledge { action } => match action {
             KnowledgeAction::Call { source, tool, args } => (source.to_string(), format!("{tool} {args}")),
@@ -484,6 +494,37 @@ fn draw_detail(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
             lines.push(Line::styled(format!("failed: {}", safe::line(message)), theme.bad()))
         }
         Some(Outcome::Started { job }) => lines.push(Line::raw(format!("started job {job}"))),
+        Some(Outcome::Diagnostics { diagnostics, settled }) => {
+            if !settled {
+                lines.push(Line::styled("the server had not settled: this list may be incomplete", theme.pending()));
+            } else if diagnostics.is_empty() {
+                lines.push(Line::styled("no diagnostics", theme.dim()));
+            }
+            for d in diagnostics {
+                let code = d.code.as_ref().map(|c| format!(" [{c}]")).unwrap_or_default();
+                let text = format!(
+                    "{:?} {}:{}:{} {}{code}",
+                    d.severity, d.path, d.range.start.line, d.range.start.column, d.message
+                );
+                let style = if d.severity == nixxa_contracts::Severity::Error { theme.bad() } else { Style::default() };
+                lines.push(Line::styled(safe::line(&text), style));
+            }
+        }
+        Some(Outcome::Locations { locations }) => {
+            if locations.is_empty() {
+                lines.push(Line::styled("no places found", theme.dim()));
+            }
+            lines.extend(locations.iter().map(|l| {
+                Line::raw(safe::line(&format!("{}:{}:{}", l.path, l.range.start.line, l.range.start.column)))
+            }));
+        }
+        Some(Outcome::Hover { text }) => match text {
+            Some(text) => lines.extend(output_lines(text).into_iter().map(Line::raw)),
+            None => lines.push(Line::styled("nothing to say about that position", theme.dim())),
+        },
+        Some(Outcome::NoLanguageServer { why }) => {
+            lines.push(Line::styled(format!("no language server: {}", safe::line(why)), theme.dim()))
+        }
     }
     if activity.observation.as_ref().is_some_and(|o| o.truncated) {
         lines.push(Line::styled("(output truncated)", theme.dim()));
@@ -1929,6 +1970,7 @@ pub(crate) mod tests {
                 jobs: false,
                 terminal: true,
                 checkpoints: false,
+                lsp: false,
                 actions: SandboxActionKind::ALL.to_vec(),
             },
         });

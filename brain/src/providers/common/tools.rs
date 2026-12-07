@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use nixxa_contracts::{
     Action, ActionId, ActionRequest, BrainError, Context, Edit, Intent, JobId, KnowledgeAction, Plan, PlanStep,
-    SandboxAction, SandboxActionKind, SourceId, ToolSpec,
+    Position, SandboxAction, SandboxActionKind, SourceId, ToolSpec,
 };
 use serde_json::{Map, Value, json};
 
@@ -15,6 +15,8 @@ use serde_json::{Map, Value, json};
 const MAX_NAME: usize = 64;
 /// Bytes of each stream `job_output` shows when the model doesn't say.
 const DEFAULT_TAIL: u64 = 4096;
+/// The most files one `diagnostics` call asks about.
+const MAX_PATHS: usize = 20;
 
 /// What a tool name stands for.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +53,10 @@ pub(crate) fn sandbox_name(kind: SandboxActionKind) -> &'static str {
         SandboxActionKind::JobStatus => "job_status",
         SandboxActionKind::JobOutput => "job_output",
         SandboxActionKind::JobStop => "job_stop",
+        SandboxActionKind::Diagnostics => "diagnostics",
+        SandboxActionKind::Definition => "find_definition",
+        SandboxActionKind::References => "find_references",
+        SandboxActionKind::Hover => "hover",
     }
 }
 
@@ -195,11 +201,65 @@ fn sandbox_definition(kind: SandboxActionKind, jobs: bool) -> Value {
         SandboxActionKind::JobStop => {
             ("Stop a background job and every process it started.", json!({ "job": job }), vec!["job"])
         }
+        SandboxActionKind::Diagnostics => (
+            "Ask the language server what is wrong in some files, as they are on disk now: errors, warnings \
+             and hints, each with a line and column. It reads, and is far quicker than a build. Nixxa already \
+             tells you about the errors your own edits add; use this to check a file you didn't edit, or to \
+             look again. The answer says when there is no language server for a file, or when it had not \
+             finished checking.",
+            json!({
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": MAX_PATHS,
+                    "description": "Files relative to the workspace root, `/`-separated."
+                }
+            }),
+            vec!["paths"],
+        ),
+        SandboxActionKind::Definition => (
+            "Where the symbol at a place in a file is defined, according to the language server. It follows \
+             imports and traits, which grep can't. Places outside the workspace are left out.",
+            place_properties(),
+            vec!["path", "line", "column"],
+        ),
+        SandboxActionKind::References => {
+            let mut properties = place_properties();
+            properties["include_declaration"] = json!({
+                "type": "boolean",
+                "description": "Whether the symbol's own declaration is among the answers (default false)."
+            });
+            (
+                "Every place the symbol at a place in a file is used, according to the language server: the \
+                 callers of a function, the users of a type. Exact where grep is not.",
+                properties,
+                vec!["path", "line", "column"],
+            )
+        }
+        SandboxActionKind::Hover => (
+            "What the language server says about the symbol at a place in a file: its type and its docs.",
+            place_properties(),
+            vec!["path", "line", "column"],
+        ),
     };
     json!({
         "name": sandbox_name(kind),
         "description": description,
         "input_schema": { "type": "object", "properties": properties, "required": required, "additionalProperties": false }
+    })
+}
+
+/// The properties of a tool that points at a place in a file.
+fn place_properties() -> Value {
+    json!({
+        "path": { "type": "string", "description": "File relative to the workspace root, `/`-separated." },
+        "line": { "type": "integer", "minimum": 1, "description": "The line, counted from 1." },
+        "column": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The column, counted from 1, in characters (a tab is one)."
+        }
     })
 }
 
@@ -250,6 +310,9 @@ fn sandbox_action(
         SandboxActionKind::Patch => &["path", "edits", "expected_hash"],
         SandboxActionKind::JobStatus | SandboxActionKind::JobStop => &["job"],
         SandboxActionKind::JobOutput => &["job", "tail_bytes"],
+        SandboxActionKind::Diagnostics => &["paths"],
+        SandboxActionKind::Definition | SandboxActionKind::Hover => &["path", "line", "column"],
+        SandboxActionKind::References => &["path", "line", "column", "include_declaration"],
     };
     if let Some(extra) = input.keys().find(|key| !allowed.contains(&key.as_str())) {
         return Err(invalid(name, &format!("unexpected field `{}`", printable(extra))));
@@ -267,6 +330,13 @@ fn sandbox_action(
             Some(Value::String(value)) => Ok(Some(value.clone())),
             Some(_) => Err(invalid(name, &format!("`{key}` must be a string"))),
         }
+    };
+    let position = || -> Result<Position, BrainError> {
+        let number = |key: &str| match input.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
+            Some(n) if n >= 1 => Ok(n),
+            _ => Err(invalid(name, &format!("`{key}` must be a positive integer, counted from 1"))),
+        };
+        Ok(Position { line: number("line")?, column: number("column")? })
     };
     Ok(match kind {
         SandboxActionKind::Exec => {
@@ -328,6 +398,32 @@ fn sandbox_action(
             SandboxAction::Patch { path: string("path")?, edits, expected_hash: string("expected_hash")? }
         }
         SandboxActionKind::ListDir => SandboxAction::ListDir { path: string("path")? },
+        SandboxActionKind::Diagnostics => {
+            let Some(Value::Array(items)) = input.get("paths") else {
+                return Err(invalid(name, "`paths` must be an array of file paths"));
+            };
+            if items.is_empty() || items.len() > MAX_PATHS {
+                return Err(invalid(name, &format!("`paths` must hold between 1 and {MAX_PATHS} paths")));
+            }
+            let paths = items
+                .iter()
+                .map(|item| match item {
+                    Value::String(path) if !path.is_empty() => Ok(path.clone()),
+                    _ => Err(invalid(name, "every path in `paths` must be a non-empty string")),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            SandboxAction::Diagnostics { paths }
+        }
+        SandboxActionKind::Definition => SandboxAction::Definition { path: string("path")?, position: position()? },
+        SandboxActionKind::Hover => SandboxAction::Hover { path: string("path")?, position: position()? },
+        SandboxActionKind::References => {
+            let include_declaration = match input.get("include_declaration") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(include)) => *include,
+                Some(_) => return Err(invalid(name, "`include_declaration` must be true or false")),
+            };
+            SandboxAction::References { path: string("path")?, position: position()?, include_declaration }
+        }
     })
 }
 
@@ -646,6 +742,16 @@ pub(crate) fn tool_use_for(action: &Action) -> (String, Value) {
                 SandboxAction::JobStatus { job } => json!({ "job": job }),
                 SandboxAction::JobOutput { job, tail_bytes } => json!({ "job": job, "tail_bytes": tail_bytes }),
                 SandboxAction::JobStop { job } => json!({ "job": job }),
+                SandboxAction::Diagnostics { paths } => json!({ "paths": paths }),
+                SandboxAction::Definition { path, position } | SandboxAction::Hover { path, position } => {
+                    json!({ "path": path, "line": position.line, "column": position.column })
+                }
+                SandboxAction::References { path, position, include_declaration } => json!({
+                    "path": path,
+                    "line": position.line,
+                    "column": position.column,
+                    "include_declaration": include_declaration
+                }),
             };
             (sandbox_name(action.kind()).to_string(), input)
         }
@@ -966,6 +1072,49 @@ mod tests {
         ] {
             let (name, input) = tool_use_for(&action);
             assert_eq!(to_action(&map, &name, input).unwrap(), action);
+        }
+    }
+
+    #[test]
+    fn the_language_server_tools_need_the_capability_and_are_read_strictly() {
+        let (definitions, _) = build(&context(vec![SandboxActionKind::ReadFile], vec![]));
+        assert!(definitions.iter().all(|d| d["name"] != "diagnostics"), "not offered without the capability");
+        let (definitions, map) = build(&context(SandboxActionKind::LSP.to_vec(), vec![]));
+        let names: Vec<_> = definitions.iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["diagnostics", "find_definition", "find_references", "hover"]);
+
+        let references = json!({ "path": "src/a.rs", "line": 3, "column": 9, "include_declaration": true });
+        let Action::Sandbox { action } = to_action(&map, "find_references", references.clone()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            action,
+            SandboxAction::References {
+                path: "src/a.rs".into(),
+                position: Position { line: 3, column: 9 },
+                include_declaration: true
+            }
+        );
+        assert_eq!(tool_use_for(&Action::Sandbox { action }).1, references, "the history shows the call as it was");
+        let Action::Sandbox { action } = to_action(&map, "diagnostics", json!({ "paths": ["a.rs", "b.rs"] })).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(action, SandboxAction::Diagnostics { paths: vec!["a.rs".into(), "b.rs".into()] });
+
+        let bad = [
+            ("hover", json!({ "path": "a.rs", "line": 0, "column": 1 })),
+            ("hover", json!({ "path": "a.rs", "line": 1 })),
+            ("hover", json!({ "path": "a.rs", "line": 1, "column": 1, "extra": 1 })),
+            ("find_definition", json!({ "path": "a.rs", "line": -1, "column": 1 })),
+            ("find_references", json!({ "path": "a.rs", "line": 1, "column": 1, "include_declaration": "yes" })),
+            ("diagnostics", json!({ "paths": [] })),
+            ("diagnostics", json!({ "paths": [3] })),
+            ("diagnostics", json!({ "paths": [""] })),
+            ("diagnostics", json!({ "paths": vec!["a.rs"; MAX_PATHS + 1] })),
+        ];
+        for (name, input) in bad {
+            assert!(to_action(&map, name, input.clone()).is_err(), "{name} {input} must be refused");
         }
     }
 }

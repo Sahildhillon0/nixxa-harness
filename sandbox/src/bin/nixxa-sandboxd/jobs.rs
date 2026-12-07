@@ -116,6 +116,9 @@ pub(crate) enum Capture {
     Last { stdout: Arc<Mutex<Tail>>, stderr: Arc<Mutex<Tail>> },
     /// Nothing: the output goes to a PTY (the user's terminal).
     Nothing,
+    /// A language server: its stdin and stdout are one socket, whose daemon end is sent over
+    /// `io` once the job has started; its stderr is kept as for [`Capture::Last`].
+    Stdio { io: Option<oneshot::Sender<StdUnixStream>>, stderr: Arc<Mutex<Tail>> },
 }
 
 /// How a job went.
@@ -137,7 +140,7 @@ pub(crate) struct Ran {
 /// this returns.
 pub(crate) async fn run(
     spec: Spec,
-    capture: Capture,
+    mut capture: Capture,
     supervisors: &Supervisors,
     mut stop: oneshot::Receiver<()>,
 ) -> Ran {
@@ -149,7 +152,12 @@ pub(crate) async fn run(
         truncated: false,
         duration: started.elapsed(),
     };
-    let supervise = Supervise { rlimits: spec.rlimits, confine: spec.confine, pty: spec.pty.clone() };
+    let supervise = Supervise {
+        rlimits: spec.rlimits,
+        confine: spec.confine,
+        pty: spec.pty.clone(),
+        stdio: matches!(capture, Capture::Stdio { .. }),
+    };
     let supervise = match serde_json::to_string(&supervise) {
         Ok(json) => json,
         Err(err) => return failed(err.to_string()),
@@ -157,6 +165,13 @@ pub(crate) async fn run(
     let (ours, theirs) = match StdUnixStream::pair() {
         Ok(pair) => pair,
         Err(err) => return failed(format!("could not start the shell: {err}")),
+    };
+    let (sender, ours_io, theirs_io) = match &mut capture {
+        Capture::Stdio { io, .. } => match StdUnixStream::pair() {
+            Ok((ours, theirs)) => (io.take(), Some(ours), Some(theirs)),
+            Err(err) => return failed(format!("could not start the server: {err}")),
+        },
+        _ => (None, None, None),
     };
     let mut supervisor = Command::new(&spec.self_exe);
     supervisor
@@ -173,7 +188,12 @@ pub(crate) async fn run(
         // leader can't.
         supervisor.stdout(Stdio::null()).stderr(Stdio::null());
     } else {
-        supervisor.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+        match theirs_io {
+            Some(theirs) => supervisor.stdout(Stdio::from(OwnedFd::from(theirs))),
+            None => supervisor.stdout(Stdio::piped()),
+        }
+        .stderr(Stdio::piped())
+        .process_group(0);
     }
     let spawned = supervisor.spawn();
     // The command holds the daemon's copy of the supervisor's end of the socket: without this,
@@ -186,6 +206,9 @@ pub(crate) async fn run(
     let Some(pid) = child.id().map(|pid| pid as i32) else {
         return failed("the shell exited at once".into());
     };
+    if let (Some(sender), Some(ours)) = (sender, ours_io) {
+        let _ = sender.send(ours);
+    }
     // Registered before the next await, so the orphan sweep never mistakes it for an orphan.
     let registered = supervisors.register(pid, &spec.owner);
     let status = shell_status(ours);
@@ -202,6 +225,10 @@ pub(crate) async fn run(
             tokio::spawn(keep_last(child.stderr.take(), Arc::clone(stderr))),
         ),
         Capture::Nothing => (tokio::spawn(async { (Vec::new(), false) }), tokio::spawn(async { (Vec::new(), false) })),
+        Capture::Stdio { stderr, .. } => (
+            tokio::spawn(async { (Vec::new(), false) }),
+            tokio::spawn(keep_last(child.stderr.take(), Arc::clone(stderr))),
+        ),
     };
     let aborts = [out_task.abort_handle(), err_task.abort_handle()];
     let collect = async { (out_task.await.unwrap_or_default(), err_task.await.unwrap_or_default()) };

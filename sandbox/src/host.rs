@@ -16,6 +16,10 @@
 //! and never through a symbolic link. Checkpoints (undo) live in a store on the host (see
 //! `checkpoint/`), outside the directory.
 //!
+//! Language servers (#8) are host processes too, one per language, in the root, in a process
+//! group of their own that ends with the sandbox, and without the hidden variables; see
+//! [`crate::lsp`]. They run the project's build scripts, which is as much as anything here can.
+//!
 //! The user's terminal (`ctrl+t`, Unix only) is the user's own shell in the root, on a PTY; see
 //! `host_terminal.rs`. On Windows there is none yet: it needs ConPTY (Stage 16), and
 //! [`Sandbox::open_terminal`] says so.
@@ -41,6 +45,7 @@ use nixxa_contracts::{
 use crate::JobLimits;
 use crate::checkpoint::{CheckpointConfig, Checkpoints};
 use crate::job::{End, Handles, Job, Table, Tail, no_such_job};
+use crate::lsp::{Files, Lsp, LspConfig, Spawn, Transport, on_path};
 
 /// The time limit when the action asks for none.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -69,6 +74,8 @@ pub struct HostConfig {
     pub shell: Option<PathBuf>,
     /// Where checkpoints (undo) are kept; `None` for none.
     pub checkpoints: Option<CheckpointConfig>,
+    /// Language servers: the commands to use instead of the defaults and the time limits.
+    pub lsp: LspConfig,
 }
 
 /// Works on the real files under one host directory. Not isolated.
@@ -94,6 +101,8 @@ pub struct HostSandbox {
     temp: std::sync::atomic::AtomicU64,
     /// Paths file actions must not change (#5). Commands can: nothing here is mounted.
     protected: Mutex<crate::protect::Rules>,
+    /// The language servers, started when first asked.
+    lsp: Lsp,
 }
 
 /// Shell pids of the running jobs, by job.
@@ -126,6 +135,8 @@ impl HostSandbox {
         }
         let jobs = Table::new(config.jobs.max_running as usize, config.jobs.output_cap as usize, "");
         let checkpoints = config.checkpoints.as_ref().map(|c| Checkpoints::new(&root, c)).transpose()?;
+        let spawner = HostSpawn { root: root.clone(), hidden_env: config.hidden_env.clone() };
+        let lsp = Lsp::new(root.clone(), config.lsp, Box::new(spawner));
         Ok(Self {
             root,
             hidden_env: config.hidden_env,
@@ -139,6 +150,7 @@ impl HostSandbox {
             checkpoints,
             temp: std::sync::atomic::AtomicU64::new(0),
             protected: Mutex::default(),
+            lsp,
         })
     }
 
@@ -373,6 +385,65 @@ impl HostSandbox {
     }
 }
 
+/// Starts language servers on the host, in the root, each in a process group of its own.
+struct HostSpawn {
+    root: PathBuf,
+    hidden_env: Vec<String>,
+}
+
+/// A language server: ending it kills its process group.
+struct HostServer(Child);
+
+impl Drop for HostServer {
+    fn drop(&mut self) {
+        kill_job(&mut self.0);
+    }
+}
+
+#[async_trait]
+impl Spawn for HostSpawn {
+    fn installed(&self, program: &str) -> bool {
+        on_path(program)
+    }
+
+    async fn spawn(&self, command: &[String]) -> Result<Transport, String> {
+        let (program, args) = command.split_first().ok_or("the command is empty")?;
+        let mut server = Command::new(program);
+        server
+            .args(args)
+            .current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        server.process_group(0);
+        for name in &self.hidden_env {
+            server.env_remove(name);
+        }
+        let mut child = server.spawn().map_err(|err| err.to_string())?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err("its pipes were not opened".into());
+        };
+        Ok(Transport { reader: Box::new(stdout), writer: Box::new(stdin), guard: Box::new(HostServer(child)) })
+    }
+}
+
+/// Reads the files the language servers are given, confined to the root like every action.
+struct HostFiles<'a>(&'a HostSandbox);
+
+#[async_trait]
+impl Files for HostFiles<'_> {
+    async fn read(&self, path: &str) -> Result<String, String> {
+        let Some(resolved) = self.0.resolve(path) else { return Err("path is outside the workspace".into()) };
+        match self.0.read(&resolved).await {
+            Outcome::File { content, .. } => Ok(content),
+            Outcome::Failed { message } => Err(message),
+            _ => Err("the file could not be read".into()),
+        }
+    }
+}
+
 /// The platform shell running `command`.
 fn shell(command: &str) -> Command {
     #[cfg(windows)]
@@ -522,6 +593,7 @@ impl Sandbox for HostSandbox {
             jobs: true,
             terminal: cfg!(unix),
             checkpoints: self.checkpoints.is_some(),
+            lsp: true,
             actions: SandboxActionKind::ALL.to_vec(),
         }
     }
@@ -592,6 +664,13 @@ impl Sandbox for HostSandbox {
                 let Some(path) = self.resolve(&path) else { return outside() };
                 self.list(&path).await
             }
+            SandboxAction::Diagnostics { .. }
+            | SandboxAction::Definition { .. }
+            | SandboxAction::References { .. }
+            | SandboxAction::Hover { .. } => {
+                let (outcome, truncated) = self.lsp.run(&action, &HostFiles(self)).await;
+                return Ok(Observation { truncated, ..Observation::new(id, outcome) });
+            }
         };
         Ok(Observation::new(id, outcome))
     }
@@ -628,6 +707,7 @@ impl Sandbox for HostSandbox {
         }
         #[cfg(unix)]
         crate::host_terminal::end(&self.terminal, "the sandbox was reset").await;
+        self.lsp.stop().await;
         // A running foreground command is killed when its future is dropped.
         Ok(())
     }
@@ -663,6 +743,7 @@ mod tests {
             jobs: JobLimits::default(),
             shell: Some("/bin/sh".into()),
             checkpoints: Some(CheckpointConfig { dir: store.into(), cap: crate::checkpoint::DEFAULT_CAP }),
+            lsp: LspConfig::default(),
         })
         .expect("host sandbox")
     }
@@ -697,6 +778,7 @@ mod tests {
             jobs: JobLimits::default(),
             shell: None,
             checkpoints: None,
+            lsp: LspConfig::default(),
         };
         let err = HostSandbox::new(config).unwrap_err();
         assert!(matches!(err, SandboxError::Unavailable(_)), "{err:?}");
@@ -804,6 +886,7 @@ mod tests {
             jobs: JobLimits::default(),
             shell: None,
             checkpoints: None,
+            lsp: LspConfig::default(),
         })
         .expect("host sandbox");
         let Outcome::Exec { stdout, .. } = run_action(&sandbox, exec("echo \"[${HOME-unset}]\"")).await else {
@@ -911,6 +994,7 @@ mod tests {
             jobs: JobLimits::default(),
             shell: None,
             checkpoints: None,
+            lsp: LspConfig::default(),
         })
         .expect("host sandbox");
         let mut events = sandbox.subscribe();
@@ -957,6 +1041,7 @@ mod tests {
             jobs: JobLimits::default(),
             shell: Some("/bin/sh".into()),
             checkpoints: None,
+            lsp: LspConfig::default(),
         })
         .expect("host sandbox");
         let mut open = sandbox.open_terminal(SIZE).await.expect("open");
