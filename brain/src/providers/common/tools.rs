@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use nixxa_contracts::{
     Action, ActionId, ActionRequest, BrainError, Context, Edit, Intent, JobId, KnowledgeAction, Plan, PlanStep,
-    Position, SandboxAction, SandboxActionKind, SourceId, ToolSpec,
+    Position, REPO_MAP_BUDGET, SandboxAction, SandboxActionKind, SourceId, ToolSpec,
 };
 use serde_json::{Map, Value, json};
 
@@ -57,6 +57,7 @@ pub(crate) fn sandbox_name(kind: SandboxActionKind) -> &'static str {
         SandboxActionKind::Definition => "find_definition",
         SandboxActionKind::References => "find_references",
         SandboxActionKind::Hover => "hover",
+        SandboxActionKind::RepoMap => "repo_map",
     }
 }
 
@@ -242,6 +243,20 @@ fn sandbox_definition(kind: SandboxActionKind, jobs: bool) -> Value {
             place_properties(),
             vec!["path", "line", "column"],
         ),
+        SandboxActionKind::RepoMap => (
+            "A compact outline of the workspace's source: the files the rest of the code refers to most, each \
+             with its most used definitions and their lines, cut to a token budget. It reads, and is cheap \
+             next to reading files. Use it to find where things are before you open anything; a session \
+             starts with one, so ask again when the code has changed a lot or you need more of it.",
+            json!({
+                "budget": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The most the outline may take, in tokens (default 1024)."
+                }
+            }),
+            vec![],
+        ),
     };
     json!({
         "name": sandbox_name(kind),
@@ -313,6 +328,7 @@ fn sandbox_action(
         SandboxActionKind::Diagnostics => &["paths"],
         SandboxActionKind::Definition | SandboxActionKind::Hover => &["path", "line", "column"],
         SandboxActionKind::References => &["path", "line", "column", "include_declaration"],
+        SandboxActionKind::RepoMap => &["budget"],
     };
     if let Some(extra) = input.keys().find(|key| !allowed.contains(&key.as_str())) {
         return Err(invalid(name, &format!("unexpected field `{}`", printable(extra))));
@@ -416,6 +432,16 @@ fn sandbox_action(
         }
         SandboxActionKind::Definition => SandboxAction::Definition { path: string("path")?, position: position()? },
         SandboxActionKind::Hover => SandboxAction::Hover { path: string("path")?, position: position()? },
+        SandboxActionKind::RepoMap => {
+            let budget = match input.get("budget") {
+                None | Some(Value::Null) => REPO_MAP_BUDGET,
+                Some(value) => match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) if n >= 1 => n,
+                    _ => return Err(invalid(name, "`budget` must be a positive integer")),
+                },
+            };
+            SandboxAction::RepoMap { budget, exclude: Vec::new() }
+        }
         SandboxActionKind::References => {
             let include_declaration = match input.get("include_declaration") {
                 None | Some(Value::Null) => false,
@@ -746,6 +772,7 @@ pub(crate) fn tool_use_for(action: &Action) -> (String, Value) {
                 SandboxAction::Definition { path, position } | SandboxAction::Hover { path, position } => {
                     json!({ "path": path, "line": position.line, "column": position.column })
                 }
+                SandboxAction::RepoMap { budget, .. } => json!({ "budget": budget }),
                 SandboxAction::References { path, position, include_declaration } => json!({
                     "path": path,
                     "line": position.line,

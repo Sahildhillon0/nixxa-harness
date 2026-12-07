@@ -323,6 +323,7 @@ async fn a_local_request_goes_to_the_account_url_without_auth() {
             "find_definition",
             "find_references",
             "hover",
+            "repo_map",
             "notes__search"
         ]
     );

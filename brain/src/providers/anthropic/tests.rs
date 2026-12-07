@@ -390,6 +390,7 @@ async fn the_request_carries_key_version_tools_caching_and_fallback() {
             "find_definition",
             "find_references",
             "hover",
+            "repo_map",
             "notes__search"
         ]
     );
