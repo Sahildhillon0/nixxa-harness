@@ -6,7 +6,7 @@ use super::langs::Lang;
 use super::{Cache, Tree, collect};
 
 fn build(files: &[(String, String)], budget: u32) -> String {
-    super::build(files, budget, &Cache::default())
+    super::build(files, budget, false, &Cache::default())
 }
 
 fn files(items: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -111,15 +111,15 @@ fn a_map_built_again_parses_only_what_changed() {
     let cache = Cache::default();
     let mut items =
         files(&[("a.rs", "pub fn a() {}\n"), ("b.rs", "pub fn b() { a(); }\n"), ("c.py", "def c():\n    pass\n")]);
-    let first = super::build(&items, 500, &cache);
+    let first = super::build(&items, 500, false, &cache);
     assert_eq!(cache.parses.load(SeqCst), 3);
-    assert_eq!(super::build(&items, 500, &cache), first);
+    assert_eq!(super::build(&items, 500, false, &cache), first);
     assert_eq!(cache.parses.load(SeqCst), 3, "nothing changed, so nothing was parsed");
     items[1].1 = "pub fn b() { a(); }\npub fn extra() {}\n".into();
-    assert!(super::build(&items, 500, &cache).contains("extra"));
+    assert!(super::build(&items, 500, false, &cache).contains("extra"));
     assert_eq!(cache.parses.load(SeqCst), 4, "only the changed file was parsed");
     items.remove(2);
-    let without = super::build(&items, 500, &cache);
+    let without = super::build(&items, 500, false, &cache);
     assert!(!without.contains("c.py"), "{without}");
     assert_eq!(cache.outlines.lock().unwrap().len(), 2, "a file that is gone is forgotten");
 }
@@ -136,7 +136,7 @@ fn tree(items: &[(&str, &str)]) -> HashMap<String, String> {
 
 async fn collected(tree: &HashMap<String, String>, exclude: &[&str]) -> Vec<String> {
     let exclude: Vec<String> = exclude.iter().map(|glob| glob.to_string()).collect();
-    let mut paths: Vec<String> = collect(tree, &exclude).await.into_iter().map(|(path, _)| path).collect();
+    let mut paths: Vec<String> = collect(tree, &exclude).await.0.into_iter().map(|(path, _)| path).collect();
     paths.sort();
     paths
 }
@@ -189,6 +189,37 @@ async fn the_walk_keeps_going_past_a_file_it_cannot_read() {
 
     let tree =
         Unreadable(tree(&[("a.rs", "pub fn a() {}\n"), ("b.rs", "pub fn b() {}\n"), ("c.rs", "pub fn c() {}\n")]));
-    let paths: Vec<String> = collect(&tree, &[]).await.into_iter().map(|(path, _)| path).collect();
+    let paths: Vec<String> = collect(&tree, &[]).await.0.into_iter().map(|(path, _)| path).collect();
     assert_eq!(paths, ["a.rs", "c.rs"]);
+}
+
+#[test]
+fn a_file_that_does_not_fit_is_left_for_ones_that_do() {
+    let map = build(
+        &files(&[
+            ("a/very/long/path/to/the/core/of/everything.rs", "pub fn core() {}\n"),
+            ("user.rs", "pub fn user() { core(); }\n"),
+        ]),
+        6,
+    );
+    assert!(map.contains("user.rs"), "{map:?}");
+    assert!(map.len() <= 24, "{map:?}");
+}
+
+#[tokio::test]
+async fn a_walk_that_reaches_its_limit_says_the_map_is_partial() {
+    let mut items: Vec<(String, String)> =
+        (0..super::MAX_DIRS + 10).map(|n| (format!("data{n}/f.csv"), String::new())).collect();
+    items.push(("zsrc/main.rs".into(), "pub fn main() {}\n".into()));
+    let wide: HashMap<String, String> = items.into_iter().collect();
+    let (found, partial) = collect(&wide, &[]).await;
+    assert!(partial);
+    assert_eq!(found.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["zsrc/main.rs"]);
+    let map = match super::run(&wide, 1_000, &[], &Cache::default()).await {
+        nixxa_contracts::Outcome::Text { content } => content,
+        other => panic!("{other:?}"),
+    };
+    assert!(map.contains("zsrc/main.rs") && map.ends_with("(partial: only part of the workspace was read)\n"), "{map}");
+    let (_, whole) = collect(&tree(&[("src/a.rs", "pub fn a() {}\n")]), &[]).await;
+    assert!(!whole, "a small workspace is read whole");
 }

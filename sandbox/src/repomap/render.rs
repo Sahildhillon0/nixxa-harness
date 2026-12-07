@@ -33,8 +33,9 @@ struct Ranked<'a> {
 
 /// The outline of `files` (workspace-relative path and text): the files other files refer to
 /// most first, each with the definitions that are referred to most, as many as fit in `budget`
-/// tokens, cut between lines. The same files give the same outline in any order.
-pub(crate) fn build(files: &[(String, String)], budget: u32, cache: &Cache) -> String {
+/// tokens, cut between lines, a file that doesn't fit left for ones that do. `partial` says the
+/// files are only part of the workspace. The same files give the same outline in any order.
+pub(crate) fn build(files: &[(String, String)], budget: u32, partial: bool, cache: &Cache) -> String {
     let mut parser = Parser::new();
     let mut queries: HashMap<Lang, Option<Query>> = HashMap::new();
     let mut outlined = Vec::new();
@@ -95,21 +96,27 @@ pub(crate) fn build(files: &[(String, String)], budget: u32, cache: &Cache) -> S
     let cap = budget as usize * BYTES_PER_TOKEN;
     let mut text = String::new();
     let mut shown = 0;
-    'files: for file in &ranked {
+    for file in &ranked {
         let header = format!("{}:\n", file.path);
         let mut lines = file.symbols.iter().map(|def| format!("  {}: {} {}\n", def.line, def.kind, def.name));
         let Some(first) = lines.next() else { continue };
         if text.len() + header.len() + first.len() > cap {
-            break;
+            continue;
         }
         text.push_str(&header);
         text.push_str(&first);
         shown += 1;
         for line in lines {
             if text.len() + line.len() > cap {
-                break 'files;
+                break;
             }
             text.push_str(&line);
+        }
+    }
+    if partial {
+        let note = "(partial: only part of the workspace was read)\n";
+        if text.len() + note.len() <= cap {
+            text.push_str(note);
         }
     }
     let omitted = ranked.len() - shown;

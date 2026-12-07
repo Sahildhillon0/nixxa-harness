@@ -31,6 +31,8 @@ const MAX_FILES: usize = 2_000;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The most text one map reads.
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// The most directories one map lists: past it the map is built from what was found and says so.
+const MAX_DIRS: usize = 5_000;
 /// Directories of other people's code and build output, which no map is about.
 const SKIPPED_DIRS: [&str; 7] = ["node_modules", "target", "vendor", "dist", "build", "__pycache__", "venv"];
 /// Where the workspace stands while `.gitignore` patterns are matched: the matching is on paths
@@ -108,14 +110,22 @@ fn ignored(ignores: &Ignores, path: &str, is_dir: bool) -> bool {
     false
 }
 
-/// The source files of a workspace with their text, in a fixed order, up to the map's limits:
+/// The source files of a workspace with their text, in a fixed order, up to the map's limits (and
+/// whether a limit cut the walk short):
 /// not the ones the caller excludes, the ones `.gitignore` files ignore, hidden ones, or the ones
 /// in build output and other people's code.
-pub(crate) async fn collect(tree: &dyn Tree, exclude: &[String]) -> Vec<(String, String)> {
+pub(crate) async fn collect(tree: &dyn Tree, exclude: &[String]) -> (Vec<(String, String)>, bool) {
     let mut found = Vec::new();
     let mut total = 0;
+    let mut dirs = 0;
+    let mut partial = false;
     let mut pending = vec![(String::new(), Ignores::default())];
-    while let Some((dir, inherited)) = pending.pop() {
+    'walk: while let Some((dir, inherited)) = pending.pop() {
+        dirs += 1;
+        if dirs > MAX_DIRS {
+            partial = true;
+            break;
+        }
         let Some(mut entries) = tree.list(&dir).await else { continue };
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let join = |name: &str| if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
@@ -145,7 +155,8 @@ pub(crate) async fn collect(tree: &dyn Tree, exclude: &[String]) -> Vec<(String,
                 continue;
             }
             if found.len() >= MAX_FILES || total >= MAX_TOTAL_BYTES {
-                return found;
+                partial = true;
+                break 'walk;
             }
             if let Some(text) = tree.read(&path).await {
                 total += text.len();
@@ -153,7 +164,7 @@ pub(crate) async fn collect(tree: &dyn Tree, exclude: &[String]) -> Vec<(String,
             }
         }
     }
-    found
+    (found, partial)
 }
 
 /// The answer to `RepoMap` for the workspace behind `tree`.
@@ -161,9 +172,9 @@ pub(crate) async fn run(tree: &dyn Tree, budget: u32, exclude: &[String], cache:
     if budget == 0 {
         return Outcome::Failed { message: "a budget of 0 outlines nothing".into() };
     }
-    let files = collect(tree, exclude).await;
+    let (files, partial) = collect(tree, exclude).await;
     let cache = cache.clone();
-    match tokio::task::spawn_blocking(move || build(&files, budget, &cache)).await {
+    match tokio::task::spawn_blocking(move || build(&files, budget, partial, &cache)).await {
         Ok(content) => Outcome::Text { content },
         Err(err) => Outcome::Failed { message: format!("the repo map could not be built: {err}") },
     }
