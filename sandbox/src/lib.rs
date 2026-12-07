@@ -25,6 +25,7 @@ mod protect;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod proxy;
+mod repomap;
 
 pub use lsp::{LspConfig, LspLanguage};
 

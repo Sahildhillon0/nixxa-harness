@@ -444,6 +444,21 @@ impl Files for HostFiles<'_> {
     }
 }
 
+#[async_trait]
+impl crate::repomap::Tree for HostFiles<'_> {
+    async fn list(&self, dir: &str) -> Option<Vec<DirEntry>> {
+        let resolved = self.0.resolve(dir)?;
+        match self.0.list(&resolved).await {
+            Outcome::Listing { entries } => Some(entries),
+            _ => None,
+        }
+    }
+
+    async fn read(&self, path: &str) -> Option<String> {
+        Files::read(self, path).await.ok()
+    }
+}
+
 /// The platform shell running `command`.
 fn shell(command: &str) -> Command {
     #[cfg(windows)]
@@ -664,6 +679,7 @@ impl Sandbox for HostSandbox {
                 let Some(path) = self.resolve(&path) else { return outside() };
                 self.list(&path).await
             }
+            SandboxAction::RepoMap { budget, exclude } => crate::repomap::run(&HostFiles(self), budget, &exclude).await,
             SandboxAction::Diagnostics { .. }
             | SandboxAction::Definition { .. }
             | SandboxAction::References { .. }

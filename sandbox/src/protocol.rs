@@ -30,7 +30,7 @@ use crate::lsp::LspConfig;
 
 /// The protocol version both ends must agree on. 6: language servers (`Limits::lsp`, and the
 /// language-server actions); 5: `Patch`, and reads carry the file's hash.
-pub(crate) const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 7;
 
 /// The largest frame either end sends or accepts, in bytes (the JSON body, without the prefix).
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
