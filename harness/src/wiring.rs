@@ -4,7 +4,7 @@
 //! (the key providers, [`crate::providers`]), a local or OpenRouter model, all with keys in the OS
 //! keychain ([`KeychainCredentials`]); or the Stage 2 scripted brain with `--fake`. The sandbox comes from the start-up choice ([`Workplace`]); the store is
 //! [`SqliteStore`] (or [`MemoryStore`] with `--fake`, or when the database can't be opened);
-//! knowledge is still the Stage 2 fake.
+//! knowledge is CodeGraph beside the Stage 2 fake.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use nixxa_controller::{Controller, ControllerConfig, StillConfirmed};
 use nixxa_db::SqliteStore;
 use nixxa_db::memory::MemoryStore;
 use nixxa_knowledge::fake::FakeKnowledge;
+use nixxa_knowledge::{CodeGraph, Sources};
 
 use crate::cloud::{CLOUDS, CloudKind, CloudPlace, place_setting};
 use crate::pins::Pins;
@@ -99,7 +100,7 @@ pub(crate) fn controller(
         brain,
         workplace.sandbox.clone(),
         store,
-        Arc::new(FakeKnowledge),
+        Arc::new(Sources::new(vec![Arc::new(FakeKnowledge), Arc::new(CodeGraph::discover(workspace.root.clone()))])),
         Arc::new(TuiApprovals::new(ui.tx.clone(), ui.auto.clone())),
         Arc::new(ChannelSink::new(ui.tx.clone(), ui.generation.clone())),
         {
