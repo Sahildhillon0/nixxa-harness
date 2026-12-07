@@ -135,6 +135,18 @@ pub enum ProtectionKind {
 /// Without it, [`SandboxActionKind::LSP`] aren't listed and `execute` returns
 /// [`SandboxError::Unsupported`] with the reason.
 ///
+/// The repo map, when [`SandboxActionKind::RepoMap`] is listed:
+/// * [`SandboxAction::RepoMap`] is read-only, never changes a file, and answers
+///   [`Outcome::Text`](crate::Outcome::Text);
+/// * a `budget` of 0 is an [`Outcome::Failed`](crate::Outcome::Failed);
+/// * the answer never takes more than `budget` tokens, counted as four bytes to a token, and is
+///   cut between lines, never inside one;
+/// * it outlines at least Rust source files (`.rs`), and any other languages the backend knows;
+/// * the same workspace and the same arguments give the same answer;
+/// * a file matching `exclude` is never read, let alone named, and neither is anything outside
+///   the workspace, such as the target of a symbolic link;
+/// * it names only what is in the workspace, by workspace-relative paths with `/`.
+///
 /// Checkpoints, when [`SandboxCapabilities::checkpoints`] is set:
 /// * [`checkpoint`](Sandbox::checkpoint) records the workspace as it is now (files, their
 ///   contents and permission bits, directories, symbolic links as links, never followed),

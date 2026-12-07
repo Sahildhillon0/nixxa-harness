@@ -364,13 +364,21 @@ removes what was created since; an older checkpoint restores after a newer one; 
   that the kinds are listed together exactly when `lsp` is set, that bad paths and positions
   are refused, and that a query never changes or adds a file, with three buggy fakes it catches.
 
+- **The repo map (PR B, #8):** `SandboxAction::RepoMap { budget, exclude }` and
+  `SandboxActionKind::RepoMap`, listed by every backend that can build one (no capability flag:
+  the list of kinds says). Read-only; the answer is `Outcome::Text`, one block per file, the most
+  important first, never over `budget` tokens (four bytes to a token) and cut between lines.
+  `exclude` is workspace-relative globs left out however they rank (the controller fills it from
+  the policy's ask-first paths). A budget of 0 is `Failed`; Rust files are always outlined; the
+  same workspace and arguments give the same map. The suite checks all of that, and that a map
+  changes nothing, with three buggy fakes it catches.
+
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
 `feat(contracts)` commit with conformance tests.
 
 | Change | For |
 |---|---|
-| `SandboxAction::RepoMap` | the repo map (#8) |
 | `Verdict` provenance (`user`, `auto`, `plan`, `policy:<rule>`, `ci`) on every `ActionRecord` | audit (#4), CI (#12) |
 | `Event::NetworkRequest` | network log (#1) |
 

@@ -53,6 +53,7 @@ fn sample(kind: SandboxActionKind) -> SandboxAction {
         SandboxActionKind::Hover => {
             SandboxAction::Hover { path: "conformance/hello.txt".into(), position: Position { line: 1, column: 1 } }
         }
+        SandboxActionKind::RepoMap => SandboxAction::RepoMap { budget: 1000, exclude: vec![] },
     }
 }
 
@@ -86,6 +87,49 @@ pub async fn run<S: Sandbox, F: Fn() -> S>(fresh: F) {
     older_checkpoints_restore_after_newer(&fresh()).await;
     protected_paths_stay_as_they_are(&fresh()).await;
     lsp_refuses_bad_arguments_and_changes_nothing(&fresh()).await;
+    repo_map_is_bounded_read_only_and_honours_exclude(&fresh()).await;
+}
+
+async fn repo_map_is_bounded_read_only_and_honours_exclude(sandbox: &dyn Sandbox) {
+    let caps = sandbox.capabilities();
+    if !(caps.actions.contains(&SandboxActionKind::RepoMap) && caps.actions.contains(&SandboxActionKind::WriteFile)) {
+        return;
+    }
+    for (n, (path, content)) in
+        [("src/kept.rs", "pub fn kept_symbol() {}\n"), ("src/left_out.rs", "pub fn left_out_symbol() {}\n")]
+            .into_iter()
+            .enumerate()
+    {
+        let action = SandboxAction::WriteFile { path: path.into(), content: content.into() };
+        let w = sandbox.execute(id(1 + n as u32), action).await.expect("write");
+        assert!(matches!(w.outcome, Outcome::Written { .. }), "write: {w:?}");
+    }
+    let map = |n: u32, budget: u32, exclude: &[&str]| {
+        let exclude = exclude.iter().map(|glob| glob.to_string()).collect();
+        async move { sandbox.execute(id(n), SandboxAction::RepoMap { budget, exclude }).await.expect("map").outcome }
+    };
+    let text = |outcome: Outcome| match outcome {
+        Outcome::Text { content } => content,
+        other => panic!("a repo map answers with text, got {other:?}"),
+    };
+    let listing = |n: u32| async move {
+        sandbox.execute(id(n), SandboxAction::ListDir { path: "src".into() }).await.expect("list").outcome
+    };
+    let before = listing(5).await;
+
+    assert!(
+        matches!(map(10, 0, &[]).await, Outcome::Failed { .. } | Outcome::Denied { .. }),
+        "a budget of 0 is refused"
+    );
+    let full = text(map(11, 1000, &[]).await);
+    assert!(full.contains("src/kept.rs") && full.contains("src/left_out.rs"), "every Rust file is outlined: {full}");
+    let without = text(map(12, 1000, &["src/left_out.rs"]).await);
+    assert!(without.contains("src/kept.rs"), "{without}");
+    assert!(!without.contains("left_out"), "an excluded file is not even named: {without}");
+    let tiny = text(map(13, 5, &[]).await);
+    assert!(tiny.len() <= 5 * 4, "the answer stays within its budget: {} bytes for 5 tokens", tiny.len());
+    assert_eq!(text(map(14, 1000, &[]).await), full, "the same workspace gives the same map");
+    assert_eq!(before, listing(15).await, "a repo map never adds or removes a file");
 }
 
 async fn lsp_is_declared_consistently(sandbox: &dyn Sandbox) {
