@@ -289,16 +289,8 @@ impl Sandbox for FakeSandbox {
                 return Ok(Observation::new(id, self.job_action(&job, Some(tail_bytes))));
             }
             SandboxAction::RepoMap { budget, exclude } => {
-                let mut held: Vec<(String, String)> = self
-                    .files
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(path, _)| crate::repomap::wanted(path, &exclude))
-                    .map(|(path, text)| (path.clone(), text.clone()))
-                    .collect();
-                held.sort();
-                return Ok(Observation::new(id, crate::repomap::outline_of(held, budget).await));
+                let held = self.files.lock().unwrap().clone();
+                return Ok(Observation::new(id, crate::repomap::run(&held, budget, &exclude).await));
             }
             SandboxAction::Diagnostics { .. }
             | SandboxAction::Definition { .. }

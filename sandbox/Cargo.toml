@@ -23,7 +23,8 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 similar = { workspace = true }
 # The repo map: tree-sitter parses each file, and each grammar's own tags query says what it
-# defines and what it refers to.
+# defines and what it refers to; `.gitignore` files say which files it leaves out.
+ignore = "0.4"
 streaming-iterator = "0.1"
 tree-sitter = "0.26"
 tree-sitter-go = "0.25"

@@ -778,6 +778,29 @@ mod tests {
         run(|| host(&scratch())).await;
     }
 
+    #[tokio::test]
+    async fn a_repo_map_of_a_fixture_workspace_ranks_by_use_and_leaves_out_what_gitignore_says() {
+        let root = scratch();
+        for (path, text) in [
+            (".gitignore", "generated/\n"),
+            ("src/core.rs", "pub fn popular() {}\npub fn lonely() {}\n"),
+            ("src/a.rs", "pub fn a() { popular(); }\n"),
+            ("src/b.rs", "pub fn b() { popular(); }\n"),
+            ("generated/g.rs", "pub fn made() { popular(); }\n"),
+            ("target/t.rs", "pub fn built() {}\n"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let outcome = run_action(&host(&root), SandboxAction::RepoMap { budget: 500, exclude: Vec::new() }).await;
+        let Outcome::Text { content } = outcome else { panic!("a map is text, got {outcome:?}") };
+        let at = |name: &str| content.find(name).unwrap_or_else(|| panic!("{name} is missing from:\n{content}"));
+        assert!(at("src/core.rs") < at("src/a.rs"), "{content}");
+        assert!(at("popular") < at("lonely") || !content.contains("lonely"), "{content}");
+        assert!(!content.contains("generated/") && !content.contains("target/"), "{content}");
+    }
+
     #[test]
     fn it_says_it_is_not_isolated() {
         let caps = host(&scratch()).capabilities();

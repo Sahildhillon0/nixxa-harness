@@ -12,11 +12,17 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use ignore::Match;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use nixxa_contracts::{DirEntry, Outcome, glob_matches};
 
 use langs::Lang;
-pub(crate) use render::build;
+use render::build;
 
 /// The most source files one map reads.
 const MAX_FILES: usize = 2_000;
@@ -26,6 +32,9 @@ const MAX_FILE_BYTES: u64 = 256 * 1024;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Directories of other people's code and build output, which no map is about.
 const SKIPPED_DIRS: [&str; 7] = ["node_modules", "target", "vendor", "dist", "build", "__pycache__", "venv"];
+/// Where the workspace stands while `.gitignore` patterns are matched: the matching is on paths
+/// alone, never on the filesystem.
+const ROOT: &str = "/workspace";
 
 /// How a backend lists and reads the workspace, confined to it like every action.
 #[async_trait]
@@ -37,38 +46,101 @@ pub(crate) trait Tree: Send + Sync {
     async fn read(&self, path: &str) -> Option<String>;
 }
 
+/// Files held in memory, by workspace-relative path.
+#[async_trait]
+impl Tree for HashMap<String, String> {
+    async fn list(&self, dir: &str) -> Option<Vec<DirEntry>> {
+        let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        let mut entries: HashMap<String, DirEntry> = HashMap::new();
+        for (path, text) in self.iter().filter(|(path, _)| path.starts_with(&prefix)) {
+            let rest = &path[prefix.len()..];
+            let entry = match rest.split_once('/') {
+                Some((name, _)) => DirEntry { name: name.to_string(), is_dir: true, size: None },
+                None => DirEntry { name: rest.to_string(), is_dir: false, size: Some(text.len() as u64) },
+            };
+            entries.insert(entry.name.clone(), entry);
+        }
+        Some(entries.into_values().collect())
+    }
+
+    async fn read(&self, path: &str) -> Option<String> {
+        self.get(path).cloned()
+    }
+}
+
+/// The `.gitignore` files above a directory, outermost first.
+type Ignores = Arc<Vec<Gitignore>>;
+
 fn skipped_dir(name: &str) -> bool {
     name.starts_with('.') || SKIPPED_DIRS.contains(&name)
 }
 
-/// Whether the map reads a file: source in a language it knows, outside the skipped directories
-/// and hidden names, and not left out by the caller.
-pub(crate) fn wanted(path: &str, exclude: &[String]) -> bool {
-    Lang::of_path(path).is_some()
-        && path.split('/').all(|part| !skipped_dir(part))
-        && !exclude.iter().any(|glob| glob_matches(glob, path))
+fn wanted(path: &str, exclude: &[String]) -> bool {
+    Lang::of_path(path).is_some() && !exclude.iter().any(|glob| glob_matches(glob, path))
 }
 
-/// The source files of a workspace with their text, in a fixed order, up to the map's limits.
+/// `parent` and the patterns in `text`, the `.gitignore` of `dir`. A line that is not a pattern
+/// is skipped, as git does.
+fn with_gitignore(parent: &Ignores, dir: &str, text: &str) -> Ignores {
+    let mut builder = GitignoreBuilder::new(Path::new(ROOT).join(dir));
+    for line in text.lines() {
+        if builder.add_line(None, line).is_err() {
+            continue;
+        }
+    }
+    match builder.build() {
+        Ok(gitignore) => Arc::new(parent.iter().cloned().chain([gitignore]).collect()),
+        Err(_) => Arc::clone(parent),
+    }
+}
+
+/// Whether the `.gitignore` files say to leave `path` out: the innermost file with a say wins.
+fn ignored(ignores: &Ignores, path: &str, is_dir: bool) -> bool {
+    let path = Path::new(ROOT).join(path);
+    for gitignore in ignores.iter().rev() {
+        match gitignore.matched(&path, is_dir) {
+            Match::Ignore(_) => return true,
+            Match::Whitelist(_) => return false,
+            Match::None => {}
+        }
+    }
+    false
+}
+
+/// The source files of a workspace with their text, in a fixed order, up to the map's limits:
+/// not the ones the caller excludes, the ones `.gitignore` files ignore, hidden ones, or the ones
+/// in build output and other people's code.
 pub(crate) async fn collect(tree: &dyn Tree, exclude: &[String]) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut total = 0;
-    let mut pending = vec![String::new()];
-    while let Some(dir) = pending.pop() {
+    let mut pending = vec![(String::new(), Ignores::default())];
+    while let Some((dir, inherited)) = pending.pop() {
         let Some(mut entries) = tree.list(&dir).await else { continue };
         entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let join = |name: &str| if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+        let own = entries.iter().any(|entry| entry.name == ".gitignore" && !entry.is_dir);
+        let ignores = match own {
+            true => match tree.read(&join(".gitignore")).await {
+                Some(text) => with_gitignore(&inherited, &dir, &text),
+                None => inherited,
+            },
+            false => inherited,
+        };
         for entry in entries {
-            let path = if dir.is_empty() { entry.name.clone() } else { format!("{dir}/{}", entry.name) };
-            if exclude.iter().any(|glob| glob_matches(glob, &path)) {
+            let path = join(&entry.name);
+            if exclude.iter().any(|glob| glob_matches(glob, &path)) || ignored(&ignores, &path, entry.is_dir) {
                 continue;
             }
             if entry.is_dir {
                 if !skipped_dir(&entry.name) {
-                    pending.push(path);
+                    pending.push((path, Arc::clone(&ignores)));
                 }
                 continue;
             }
-            if !wanted(&path, exclude) || entry.size.is_some_and(|size| size > MAX_FILE_BYTES) {
+            if entry.name.starts_with('.')
+                || !wanted(&path, exclude)
+                || entry.size.is_some_and(|size| size > MAX_FILE_BYTES)
+            {
                 continue;
             }
             if found.len() >= MAX_FILES || total >= MAX_TOTAL_BYTES {
@@ -86,22 +158,11 @@ pub(crate) async fn collect(tree: &dyn Tree, exclude: &[String]) -> Vec<(String,
 /// The answer to `RepoMap` for the workspace behind `tree`.
 pub(crate) async fn run(tree: &dyn Tree, budget: u32, exclude: &[String]) -> Outcome {
     if budget == 0 {
-        return refused();
+        return Outcome::Failed { message: "a budget of 0 outlines nothing".into() };
     }
-    outline_of(collect(tree, exclude).await, budget).await
-}
-
-/// The answer to `RepoMap` for files a backend already holds.
-pub(crate) async fn outline_of(files: Vec<(String, String)>, budget: u32) -> Outcome {
-    if budget == 0 {
-        return refused();
-    }
+    let files = collect(tree, exclude).await;
     match tokio::task::spawn_blocking(move || build(&files, budget)).await {
         Ok(content) => Outcome::Text { content },
         Err(err) => Outcome::Failed { message: format!("the repo map could not be built: {err}") },
     }
-}
-
-fn refused() -> Outcome {
-    Outcome::Failed { message: "a budget of 0 outlines nothing".into() }
 }

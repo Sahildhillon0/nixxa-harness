@@ -2,9 +2,6 @@
 
 use std::collections::HashMap;
 
-use async_trait::async_trait;
-use nixxa_contracts::DirEntry;
-
 use super::langs::Lang;
 use super::{Tree, build, collect};
 
@@ -110,37 +107,20 @@ fn text_that_is_not_source_gives_what_it_can_and_never_panics() {
     assert!(map.contains("fine"), "{map}");
 }
 
-struct MemTree(HashMap<String, Option<String>>);
-
-impl MemTree {
-    fn of(items: &[(&str, &str)]) -> Self {
-        Self(items.iter().map(|(path, text)| (path.to_string(), Some(text.to_string()))).collect())
-    }
+fn tree(items: &[(&str, &str)]) -> HashMap<String, String> {
+    items.iter().map(|(path, text)| (path.to_string(), text.to_string())).collect()
 }
 
-#[async_trait]
-impl Tree for MemTree {
-    async fn list(&self, dir: &str) -> Option<Vec<DirEntry>> {
-        let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
-        let mut entries: HashMap<String, bool> = HashMap::new();
-        for path in self.0.keys().filter(|path| path.starts_with(&prefix)) {
-            let rest = &path[prefix.len()..];
-            match rest.split_once('/') {
-                Some((name, _)) => entries.insert(name.to_string(), true),
-                None => entries.insert(rest.to_string(), false),
-            };
-        }
-        Some(entries.into_iter().map(|(name, is_dir)| DirEntry { name, is_dir, size: None }).collect())
-    }
-
-    async fn read(&self, path: &str) -> Option<String> {
-        self.0.get(path).cloned().flatten()
-    }
+async fn collected(tree: &HashMap<String, String>, exclude: &[&str]) -> Vec<String> {
+    let exclude: Vec<String> = exclude.iter().map(|glob| glob.to_string()).collect();
+    let mut paths: Vec<String> = collect(tree, &exclude).await.into_iter().map(|(path, _)| path).collect();
+    paths.sort();
+    paths
 }
 
 #[tokio::test]
 async fn the_walk_reads_only_source_the_caller_allows() {
-    let tree = MemTree::of(&[
+    let tree = tree(&[
         ("src/lib.rs", "pub fn lib() {}\n"),
         ("src/nested/deep.py", "def deep():\n    pass\n"),
         ("secrets/key.rs", "pub fn key() {}\n"),
@@ -150,16 +130,42 @@ async fn the_walk_reads_only_source_the_caller_allows() {
         ("README.md", "# not source\n"),
         ("src/.private.rs", "pub fn private() {}\n"),
     ]);
-    let mut paths: Vec<String> =
-        collect(&tree, &["secrets/**".to_string()]).await.into_iter().map(|(path, _)| path).collect();
-    paths.sort();
-    assert_eq!(paths, ["src/lib.rs", "src/nested/deep.py"]);
+    assert_eq!(collected(&tree, &["secrets/**"]).await, ["src/lib.rs", "src/nested/deep.py"]);
+}
+
+#[tokio::test]
+async fn the_walk_leaves_out_what_gitignore_files_ignore() {
+    let tree = tree(&[
+        (".gitignore", "generated/\n*.gen.rs\n/top_only.rs\n"),
+        ("generated/a.rs", "pub fn a() {}\n"),
+        ("src/b.gen.rs", "pub fn b() {}\n"),
+        ("top_only.rs", "pub fn t() {}\n"),
+        ("src/top_only.rs", "pub fn nested_t() {}\n"),
+        ("src/keep.rs", "pub fn keep() {}\n"),
+        ("src/.gitignore", "local.rs\n!b.gen.rs\n"),
+        ("src/local.rs", "pub fn local() {}\n"),
+        ("other/local.rs", "pub fn other_local() {}\n"),
+    ]);
+    assert_eq!(collected(&tree, &[]).await, ["other/local.rs", "src/b.gen.rs", "src/keep.rs", "src/top_only.rs"]);
 }
 
 #[tokio::test]
 async fn the_walk_keeps_going_past_a_file_it_cannot_read() {
-    let mut tree = MemTree::of(&[("a.rs", "pub fn a() {}\n"), ("c.rs", "pub fn c() {}\n")]);
-    tree.0.insert("b.rs".into(), None);
+    struct Unreadable(HashMap<String, String>);
+
+    #[async_trait::async_trait]
+    impl Tree for Unreadable {
+        async fn list(&self, dir: &str) -> Option<Vec<nixxa_contracts::DirEntry>> {
+            self.0.list(dir).await
+        }
+
+        async fn read(&self, path: &str) -> Option<String> {
+            if path == "b.rs" { None } else { self.0.read(path).await }
+        }
+    }
+
+    let tree =
+        Unreadable(tree(&[("a.rs", "pub fn a() {}\n"), ("b.rs", "pub fn b() {}\n"), ("c.rs", "pub fn c() {}\n")]));
     let paths: Vec<String> = collect(&tree, &[]).await.into_iter().map(|(path, _)| path).collect();
     assert_eq!(paths, ["a.rs", "c.rs"]);
 }
