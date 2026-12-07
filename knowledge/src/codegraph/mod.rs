@@ -59,10 +59,12 @@ impl CodeGraph {
     /// CodeGraph for the workspace at `root`, using the `codegraph` found on `PATH`.
     #[must_use]
     pub fn discover(root: PathBuf) -> Self {
-        let env = PASSED_ON.iter().filter_map(|name| Some(((*name).to_string(), std::env::var(name).ok()?))).collect();
+        let mut env: Vec<(String, String)> =
+            PASSED_ON.iter().filter_map(|name| Some(((*name).to_string(), std::env::var(name).ok()?))).collect();
+        env.push(("CODEGRAPH_TELEMETRY".into(), "0".into()));
         let launch = find_on_path(PROGRAM).map(|program| Spawn {
             program,
-            args: ["serve", "--mcp", "--no-telemetry"].map(String::from).to_vec(),
+            args: vec!["serve".into(), "--mcp".into(), "--path".into(), root.display().to_string()],
             cwd: root.clone(),
             env,
         });
@@ -186,7 +188,7 @@ impl Knowledge for CodeGraph {
         let Some(launch) = &self.launch else {
             return Err(KnowledgeError::Other("the `codegraph` program was not found on PATH".into()));
         };
-        let args = index_args(&workspace.root);
+        let (args, done) = index_command(&workspace.root);
         let indexer = Spawn {
             args: args.iter().map(|arg| (*arg).to_string()).collect(),
             cwd: workspace.root.clone(),
@@ -203,15 +205,18 @@ impl Knowledge for CodeGraph {
             return Err(KnowledgeError::Other(format!("`codegraph {}` failed: {}", args.join(" "), said.trim())));
         }
         *self.link.lock().await = Link::default();
-        let said = String::from_utf8_lossy(&ran.stdout);
-        let last = said.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("done");
-        Ok(format!("CodeGraph: {}", last.trim()))
+        Ok(done.into())
     }
 }
 
-/// What indexes `root`: a first index is built, an existing one brought up to date.
-fn index_args(root: &Path) -> &'static [&'static str] {
-    if root.join(INDEX_DIR).is_dir() { &["sync"] } else { &["init", "--local-only"] }
+/// What indexes `root` and what to say it did: a first index is built, an existing one brought up
+/// to date. `-y` keeps the indexer from asking anything: nothing is there to answer it.
+fn index_command(root: &Path) -> (&'static [&'static str], &'static str) {
+    if root.join(INDEX_DIR).is_dir() {
+        (&["sync"], "brought the index up to date")
+    } else {
+        (&["init", "-y"], "built the index")
+    }
 }
 
 /// `text` cut to what may reach the model, with a note when it was.

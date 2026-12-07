@@ -7,7 +7,7 @@ use nixxa_contracts::conformance::knowledge::run;
 use nixxa_contracts::{ActionId, Knowledge, KnowledgeError, Outcome, SourceId, SourceStatus, WorkspaceInfo};
 use serde_json::json;
 
-use super::{CodeGraph, ID, INDEX_DIR, RESULT_CAP, capped, index_args};
+use super::{CodeGraph, ID, INDEX_DIR, RESULT_CAP, capped, index_command};
 use crate::mcp::tests::{CHILD_ENV, Reply, child_spec, serve_blocking};
 
 /// A workspace folder that is removed when it goes out of scope.
@@ -171,9 +171,9 @@ async fn it_keeps_no_notes_and_asks_for_nothing_at_the_start_of_a_session() {
 #[tokio::test]
 async fn the_indexer_is_told_to_build_a_first_index_and_to_update_one_that_exists() {
     let fresh = Workspace::new("fresh", false);
-    assert_eq!(index_args(&fresh.0), ["init", "--local-only"]);
+    assert_eq!(index_command(&fresh.0), (&["init", "-y"][..], "built the index"));
     let kept = Workspace::new("kept", true);
-    assert_eq!(index_args(&kept.0), ["sync"]);
+    assert_eq!(index_command(&kept.0), (&["sync"][..], "brought the index up to date"));
 }
 
 #[tokio::test]
