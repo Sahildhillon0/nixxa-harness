@@ -73,7 +73,10 @@ impl Sandbox for RecordingSandbox {
             terminal: false,
             checkpoints: false,
             lsp: false,
-            actions: SandboxActionKind::ALL.into_iter().filter(|kind| !kind.is_lsp()).collect(),
+            actions: SandboxActionKind::ALL
+                .into_iter()
+                .filter(|kind| !kind.is_lsp() && *kind != SandboxActionKind::RepoMap)
+                .collect(),
         }
     }
 

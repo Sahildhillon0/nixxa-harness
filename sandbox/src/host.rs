@@ -103,6 +103,7 @@ pub struct HostSandbox {
     protected: Mutex<crate::protect::Rules>,
     /// The language servers, started when first asked.
     lsp: Lsp,
+    repo_map: crate::repomap::Cache,
 }
 
 /// Shell pids of the running jobs, by job.
@@ -151,6 +152,7 @@ impl HostSandbox {
             temp: std::sync::atomic::AtomicU64::new(0),
             protected: Mutex::default(),
             lsp,
+            repo_map: crate::repomap::Cache::default(),
         })
     }
 
@@ -444,6 +446,21 @@ impl Files for HostFiles<'_> {
     }
 }
 
+#[async_trait]
+impl crate::repomap::Tree for HostFiles<'_> {
+    async fn list(&self, dir: &str) -> Option<Vec<DirEntry>> {
+        let resolved = self.0.resolve(dir)?;
+        match self.0.list(&resolved).await {
+            Outcome::Listing { entries } => Some(entries),
+            _ => None,
+        }
+    }
+
+    async fn read(&self, path: &str) -> Option<String> {
+        Files::read(self, path).await.ok()
+    }
+}
+
 /// The platform shell running `command`.
 fn shell(command: &str) -> Command {
     #[cfg(windows)]
@@ -664,6 +681,9 @@ impl Sandbox for HostSandbox {
                 let Some(path) = self.resolve(&path) else { return outside() };
                 self.list(&path).await
             }
+            SandboxAction::RepoMap { budget, exclude } => {
+                crate::repomap::run(&HostFiles(self), budget, &exclude, &self.repo_map).await
+            }
             SandboxAction::Diagnostics { .. }
             | SandboxAction::Definition { .. }
             | SandboxAction::References { .. }
@@ -760,6 +780,29 @@ mod tests {
     #[tokio::test]
     async fn host_sandbox_conforms() {
         run(|| host(&scratch())).await;
+    }
+
+    #[tokio::test]
+    async fn a_repo_map_of_a_fixture_workspace_ranks_by_use_and_leaves_out_what_gitignore_says() {
+        let root = scratch();
+        for (path, text) in [
+            (".gitignore", "generated/\n"),
+            ("src/core.rs", "pub fn popular() {}\npub fn lonely() {}\n"),
+            ("src/a.rs", "pub fn a() { popular(); }\n"),
+            ("src/b.rs", "pub fn b() { popular(); }\n"),
+            ("generated/g.rs", "pub fn made() { popular(); }\n"),
+            ("target/t.rs", "pub fn built() {}\n"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let outcome = run_action(&host(&root), SandboxAction::RepoMap { budget: 500, exclude: Vec::new() }).await;
+        let Outcome::Text { content } = outcome else { panic!("a map is text, got {outcome:?}") };
+        let at = |name: &str| content.find(name).unwrap_or_else(|| panic!("{name} is missing from:\n{content}"));
+        assert!(at("src/core.rs") < at("src/a.rs"), "{content}");
+        assert!(at("popular") < at("lonely") || !content.contains("lonely"), "{content}");
+        assert!(!content.contains("generated/") && !content.contains("target/"), "{content}");
     }
 
     #[test]

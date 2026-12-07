@@ -173,6 +173,7 @@ fn action_kind(action: &Action) -> &'static str {
             nixxa_contracts::SandboxActionKind::Definition => "definition",
             nixxa_contracts::SandboxActionKind::References => "references",
             nixxa_contracts::SandboxActionKind::Hover => "hover",
+            nixxa_contracts::SandboxActionKind::RepoMap => "repo-map",
         },
         Action::Knowledge { action: KnowledgeAction::Call { .. } } => "knowledge-call",
         Action::Knowledge { action: KnowledgeAction::Record { .. } } => "knowledge-record",

@@ -115,6 +115,20 @@ pub enum SandboxAction {
         /// The position of the symbol.
         position: Position,
     },
+    /// A compact outline of the workspace's source, to orient the agent: the files that matter
+    /// most, each with the symbols the rest of the workspace refers to most, cut to `budget`.
+    /// Read-only. The answer is [`Outcome::Text`](crate::Outcome::Text): one block per file,
+    /// the most important first.
+    RepoMap {
+        /// The most the outline may take, in tokens, counted as four bytes to a token. 0 is
+        /// refused.
+        budget: u32,
+        /// Workspace-relative globs of files the outline leaves out, however they rank: the
+        /// ones the project policy asks about before they are read, and the files that usually
+        /// hold secrets.
+        #[serde(default)]
+        exclude: Vec<String>,
+    },
 }
 
 /// A place in a text file, as the agent counts it: **1-based line, 1-based column counted in
@@ -167,7 +181,13 @@ pub enum SandboxActionKind {
     References,
     /// [`SandboxAction::Hover`]
     Hover,
+    /// [`SandboxAction::RepoMap`]
+    RepoMap,
 }
+
+/// The budget of a repo map nobody sized, in tokens: what the agent gets when it asks without one,
+/// and what a session starts with.
+pub const REPO_MAP_BUDGET: u32 = 1_024;
 
 impl SandboxActionKind {
     /// The language-server kinds, which a backend lists together or not at all
@@ -175,7 +195,7 @@ impl SandboxActionKind {
     pub const LSP: [SandboxActionKind; 4] = [Self::Diagnostics, Self::Definition, Self::References, Self::Hover];
 
     /// Every kind, in a stable order.
-    pub const ALL: [SandboxActionKind; 12] = [
+    pub const ALL: [SandboxActionKind; 13] = [
         Self::Exec,
         Self::ReadFile,
         Self::WriteFile,
@@ -188,6 +208,7 @@ impl SandboxActionKind {
         Self::Definition,
         Self::References,
         Self::Hover,
+        Self::RepoMap,
     ];
 }
 
@@ -207,6 +228,7 @@ impl SandboxAction {
             Self::Definition { .. } => SandboxActionKind::Definition,
             Self::References { .. } => SandboxActionKind::References,
             Self::Hover { .. } => SandboxActionKind::Hover,
+            Self::RepoMap { .. } => SandboxActionKind::RepoMap,
         }
     }
 

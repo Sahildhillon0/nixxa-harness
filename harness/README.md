@@ -223,7 +223,8 @@ are activity lines, status bar parts and notifications.
 **Language servers (Stage 10, D-120 to D-124):** the activity pane draws the four actions
 (`path:line:column`) and their answers (diagnostics as `severity path:line:column message [code]`,
 a warning when the server hadn't settled, "no language server: why"), and the log names their
-kinds. Both places start servers with `LspConfig::default()`; there is no config key yet.
+kinds. Both places start servers with `LspConfig::default()`; there is no config key yet. A `repo-map` action shows as its budget in tokens, in the pane and in
+the log (D-130).
 
 Not yet: LOCKED and `m` (Stage 14), "allow all" / edit in the prompt (Stage 14),
 knowledge panel (Stage 11), slash commands other than `/undo` (Stage 12), tabs and worktrees (Stage 13), accounts screen (Stage 9), help overlay.

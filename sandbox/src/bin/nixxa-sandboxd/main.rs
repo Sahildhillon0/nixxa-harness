@@ -32,6 +32,9 @@ mod patch;
 #[allow(dead_code)]
 mod protocol;
 #[cfg(target_os = "linux")]
+#[path = "../../repomap/mod.rs"]
+mod repomap;
+#[cfg(target_os = "linux")]
 mod seccomp;
 #[cfg(target_os = "linux")]
 mod terminal;
@@ -98,6 +101,7 @@ mod daemon {
     use crate::protocol::{
         FrameError, FromDaemon, Limits, Op, Reply, Rlimits, ToDaemon, VERSION, read_frame, write_frame,
     };
+    use crate::repomap;
     use crate::terminal::{self, Terminal};
 
     /// How often orphans of a dead supervisor are looked for.
@@ -196,6 +200,7 @@ mod daemon {
             limits,
             root: Arc::new(root),
             lsp,
+            repo_map: repomap::Cache::default(),
             self_exe,
             supervisors,
             background,
@@ -354,12 +359,27 @@ mod daemon {
         }
     }
 
+    #[async_trait]
+    impl repomap::Tree for DaemonFiles {
+        async fn list(&self, dir: &str) -> Option<Vec<nixxa_contracts::DirEntry>> {
+            match files::list(&self.root, if dir.is_empty() { "." } else { dir }) {
+                Outcome::Listing { entries } => Some(entries),
+                _ => None,
+            }
+        }
+
+        async fn read(&self, path: &str) -> Option<String> {
+            Files::read(self, path).await.ok()
+        }
+    }
+
     struct Daemon {
         out: mpsc::UnboundedSender<FromDaemon>,
         limits: Limits,
         root: Arc<OwnedFd>,
         /// The language servers, started when first asked.
         lsp: Arc<Lsp>,
+        repo_map: repomap::Cache,
         self_exe: String,
         supervisors: Supervisors,
         background: Table,
@@ -563,6 +583,15 @@ mod daemon {
                     let outcome = files::list(&self.root, &path);
                     log(format_args!("list id={id} ok={}", !matches!(outcome, Outcome::Failed { .. })));
                     self.outcome(id, outcome);
+                }
+                SandboxAction::RepoMap { budget, exclude } => {
+                    let tree = DaemonFiles { root: Arc::clone(&self.root), read_cap: self.limits.read_cap };
+                    let (out, cache) = (self.out.clone(), self.repo_map.clone());
+                    tokio::spawn(async move {
+                        let outcome = repomap::run(&tree, budget, &exclude, &cache).await;
+                        log(format_args!("repomap id={id} ok={}", !matches!(outcome, Outcome::Failed { .. })));
+                        let _ = out.send(FromDaemon::Reply { id, reply: Reply::Outcome { outcome, truncated: false } });
+                    });
                 }
                 SandboxAction::Diagnostics { .. }
                 | SandboxAction::Definition { .. }

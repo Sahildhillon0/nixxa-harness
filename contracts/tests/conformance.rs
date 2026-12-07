@@ -177,6 +177,20 @@ struct MemSandbox {
     /// Answers the language-server actions (there is no server: a valid query is `Failed`). Not a bug.
     lsp: bool,
     lsp_bug: Option<LspBug>,
+    /// Answers the repo map (a toy one: each `.rs` file and its `fn` lines). Not a bug.
+    repo_map: bool,
+    map_bug: Option<MapBug>,
+}
+
+/// One way to get the repo map wrong.
+#[derive(Clone, Copy, PartialEq)]
+enum MapBug {
+    /// Takes no notice of the budget.
+    ExceedsBudget,
+    /// Names a file the caller asked to leave out.
+    IgnoresExclude,
+    /// A map leaves a file behind (a cache).
+    WritesAFile,
 }
 
 /// One way to get the language-server actions wrong.
@@ -486,6 +500,42 @@ impl MemSandbox {
         Ok(Observation::new(id, Outcome::NoLanguageServer { why: "`mem-ls` is not installed".into() }))
     }
 
+    fn map(&self, id: ActionId, budget: u32, exclude: &[String]) -> Result<Observation, SandboxError> {
+        if !self.repo_map {
+            return Err(SandboxError::Unsupported("no repo map here".into()));
+        }
+        if budget == 0 {
+            return Ok(Observation::failed(id, "a budget of 0 outlines nothing"));
+        }
+        let mut files = self.files.lock().unwrap();
+        let mut paths: Vec<String> = files
+            .keys()
+            .filter(|path| path.ends_with(".rs"))
+            .filter(|path| self.map_bug == Some(MapBug::IgnoresExclude) || !exclude.contains(*path))
+            .cloned()
+            .collect();
+        paths.sort();
+        let mut lines = Vec::new();
+        for path in &paths {
+            lines.push(format!("{path}:"));
+            lines.extend(
+                files[path].lines().filter(|line| line.contains("fn ")).map(|line| format!("  {}", line.trim())),
+            );
+        }
+        let mut text = String::new();
+        for line in lines {
+            if self.map_bug != Some(MapBug::ExceedsBudget) && text.len() + line.len() + 1 > budget as usize * 4 {
+                break;
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
+        if self.map_bug == Some(MapBug::WritesAFile) {
+            files.insert("src/.cache".into(), String::new());
+        }
+        Ok(Observation::new(id, Outcome::Text { content: text }))
+    }
+
     fn confine(&self, path: &str) -> Option<String> {
         if self.no_confinement {
             return Some(path.to_owned());
@@ -518,12 +568,15 @@ impl Sandbox for MemSandbox {
                 SandboxActionKind::ListDir,
             ]
         };
-        actions.retain(|kind| !kind.is_lsp());
+        actions.retain(|kind| !kind.is_lsp() && *kind != SandboxActionKind::RepoMap);
         if self.lsp {
             match self.lsp_bug {
                 Some(LspBug::PartialKinds) => actions.push(SandboxActionKind::Diagnostics),
                 _ => actions.extend(SandboxActionKind::LSP),
             }
+        }
+        if self.repo_map {
+            actions.push(SandboxActionKind::RepoMap);
         }
         SandboxCapabilities {
             backend: "memory".into(),
@@ -599,6 +652,7 @@ impl Sandbox for MemSandbox {
             | SandboxAction::Definition { .. }
             | SandboxAction::References { .. }
             | SandboxAction::Hover { .. } => return self.lsp(id, &action),
+            SandboxAction::RepoMap { budget, exclude } => return self.map(id, *budget, exclude),
             SandboxAction::ReadFile { path }
             | SandboxAction::WriteFile { path, .. }
             | SandboxAction::Patch { path, .. }
@@ -679,7 +733,8 @@ impl Sandbox for MemSandbox {
             | SandboxAction::Diagnostics { .. }
             | SandboxAction::Definition { .. }
             | SandboxAction::References { .. }
-            | SandboxAction::Hover { .. } => unreachable!(),
+            | SandboxAction::Hover { .. }
+            | SandboxAction::RepoMap { .. } => unreachable!(),
         };
         Ok(Observation::new(id, outcome))
     }
@@ -1432,6 +1487,33 @@ fn sandbox_suite_catches_a_language_server_query_answering_for_a_path_outside_th
 #[should_panic(expected = "never adds or removes a file")]
 fn sandbox_suite_catches_a_language_server_query_leaving_a_file() {
     block_on(conformance::sandbox::run(|| with_lsp_bug(LspBug::WritesAFile)));
+}
+
+#[test]
+fn sandbox_reference_with_repo_map_passes() {
+    block_on(conformance::sandbox::run(|| MemSandbox { repo_map: true, ..Default::default() }));
+}
+
+fn with_map_bug(bug: MapBug) -> MemSandbox {
+    MemSandbox { repo_map: true, map_bug: Some(bug), ..Default::default() }
+}
+
+#[test]
+#[should_panic(expected = "the answer stays within its budget")]
+fn sandbox_suite_catches_a_repo_map_over_its_budget() {
+    block_on(conformance::sandbox::run(|| with_map_bug(MapBug::ExceedsBudget)));
+}
+
+#[test]
+#[should_panic(expected = "an excluded file is not even named")]
+fn sandbox_suite_catches_a_repo_map_naming_an_excluded_file() {
+    block_on(conformance::sandbox::run(|| with_map_bug(MapBug::IgnoresExclude)));
+}
+
+#[test]
+#[should_panic(expected = "a repo map never adds or removes a file")]
+fn sandbox_suite_catches_a_repo_map_leaving_a_file() {
+    block_on(conformance::sandbox::run(|| with_map_bug(MapBug::WritesAFile)));
 }
 
 fn with_checkpoint_bug(bug: CheckpointBug) -> MemSandbox {

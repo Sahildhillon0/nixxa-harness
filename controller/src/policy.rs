@@ -84,6 +84,7 @@ fn decide(request: &ActionRequest, policy: &ProjectPolicy, root: &Path) -> (Verd
         | SandboxAction::Hover { path, .. } => {
             return ask_to_read(path, policy, root).unwrap_or((Verdict::Allow, Asking::ByMode));
         }
+        SandboxAction::RepoMap { .. } => return (Verdict::Allow, Asking::ByMode),
         _ => {}
     }
     (Verdict::Ask(format!("approval needed to {}", describe(&request.action))), Asking::ByMode)
@@ -143,6 +144,7 @@ pub(crate) fn describe(action: &Action) -> String {
             SandboxAction::Hover { path, position } => {
                 format!("ask the language server about the symbol at `{path}` {}:{}", position.line, position.column)
             }
+            SandboxAction::RepoMap { .. } => "outline the workspace's source".to_string(),
         },
         Action::Knowledge { action } => match action {
             KnowledgeAction::Call { source, tool, .. } => format!("call `{tool}` on {source}"),
@@ -327,6 +329,7 @@ mod tests {
         let references = SandboxAction::References { path: "src/a.rs".into(), position: at, include_declaration: true };
         assert_eq!(query(references), free);
         assert_eq!(query(SandboxAction::Hover { path: "src/a.rs".into(), position: at }), free);
+        assert_eq!(query(SandboxAction::RepoMap { budget: 1024, exclude: Vec::new() }), free);
 
         let (verdict, asking) = query(SandboxAction::Diagnostics { paths: vec!["src/a.rs".into(), ".env".into()] });
         assert!(matches!(verdict, Verdict::Ask(_)), "a file that usually holds secrets asks, as a read does");

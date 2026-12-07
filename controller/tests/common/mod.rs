@@ -160,6 +160,11 @@ pub struct FakeSandbox {
     hang_first_diagnostics: std::sync::atomic::AtomicBool,
     /// What each written file holds, for the language server.
     texts: Mutex<HashMap<String, String>>,
+    /// What a repo map answers; `None` offers no repo map.
+    map: Option<String>,
+    /// Files changed outside the agent's actions: the workspace version they came at, the path,
+    /// and whether the file is new.
+    touched: Mutex<Vec<(u32, String, bool)>>,
     version: Mutex<u32>,
     pub job_delay: Duration,
     tx: mpsc::UnboundedSender<SandboxEvent>,
@@ -179,6 +184,8 @@ impl FakeSandbox {
             hang_diagnostics: false,
             hang_first_diagnostics: std::sync::atomic::AtomicBool::new(false),
             texts: Mutex::default(),
+            map: None,
+            touched: Mutex::default(),
             version: Mutex::new(0),
             job_delay: Duration::ZERO,
             tx,
@@ -208,6 +215,22 @@ impl FakeSandbox {
         let sandbox = Self::with_lsp(false);
         sandbox.hang_first_diagnostics.store(true, std::sync::atomic::Ordering::SeqCst);
         sandbox
+    }
+
+    /// A sandbox that answers the repo map with `map`.
+    pub fn with_repo_map(map: &str) -> Arc<Self> {
+        let mut sandbox = Arc::try_unwrap(Self::new()).ok().unwrap();
+        sandbox.map = Some(map.into());
+        Arc::new(sandbox)
+    }
+
+    /// The workspace changes behind the agent's back (a branch switch, a generator): each path
+    /// is changed, or created with `created`.
+    pub fn touch(&self, paths: &[String], created: bool) {
+        let mut version = self.version.lock().unwrap();
+        *version += 1;
+        let mut touched = self.touched.lock().unwrap();
+        touched.extend(paths.iter().map(|path| (*version, path.clone(), created)));
     }
 
     /// What the file holds, before the agent touches it.
@@ -256,7 +279,12 @@ impl Sandbox for FakeSandbox {
             terminal: false,
             checkpoints: true,
             lsp: self.lsp,
-            actions: SandboxActionKind::ALL.into_iter().filter(|kind| self.lsp || !kind.is_lsp()).collect(),
+            actions: SandboxActionKind::ALL
+                .into_iter()
+                .filter(|kind| {
+                    (self.lsp || !kind.is_lsp()) && (self.map.is_some() || *kind != SandboxActionKind::RepoMap)
+                })
+                .collect(),
         }
     }
 
@@ -279,6 +307,10 @@ impl Sandbox for FakeSandbox {
             | SandboxAction::Definition { .. }
             | SandboxAction::References { .. }
             | SandboxAction::Hover { .. } => return Err(SandboxError::Unsupported("language servers".into())),
+            SandboxAction::RepoMap { .. } => match &self.map {
+                Some(map) => Outcome::Text { content: map.clone() },
+                None => return Err(SandboxError::Unsupported("a repo map".into())),
+            },
             SandboxAction::ReadFile { path } => match self.hash(&path) {
                 Some(hash) => Outcome::File { content: "old code".into(), hash },
                 None => Outcome::Failed { message: "no such file".into() },
@@ -368,8 +400,16 @@ impl Sandbox for FakeSandbox {
             return Ok(WorkspaceDiff::default());
         }
         let state = EntryState::File { size: 1, mode: 0o644, hash: "x".into() };
-        let change = FileChange { path: "a.rs".into(), before: Some(state.clone()), after: Some(state), diff: None };
-        Ok(WorkspaceDiff { changes: vec![change], not_covered: Vec::new() })
+        let change = |path: &str, created: bool| FileChange {
+            path: path.into(),
+            before: (!created).then(|| state.clone()),
+            after: Some(state.clone()),
+            diff: None,
+        };
+        let mut changes = vec![change("a.rs", false)];
+        let touched = self.touched.lock().unwrap();
+        changes.extend(touched.iter().filter(|(at, ..)| *at > then).map(|(_, path, created)| change(path, *created)));
+        Ok(WorkspaceDiff { changes, not_covered: Vec::new() })
     }
 
     fn subscribe(&self) -> BoxStream<'static, SandboxEvent> {

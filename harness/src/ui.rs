@@ -430,6 +430,7 @@ pub(crate) fn describe(request: &ActionRequest) -> (String, String) {
             SandboxAction::Hover { path, position } => {
                 ("hover".into(), format!("{path}:{}:{}", position.line, position.column))
             }
+            SandboxAction::RepoMap { budget, .. } => ("repo-map".into(), format!("{budget} tokens")),
         },
         Action::Knowledge { action } => match action {
             KnowledgeAction::Call { source, tool, args } => (source.to_string(), format!("{tool} {args}")),

@@ -67,6 +67,17 @@ limits and the restart cap of `LspConfig`; an unhandled file type, a server that
 installed and a project without its marker file are `Outcome::NoLanguageServer`. Positions are
 converted between the agent's and UTF-16 at the edge (`lsp/text.rs`).
 
+**The repo map (D-127 to D-129):** `RepoMap` is built by `src/repomap/` on every backend the same
+way: `collect` walks the workspace through the backend's own confined listing and reading (the
+`Tree` trait: `HostFiles` here, `DaemonFiles` in `nixxa-sandboxd`, a map of files in the fake),
+leaving out hidden names, build output, what `.gitignore` files ignore and the caller's
+excludes; `build` parses each file with tree-sitter, takes what it defines and refers to from
+the grammar's tags query, ranks by the files that refer to a name, and cuts the text to the
+budget between lines. The outlines are cached by path and content hash, per backend. Tests:
+`src/repomap/tests.rs` (every language, ranking, the cut, determinism, the walk, `.gitignore`,
+the cache), `host::tests` (a real fixture directory), and the conformance suite's repo map
+checks.
+
 **Patches (D-070):** `SandboxAction::Patch` applies search/replace edits against the file's
 SHA-256 (every `ReadFile` returns it, as `Outcome::File`). A stale hash fails with the current
 one; each search must match exactly once; all the edits apply or none do. The file is replaced

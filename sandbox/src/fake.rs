@@ -288,6 +288,13 @@ impl Sandbox for FakeSandbox {
             SandboxAction::JobOutput { job, tail_bytes } => {
                 return Ok(Observation::new(id, self.job_action(&job, Some(tail_bytes))));
             }
+            SandboxAction::RepoMap { budget, exclude } => {
+                let held = self.files.lock().unwrap().clone();
+                return Ok(Observation::new(
+                    id,
+                    crate::repomap::run(&held, budget, &exclude, &crate::repomap::Cache::default()).await,
+                ));
+            }
             SandboxAction::Diagnostics { .. }
             | SandboxAction::Definition { .. }
             | SandboxAction::References { .. }
