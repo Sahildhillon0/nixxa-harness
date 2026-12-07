@@ -28,6 +28,7 @@ mod network;
 mod plan;
 mod policy;
 mod project;
+mod repomap;
 pub mod scrub;
 mod sensitive;
 
@@ -362,6 +363,8 @@ pub struct Controller {
     watch: diagnostics::Watch,
     /// The files a patch or a write changed in this turn.
     edited: Vec<String>,
+    /// Whether the agent's repo map is current.
+    map: repomap::Freshness,
 }
 
 impl Controller {
@@ -400,6 +403,7 @@ impl Controller {
             plans: 0,
             watch: diagnostics::Watch::default(),
             edited: Vec::new(),
+            map: repomap::Freshness::default(),
         }
     }
 
@@ -1238,6 +1242,7 @@ impl Controller {
     /// system message saying so (recorded, so a resumed session reads naturally); the job notes
     /// follow at its first step.
     async fn run_turn(&mut self, opening: Opening, turn: &TurnId) {
+        self.note_map_changes().await;
         self.files_changed = false;
         self.edited.clear();
         self.plan_ran = false;
@@ -1260,6 +1265,7 @@ impl Controller {
                 self.record_message(turn, message, true).await;
             }
         }
+        self.give_map(turn).await;
         // "Undo this turn" goes back to here, and the checks compare against it.
         let cancel = self.cancel.clone();
         match cancellable(&cancel, self.checkpoint(turn, None)).await {
