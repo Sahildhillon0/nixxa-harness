@@ -526,11 +526,11 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
 
 | Action | LOCKED | ASK (default) | AUTO |
 |---|---|---|---|
-| Call a non-mutating tool (any source) | allow | ask | allow |
+| Call a non-mutating tool (any source) | allow | allow | allow |
 | Call a mutating tool | deny | ask | allow |
 | Record / write (claude-mem, vault) by the agent | deny | ask | allow |
 
-Every knowledge call asks in ASK, the user's decision (D-132): a source such as CodeGraph can quote any indexed file, including ones the project policy asks first for.
+A tool is non-mutating when its source says so (`ToolSpec::mutating`); a call to an unknown tool asks (D-132).
 | Session-end write-back (configured by the user, not proposed by the agent) | per config | per config | per config |
 
 ---
