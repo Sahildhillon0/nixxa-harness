@@ -156,6 +156,8 @@ pub struct FakeSandbox {
     lsp: bool,
     /// Diagnostics never answer (a server that hangs).
     hang_diagnostics: bool,
+    /// The first `Diagnostics` never answers (a server still starting); the rest do.
+    hang_first_diagnostics: std::sync::atomic::AtomicBool,
     /// What each written file holds, for the language server.
     texts: Mutex<HashMap<String, String>>,
     version: Mutex<u32>,
@@ -175,6 +177,7 @@ impl FakeSandbox {
             checkpoints: Mutex::default(),
             lsp: false,
             hang_diagnostics: false,
+            hang_first_diagnostics: std::sync::atomic::AtomicBool::new(false),
             texts: Mutex::default(),
             version: Mutex::new(0),
             job_delay: Duration::ZERO,
@@ -197,6 +200,14 @@ impl FakeSandbox {
         sandbox.lsp = true;
         sandbox.hang_diagnostics = hang;
         Arc::new(sandbox)
+    }
+
+    /// A sandbox whose language server is still starting: its first `Diagnostics` never
+    /// answers, the ones after it do.
+    pub fn with_lsp_hanging_first() -> Arc<Self> {
+        let sandbox = Self::with_lsp(false);
+        sandbox.hang_first_diagnostics.store(true, std::sync::atomic::Ordering::SeqCst);
+        sandbox
     }
 
     /// What the file holds, before the agent touches it.
@@ -253,7 +264,8 @@ impl Sandbox for FakeSandbox {
         self.ran.lock().unwrap().push(action.clone());
         let outcome = match action {
             SandboxAction::Diagnostics { paths } if self.lsp => {
-                if self.hang_diagnostics {
+                if self.hang_diagnostics || self.hang_first_diagnostics.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
                     std::future::pending::<()>().await;
                 }
                 let texts = self.texts.lock().unwrap();

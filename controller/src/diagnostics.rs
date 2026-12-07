@@ -7,7 +7,7 @@
 //! Nixxa never waits on a slow server for long: each question has a time limit, and an answer
 //! that doesn't come is said so once and the turn goes on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use nixxa_contracts::{
@@ -71,6 +71,10 @@ pub(crate) fn listing(diagnostics: &[Diagnostic]) -> String {
 pub(crate) struct Watch {
     before: HashMap<String, Vec<Kind>>,
     told: HashMap<String, Vec<Kind>>,
+    /// Files whose question before the first edit got no answer in time (a server still
+    /// starting). What they report can't be told from what the agent added, so no baseline is
+    /// taken after an edit and the verify loop leaves them alone.
+    unknown: HashSet<String>,
     slow: bool,
 }
 
@@ -158,13 +162,16 @@ impl Controller {
 
     /// Before the first edit of `path`: what the server already reports for it.
     pub(crate) async fn lsp_baseline(&mut self, turn: &TurnId, path: &str) {
-        if !self.lsp_available() || self.watch.knows(path) {
+        if !self.lsp_available() || self.watch.knows(path) || self.watch.unknown.contains(path) {
             return;
         }
         match self.ask_diagnostics(turn, path).await {
             Asked::Errors { errors, .. } => self.watch.set_before(path, &errors),
             Asked::Failed => self.watch.set_before(path, &[]),
-            Asked::NoServer | Asked::Slow => {}
+            Asked::Slow => {
+                self.watch.unknown.insert(path.to_string());
+            }
+            Asked::NoServer => {}
         }
     }
 
@@ -220,7 +227,9 @@ impl Controller {
                 Asked::Errors { errors, settled: done } => {
                     answered = true;
                     settled &= done;
-                    failing.extend(self.watch.added(&path, errors));
+                    if !self.watch.unknown.contains(&path) {
+                        failing.extend(self.watch.added(&path, errors));
+                    }
                 }
                 Asked::Slow => settled = false,
                 Asked::Failed | Asked::NoServer => {}

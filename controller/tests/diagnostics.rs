@@ -38,6 +38,12 @@ async fn until_green(rig: &Rig) {
         .await;
 }
 
+async fn until_checks_end(rig: &Rig) {
+    rig.sink
+        .wait("the checks to end", |events| events.iter().any(|event| matches!(event, Event::ChecksEnded { .. })))
+        .await;
+}
+
 fn context(rig: &Rig, n: usize) -> String {
     serde_json::to_string(&rig.brain.contexts.lock().unwrap()[n]).unwrap()
 }
@@ -122,6 +128,54 @@ async fn a_server_that_does_not_answer_never_holds_the_turn_up_and_is_said_so_on
     assert_eq!(last.matches("did not answer in time").count(), 1, "said once, not per edit: {last}");
     assert!(last.contains("carried on"), "{last}");
     assert!(outcomes(&rig).is_empty(), "no answer means nothing to fail on");
+}
+
+#[tokio::test]
+async fn when_the_baseline_never_came_old_errors_do_not_start_fix_turns() {
+    let sandbox = FakeSandbox::with_lsp_hanging_first();
+    sandbox.set_text("a.rs", "ERROR before\n");
+    let rig = Rig::start(Setup {
+        sandbox,
+        steps: vec![vec![act("w1", write("a.rs", "ERROR before\nfine\n"))]],
+        configure: Box::new(|config| config.diagnostics_wait = Duration::from_millis(50)),
+        ..Setup::default()
+    })
+    .await;
+    rig.say("add a line").await;
+    until_checks_end(&rig).await;
+
+    assert_eq!(
+        outcomes(&rig),
+        [ChecksOutcome::Green],
+        "an error the file may well have had before is not the agent's to fix"
+    );
+}
+
+#[tokio::test]
+async fn a_baseline_that_never_came_is_not_taken_after_an_edit() {
+    let rig = Rig::start(Setup {
+        sandbox: FakeSandbox::with_lsp_hanging_first(),
+        steps: vec![
+            vec![act("w1", write("a.rs", "ERROR added\n"))],
+            vec![act("w2", write("a.rs", "fine\n"))],
+            vec![act("w3", write("a.rs", "ERROR added\n"))],
+        ],
+        configure: Box::new(|config| config.diagnostics_wait = Duration::from_millis(50)),
+        ..Setup::default()
+    })
+    .await;
+    rig.say("add an error, fix it, add it again").await;
+    until_checks_end(&rig).await;
+
+    let told = "reports new errors after your edit of `a.rs`";
+    assert_eq!(context(&rig, 1).matches(told).count(), 1, "told at the first edit");
+    assert!(context(&rig, 1).contains("may have been there already"), "with the caveat");
+    assert_eq!(context(&rig, 2).matches(told).count(), 1, "the clean edit adds nothing");
+    assert_eq!(
+        context(&rig, 3).matches(told).count(),
+        2,
+        "an error that came back is told again: a baseline taken after the first edit would hide it"
+    );
 }
 
 #[tokio::test]
