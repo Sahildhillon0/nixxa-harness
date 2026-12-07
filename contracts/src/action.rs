@@ -184,6 +184,10 @@ pub enum SandboxActionKind {
     RepoMap,
 }
 
+/// The budget of a repo map nobody sized, in tokens: what the agent gets when it asks without one,
+/// and what a session starts with.
+pub const REPO_MAP_BUDGET: u32 = 1_024;
+
 impl SandboxActionKind {
     /// The language-server kinds, which a backend lists together or not at all
     /// ([`SandboxCapabilities::lsp`](crate::SandboxCapabilities::lsp)).

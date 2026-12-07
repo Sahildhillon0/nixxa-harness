@@ -371,7 +371,8 @@ removes what was created since; an older checkpoint restores after a newer one; 
   `exclude` is workspace-relative globs left out however they rank (the controller fills it from
   the policy's ask-first paths). A budget of 0 is `Failed`; Rust files are always outlined; the
   same workspace and arguments give the same map. The suite checks all of that, and that a map
-  changes nothing, with three buggy fakes it catches.
+  changes nothing, with three buggy fakes it catches. `REPO_MAP_BUDGET` (1024 tokens) is the
+  budget of a map nobody sized: the agent's `repo_map` tool without one, and a session's start.
 
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
