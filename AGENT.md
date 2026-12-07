@@ -22,9 +22,12 @@ knowledge MCP client and CodeGraph; D, Context7.
   (D-121); queries free in every mode, asking where a read would (D-122); an edit's new errors
   told once and joining the verify loop (D-123); the four tools (D-124); when diagnostics
   count as settled (D-125); diagnostics filed by path (D-126).
-- PR B, the repo map (in review): tree-sitter grammars and their cost (D-127); ranking and the
+- PR B, the repo map (merged, PR #42): tree-sitter grammars and their cost (D-127); ranking and the
   budget (D-128); which files, and a cache by content (D-129); a message in the conversation,
   refreshed after a large change (D-130).
+- PR C, the MCP client and CodeGraph (in review): a source only for an indexed workspace, indexed by
+  the user's `/index` (D-131); asked like any knowledge call, answers capped (D-132); the private
+  MCP client (D-133); knowledge sets used as one (D-134).
 
 **Stage 9 — Accounts, providers and local-model profiles: done (PR #40 merged).** Four PRs, each
 merged before the next: A, the accounts core (many accounts per provider, the encrypted-file fallback,

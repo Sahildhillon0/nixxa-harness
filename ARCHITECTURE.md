@@ -508,11 +508,12 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
   paths including dynamic dispatch.
 - **When:** only if the workspace already has a `.codegraph/` index. **Creating an index is the
   user's decision**; Nixxa offers a command for it but never indexes on its own.
-- **Reached via:** CodeGraph's MCP server (falling back to its CLI), run on the host, read-only
-  against the workspace directory.
-- **Discovery (all OSs):** executable on `PATH` or a path in config; the health check runs it
-  once and reports a clear error if it fails (e.g. a version-manager shim pointing at a runtime
-  that does not provide it).
+- **Reached via:** CodeGraph's MCP server (`codegraph serve --mcp`, over stdio), run on the host in
+  the workspace directory (D-133); the user's `/index` runs its CLI to build or refresh the index
+  (D-131).
+- **Discovery (all OSs):** executable on `PATH`; the server starts at the first use and a clear error
+  (with the server's own stderr) is the source's status if it fails (e.g. a version-manager shim
+  pointing at a runtime that does not provide it).
 
 ### Context7 — library documentation
 - **What:** current, version-specific documentation and examples for libraries and frameworks.
@@ -528,6 +529,8 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
 | Call a non-mutating tool (any source) | allow | allow | allow |
 | Call a mutating tool | deny | ask | allow |
 | Record / write (claude-mem, vault) by the agent | deny | ask | allow |
+
+Until per-source rules exist, every knowledge call asks in ASK (D-132): the first row is the target, not yet in force.
 | Session-end write-back (configured by the user, not proposed by the agent) | per config | per config | per config |
 
 ---
