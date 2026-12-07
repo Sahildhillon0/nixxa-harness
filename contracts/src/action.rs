@@ -124,7 +124,8 @@ pub enum SandboxAction {
         /// refused.
         budget: u32,
         /// Workspace-relative globs of files the outline leaves out, however they rank: the
-        /// ones the project policy asks about before they are read.
+        /// ones the project policy asks about before they are read, and the files that usually
+        /// hold secrets.
         #[serde(default)]
         exclude: Vec<String>,
     },
