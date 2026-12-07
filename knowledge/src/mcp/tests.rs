@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +14,10 @@ use tokio::net::TcpListener;
 use super::{Client, Http, McpError, McpTool, Spawn, Stdio, ToolResult};
 
 const QUICK: Duration = Duration::from_millis(300);
-const CHILD_ENV: &str = "NIXXA_MCP_TEST_CHILD";
+pub(crate) const CHILD_ENV: &str = "NIXXA_MCP_TEST_CHILD";
 
 /// What a scripted server does with a request.
-enum Reply {
+pub(crate) enum Reply {
     Result(Value),
     Error(i64, &'static str),
     Silent,
@@ -94,7 +95,6 @@ fn scripted(banner: bool, timeout: Duration) -> Stdio {
 #[tokio::test]
 async fn a_client_shakes_hands_lists_every_page_of_tools_and_calls_one() {
     let client = Client::connect(scripted(false, QUICK)).await.unwrap();
-    assert_eq!(client.instructions(), Some("ask it who calls what"));
     let tools = client.tools().await.unwrap();
     assert_eq!(
         tools,
@@ -162,13 +162,9 @@ async fn a_request_of_the_servers_own_is_answered_so_it_never_waits_on_the_clien
     assert_eq!(roots["error"]["code"], -32601);
 }
 
-/// Runs as the server of [`a_child_process_is_a_server_and_its_stderr_says_why_it_stopped`]: the
-/// test binary started again, which only does anything when it is told to.
-#[test]
-fn child_server() {
-    if std::env::var_os(CHILD_ENV).is_none() {
-        return;
-    }
+/// Serves this process's stdin and stdout until stdin closes, answering each request as `reply`
+/// says: what a scripted server that runs as a child process does.
+pub(crate) fn serve_blocking(reply: impl Fn(&str, &Value) -> Option<Reply>) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -176,35 +172,53 @@ fn child_server() {
         let (Some(id), Some(method)) = (message.get("id"), message.get("method").and_then(Value::as_str)) else {
             continue;
         };
-        if message["params"]["name"] == "crash" {
-            eprintln!("the child fell over");
-            std::process::exit(3);
-        }
-        let result = standard(method, &message["params"]).map_or_else(
-            || json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "method not found" } }),
-            |reply| match reply {
-                Reply::Result(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-            },
-        );
-        writeln!(stdout, "\n{result}").unwrap();
+        let out = match reply(method, &message["params"]) {
+            Some(Reply::Result(result)) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Some(Reply::Error(code, text)) => {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": text } })
+            }
+            Some(Reply::Silent) => continue,
+            Some(Reply::Hangup) => return,
+            None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "method not found" } }),
+        };
+        writeln!(stdout, "\n{out}").unwrap();
         stdout.flush().unwrap();
     }
 }
 
-#[tokio::test]
-async fn a_child_process_is_a_server_and_its_stderr_says_why_it_stopped() {
+/// How to start this test binary again as a server that runs the test `test` (which only does
+/// anything when [`CHILD_ENV`] is set).
+pub(crate) fn child_spec(test: &str, cwd: PathBuf) -> Spawn {
     let mut env: Vec<(String, String)> = ["PATH", "SYSTEMROOT", "TMPDIR", "TEMP"]
         .iter()
         .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
         .collect();
     env.push((CHILD_ENV.into(), "1".into()));
-    let spec = Spawn {
+    Spawn {
         program: std::env::current_exe().unwrap(),
-        args: ["--exact", "mcp::tests::child_server", "--nocapture", "--test-threads=1"].map(String::from).to_vec(),
-        cwd: std::env::temp_dir(),
+        args: ["--exact", test, "--nocapture", "--test-threads=1"].map(String::from).to_vec(),
+        cwd,
         env,
-    };
+    }
+}
+
+#[test]
+fn child_server() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    serve_blocking(|method, params| {
+        if params["name"] == "crash" {
+            eprintln!("the child fell over");
+            std::process::exit(3);
+        }
+        standard(method, params)
+    });
+}
+
+#[tokio::test]
+async fn a_child_process_is_a_server_and_its_stderr_says_why_it_stopped() {
+    let spec = child_spec("mcp::tests::child_server", std::env::temp_dir());
     let client = Client::connect(Stdio::spawn(&spec, Duration::from_secs(20)).unwrap()).await.unwrap();
     assert_eq!(client.tools().await.unwrap().len(), 2);
     let crashed = client.call("crash", json!({})).await.unwrap_err();

@@ -33,7 +33,7 @@ pub(crate) struct Spawn {
 }
 
 impl Spawn {
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         #[cfg(windows)]
         let mut command = if matches!(self.program.extension().and_then(|e| e.to_str()), Some("cmd" | "bat")) {
             let mut shell = Command::new("cmd");

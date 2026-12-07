@@ -4,6 +4,8 @@
 //! reaches the servers that sources are built on; CodeGraph is the first (Stage 10), claude-mem
 //! and Obsidian follow in Stage 11.
 
+mod codegraph;
 pub mod fake;
-#[allow(dead_code, unused_imports)]
 mod mcp;
+
+pub use codegraph::CodeGraph;

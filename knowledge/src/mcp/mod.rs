@@ -2,16 +2,18 @@
 //! HTTP, enough for a source to list a server's tools and call them. Nothing outside this crate
 //! sees the protocol; a source turns what it gets into the contract's terms.
 
+#[allow(dead_code)]
 mod http;
 mod stdio;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
+#[allow(unused_imports)]
 pub(crate) use http::Http;
 pub(crate) use stdio::{Spawn, Stdio};
 
@@ -82,7 +84,6 @@ pub(crate) struct ToolResult {
 /// A connection to one server, past its handshake.
 pub(crate) struct Client {
     transport: Box<dyn Transport>,
-    instructions: Option<String>,
 }
 
 impl Client {
@@ -98,13 +99,7 @@ impl Client {
             return Err(McpError::Protocol("`initialize` did not answer with an object".into()));
         }
         transport.notify("notifications/initialized", json!({})).await?;
-        let instructions = answer.get("instructions").and_then(Value::as_str).map(str::to_string);
-        Ok(Self { transport: Box::new(transport), instructions })
-    }
-
-    /// What the server says about using it, if it says anything.
-    pub(crate) fn instructions(&self) -> Option<&str> {
-        self.instructions.as_deref()
+        Ok(Self { transport: Box::new(transport) })
     }
 
     /// Every tool the server lists.
