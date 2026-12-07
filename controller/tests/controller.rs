@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nixxa_contracts::{
-    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalPort, Brain, BrainError, BrainEvent, BrainInfo,
-    BrainStream, Content, Context, Event, EventSink, Intent, Knowledge, KnowledgeAction, KnowledgeEntry,
-    KnowledgeError, Message, NetRequest, NetResult, NetworkAccess, NetworkPolicy, NewSession, Observation, Outcome,
-    Primer, PrimerSection, ProviderId, Role, Sandbox, SandboxAction, SandboxActionKind, SandboxCapabilities,
-    SandboxError, SearchHit, SessionId, SessionInfo, SessionRecord, SourceId, SourceInfo, SourceStatus, Store,
-    StoreError, Timestamp, ToolSpec, TurnId, Usage, Verdict, WorkspaceInfo,
+    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalMode, ApprovalPort, Brain, BrainError,
+    BrainEvent, BrainInfo, BrainStream, Content, Context, Event, EventSink, Intent, Knowledge, KnowledgeAction,
+    KnowledgeEntry, KnowledgeError, Message, NetRequest, NetResult, NetworkAccess, NetworkPolicy, NewSession,
+    Observation, Outcome, Primer, PrimerSection, ProviderId, Role, Sandbox, SandboxAction, SandboxActionKind,
+    SandboxCapabilities, SandboxError, SearchHit, SessionId, SessionInfo, SessionRecord, SourceId, SourceInfo,
+    SourceStatus, Store, StoreError, Timestamp, ToolSpec, TurnId, Usage, Verdict, WorkspaceInfo,
 };
 use nixxa_controller::scrub::Scrubber;
 use nixxa_controller::{Command, Controller, ControllerConfig, DEFAULT_MAX_STEPS};
@@ -595,6 +595,19 @@ fn search_request(id: &str) -> ActionRequest {
     }
 }
 
+fn record_request(id: &str) -> ActionRequest {
+    ActionRequest {
+        id: ActionId::new(id),
+        action: Action::Knowledge {
+            action: KnowledgeAction::Record {
+                source: SourceId::new("notes"),
+                entry: KnowledgeEntry { title: "a note".into(), body: "worth keeping".into(), tags: Vec::new() },
+            },
+        },
+        reason: Some("keep it".into()),
+    }
+}
+
 fn exec_observation(id: &str, stdout: &str) -> Observation {
     Observation::new(
         ActionId::new(id),
@@ -770,6 +783,41 @@ async fn knowledge_actions_route_to_knowledge() {
         })
         .collect();
     assert_eq!(asked, [&ActionId::new("x-1")], "the read-only knowledge call asks nothing; the command asks");
+}
+
+#[tokio::test]
+async fn a_knowledge_write_needs_no_approval() {
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(Intent::Act { request: record_request("w-1") })]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let approvals = ScriptedApprovals::answering(vec![Verdict::Deny("no".into())]);
+    let rig = Rig::start(brain, approvals.clone(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let events = rig.turn("note it").await;
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ActionFinished { observation, .. }
+            if *observation == Observation::new(ActionId::new("w-1"), Outcome::Recorded { location: None })
+    )));
+    assert!(approvals.asked.lock().unwrap().is_empty(), "nothing asked");
+}
+
+#[tokio::test]
+async fn plan_mode_still_refuses_a_knowledge_write() {
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(Intent::Act { request: record_request("w-1") })]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    rig.tx.send(Command::Mode(ApprovalMode::Plan)).await.unwrap();
+    let events = rig.turn("note it").await;
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ActionFinished { observation, .. }
+            if matches!(&observation.outcome, Outcome::Denied { reason } if reason.contains("refused while planning"))
+    )));
 }
 
 #[tokio::test]

@@ -640,9 +640,7 @@ impl Controller {
         };
         for step in &approved.steps {
             let request = plan::request(&ids, step);
-            if let (Verdict::Deny(why), _) =
-                policy::gate(&request, &self.config.policy, &self.config.workspace.root, &[])
-            {
+            if let (Verdict::Deny(why), _) = policy::gate(&request, &self.config.policy, &self.config.workspace.root) {
                 return self.plan_refused(turn, format!("step `{}` as approved is refused: {why}", step.id()));
             }
         }
@@ -702,9 +700,7 @@ impl Controller {
         let mut reasons = plan::shape(plan, self.max_steps());
         for step in &plan.steps {
             let request = plan::request(ids, step);
-            if let (Verdict::Deny(why), _) =
-                policy::gate(&request, &self.config.policy, &self.config.workspace.root, &[])
-            {
+            if let (Verdict::Deny(why), _) = policy::gate(&request, &self.config.policy, &self.config.workspace.root) {
                 reasons.push(format!("step `{}`: {why}", step.id()));
                 continue;
             }
@@ -844,7 +840,7 @@ impl Controller {
                 action: Action::Sandbox { action: action.clone() },
                 reason: Some("one of the project's checks".into()),
             };
-            let refused = match policy::gate(&request, &self.config.policy, &self.config.workspace.root, &[]) {
+            let refused = match policy::gate(&request, &self.config.policy, &self.config.workspace.root) {
                 (Verdict::Deny(why), _) => Some(why),
                 (Verdict::Ask(reason), Asking::Always) => {
                     self.emit(Event::ApprovalNeeded {
@@ -1480,9 +1476,7 @@ impl Controller {
     /// [`Self::act`], and the action's outcome. `approved`: a step of a plan the user approved
     /// as a whole (D-084), so nothing asks; the gate's refusals still stand.
     async fn run_action(&mut self, turn: &TurnId, request: ActionRequest, approved: bool) -> (Flow, Outcome) {
-        let tools =
-            if matches!(request.action, Action::Knowledge { .. }) { self.knowledge.tools().await } else { Vec::new() };
-        let (verdict, asking) = policy::gate(&request, &self.config.policy, &self.config.workspace.root, &tools);
+        let (verdict, asking) = policy::gate(&request, &self.config.policy, &self.config.workspace.root);
         let (verdict, asking) = if approved {
             match verdict {
                 Verdict::Ask(_) => (Verdict::Allow, asking),
@@ -1584,10 +1578,12 @@ impl Controller {
     /// planning, reading needs no approval and anything else is refused, to be put in a plan; once
     /// a plan has run in this turn, anything else asks, even in Auto.
     async fn mode_rule(&self, request: &ActionRequest, verdict: Verdict, asking: Asking) -> (Verdict, Asking) {
-        if matches!(verdict, Verdict::Deny(_) | Verdict::Allow) {
+        let planning = self.mode() == ApprovalMode::Plan;
+        // An allowed action is let through unless it is Plan mode and it writes (a knowledge write
+        // is free in the other modes, D-132).
+        if matches!(verdict, Verdict::Deny(_)) || (matches!(verdict, Verdict::Allow) && !planning) {
             return (verdict, asking);
         }
-        let planning = self.mode() == ApprovalMode::Plan;
         let reads = planning && plan::reads_only(&request.action, &self.knowledge.tools().await);
         match verdict {
             // A read the policy asks about (D-076, `ask_read`) still asks.

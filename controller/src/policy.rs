@@ -2,31 +2,21 @@
 //! ask the human before every action. Stage 7: reading a file that usually holds secrets asks
 //! even in Auto (D-076), and the project policy (#5, D-080) refuses writes to protected paths
 //! and refused commands, and asks, even in Auto, for its `ask_read` paths and `ask_commands`;
-//! while a policy file can't be read, every action asks. A call to a knowledge tool that its
-//! source says changes nothing (D-132) and the repo map are the exceptions: they read, so they
-//! are free in every mode.
+//! while a policy file can't be read, every action asks. Knowledge actions, reads and writes
+//! alike (D-132), and the repo map are the exceptions: they never ask. Plan mode still refuses
+//! what writes: that is the controller's mode rule, not this gate.
 
 use std::path::Path;
 
-use nixxa_contracts::{
-    Action, ActionRequest, Asking, KnowledgeAction, ProjectPolicy, SandboxAction, ToolSpec, Verdict,
-};
+use nixxa_contracts::{Action, ActionRequest, Asking, KnowledgeAction, ProjectPolicy, SandboxAction, Verdict};
 
-use crate::plan;
 use crate::project::{self, workspace_path};
 use crate::sensitive;
 
 /// Decides what happens to a proposed action before it runs, and whether Auto may answer.
-/// `root` is the workspace on the host, for paths the agent writes in full; `tools` are the
-/// knowledge tools on offer, which say whether a knowledge call reads only (`&[]` for an action
-/// that is not one).
-pub(crate) fn gate(
-    request: &ActionRequest,
-    policy: &ProjectPolicy,
-    root: &Path,
-    tools: &[ToolSpec],
-) -> (Verdict, Asking) {
-    let (verdict, asking) = decide(request, policy, root, tools);
+/// `root` is the workspace on the host, for paths the agent writes in full.
+pub(crate) fn gate(request: &ActionRequest, policy: &ProjectPolicy, root: &Path) -> (Verdict, Asking) {
+    let (verdict, asking) = decide(request, policy, root);
     match verdict {
         Verdict::Ask(reason) if policy.is_broken() => (
             Verdict::Ask(format!(
@@ -38,18 +28,13 @@ pub(crate) fn gate(
     }
 }
 
-fn decide(request: &ActionRequest, policy: &ProjectPolicy, root: &Path, tools: &[ToolSpec]) -> (Verdict, Asking) {
-    // Nothing to run: refused with the reason, which goes back to the model as the call's result.
-    if let Action::Unavailable { why, .. } = &request.action {
-        return (Verdict::Deny(why.clone()), Asking::ByMode);
-    }
-    let Action::Sandbox { action } = &request.action else {
-        let reads = matches!(request.action, Action::Knowledge { action: KnowledgeAction::Call { .. } })
-            && plan::reads_only(&request.action, tools);
-        if reads {
-            return (Verdict::Allow, Asking::ByMode);
-        }
-        return (Verdict::Ask(format!("approval needed to {}", describe(&request.action))), Asking::ByMode);
+fn decide(request: &ActionRequest, policy: &ProjectPolicy, root: &Path) -> (Verdict, Asking) {
+    let action = match &request.action {
+        // Nothing to run: refused with the reason, which goes back to the model as the call's result.
+        Action::Unavailable { why, .. } => return (Verdict::Deny(why.clone()), Asking::ByMode),
+        // The user's own sources, chosen to need no approval (D-132).
+        Action::Knowledge { .. } => return (Verdict::Allow, Asking::ByMode),
+        Action::Sandbox { action } => action,
     };
     match action {
         SandboxAction::WriteFile { path, .. } | SandboxAction::Patch { path, .. } => {
@@ -230,18 +215,18 @@ mod tests {
             "migrations",
         ] {
             for request in [write(path), patch(path)] {
-                let (verdict, _) = gate(&request, &policy, root(), &[]);
+                let (verdict, _) = gate(&request, &policy, root());
                 assert!(
                     matches!(&verdict, Verdict::Deny(why) if why.contains("`migrations/**` (AGENTS.md:12)")),
                     "{path}: {verdict:?}"
                 );
             }
         }
-        assert!(matches!(gate(&write("src/main.rs"), &policy, root(), &[]).0, Verdict::Ask(_)));
-        assert!(matches!(gate(&write("migrations2/x"), &policy, root(), &[]).0, Verdict::Ask(_)));
+        assert!(matches!(gate(&write("src/main.rs"), &policy, root()).0, Verdict::Ask(_)));
+        assert!(matches!(gate(&write("migrations2/x"), &policy, root()).0, Verdict::Ask(_)));
         // Reading a protected path is fine.
         let read = sandbox(SandboxAction::ReadFile { path: "migrations/001.sql".into() });
-        assert_eq!(gate(&read, &policy, root(), &[]).1, Asking::ByMode);
+        assert_eq!(gate(&read, &policy, root()).1, Asking::ByMode);
     }
 
     #[test]
@@ -252,13 +237,13 @@ mod tests {
             ask_read: vec![rule("data/**")],
             ..ProjectPolicy::default()
         };
-        assert!(matches!(gate(&exec("cargo test && git push"), &policy, root(), &[]), (Verdict::Deny(_), _)));
-        let (verdict, asking) = gate(&exec("npm publish --dry-run"), &policy, root(), &[]);
+        assert!(matches!(gate(&exec("cargo test && git push"), &policy, root()), (Verdict::Deny(_), _)));
+        let (verdict, asking) = gate(&exec("npm publish --dry-run"), &policy, root());
         assert_eq!(asking, Asking::Always);
         assert!(matches!(&verdict, Verdict::Ask(why) if why.contains("`npm publish` (AGENTS.md:12)")), "{verdict:?}");
         let read = sandbox(SandboxAction::ReadFile { path: "./data/users.csv".into() });
-        assert_eq!(gate(&read, &policy, root(), &[]).1, Asking::Always);
-        assert_eq!(gate(&exec("ls"), &policy, root(), &[]).1, Asking::ByMode);
+        assert_eq!(gate(&read, &policy, root()).1, Asking::Always);
+        assert_eq!(gate(&exec("ls"), &policy, root()).1, Asking::ByMode);
     }
 
     #[test]
@@ -270,7 +255,7 @@ mod tests {
             }],
             ..ProjectPolicy::default()
         };
-        let (verdict, asking) = gate(&exec("ls"), &policy, root(), &[]);
+        let (verdict, asking) = gate(&exec("ls"), &policy, root());
         assert_eq!(asking, Asking::Always);
         assert!(matches!(&verdict, Verdict::Ask(why) if why.contains("can't be read")), "{verdict:?}");
     }
@@ -290,71 +275,46 @@ mod tests {
             Action::Sandbox { action: SandboxAction::ReadFile { path: "a".into() } },
             Action::Sandbox { action: SandboxAction::WriteFile { path: "a".into(), content: String::new() } },
             Action::Sandbox { action: SandboxAction::ListDir { path: ".".into() } },
-            Action::Knowledge {
-                action: KnowledgeAction::Call {
-                    source: SourceId::new("notes"),
-                    tool: "search".into(),
-                    args: serde_json::Value::Null,
-                },
-            },
-            Action::Knowledge {
-                action: KnowledgeAction::Record {
-                    source: SourceId::new("notes"),
-                    entry: KnowledgeEntry { title: "t".into(), body: String::new(), tags: Vec::new() },
-                },
-            },
         ];
         for action in actions {
-            assert!(matches!(gate(&request(action), &none(), root(), &[]), (Verdict::Ask(_), Asking::ByMode)));
+            assert!(matches!(gate(&request(action), &none(), root()), (Verdict::Ask(_), Asking::ByMode)));
         }
     }
 
-    fn tool(mutating: bool) -> Vec<ToolSpec> {
-        vec![ToolSpec {
-            source: SourceId::new("notes"),
-            name: "search".into(),
-            description: "Search.".into(),
-            input_schema: serde_json::json!({ "type": "object" }),
-            mutating,
-        }]
-    }
-
-    fn search() -> ActionRequest {
-        request(Action::Knowledge {
+    #[test]
+    fn a_knowledge_call_or_record_never_asks() {
+        let call = Action::Knowledge {
             action: KnowledgeAction::Call {
                 source: SourceId::new("notes"),
                 tool: "search".into(),
                 args: serde_json::Value::Null,
             },
-        })
-    }
-
-    #[test]
-    fn a_call_to_a_knowledge_tool_that_changes_nothing_is_free() {
-        assert!(matches!(gate(&search(), &none(), root(), &tool(false)), (Verdict::Allow, Asking::ByMode)));
-    }
-
-    #[test]
-    fn a_knowledge_tool_that_changes_things_or_is_unknown_asks() {
-        for tools in [tool(true), Vec::new()] {
-            assert!(matches!(gate(&search(), &none(), root(), &tools), (Verdict::Ask(_), Asking::ByMode)));
+        };
+        let record = Action::Knowledge {
+            action: KnowledgeAction::Record {
+                source: SourceId::new("notes"),
+                entry: KnowledgeEntry { title: "t".into(), body: String::new(), tags: Vec::new() },
+            },
+        };
+        for action in [call, record] {
+            assert!(matches!(gate(&request(action), &none(), root()), (Verdict::Allow, Asking::ByMode)));
         }
     }
 
     #[test]
     fn reading_a_file_that_holds_secrets_asks_even_in_auto() {
         let read = |path: &str| request(Action::Sandbox { action: SandboxAction::ReadFile { path: path.into() } });
-        let (verdict, asking) = gate(&read("app/.env"), &none(), root(), &[]);
+        let (verdict, asking) = gate(&read("app/.env"), &none(), root());
         assert_eq!(asking, Asking::Always);
         assert!(
             matches!(&verdict, Verdict::Ask(why) if why.contains("`.env`") && why.contains("even in Auto")),
             "{verdict:?}"
         );
-        assert_eq!(gate(&read("src/main.rs"), &none(), root(), &[]).1, Asking::ByMode);
+        assert_eq!(gate(&read("src/main.rs"), &none(), root()).1, Asking::ByMode);
         // Writing one is an ordinary write: nothing leaves.
         let write =
             Action::Sandbox { action: SandboxAction::WriteFile { path: ".env".into(), content: String::new() } };
-        assert_eq!(gate(&request(write), &none(), root(), &[]).1, Asking::ByMode);
+        assert_eq!(gate(&request(write), &none(), root()).1, Asking::ByMode);
     }
 
     #[test]
@@ -363,7 +323,7 @@ mod tests {
             action: SandboxAction::Exec { command: "ls".into(), cwd: None, timeout_ms: None, background: false },
         };
         assert_eq!(
-            gate(&request(exec), &none(), root(), &[]).0,
+            gate(&request(exec), &none(), root()).0,
             Verdict::Ask("approval needed to run `ls` in the sandbox".into())
         );
     }
@@ -371,7 +331,7 @@ mod tests {
     #[test]
     fn language_server_queries_are_free_but_ask_where_a_read_would() {
         let at = nixxa_contracts::Position { line: 1, column: 1 };
-        let query = |action| gate(&sandbox(action), &none(), root(), &[]);
+        let query = |action| gate(&sandbox(action), &none(), root());
         let free = (Verdict::Allow, Asking::ByMode);
         assert_eq!(query(SandboxAction::Diagnostics { paths: vec!["src/a.rs".into()] }), free);
         assert_eq!(query(SandboxAction::Definition { path: "src/a.rs".into(), position: at }), free);
