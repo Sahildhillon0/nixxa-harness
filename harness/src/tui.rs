@@ -9,11 +9,13 @@ use crossterm::event::{
 };
 use futures::StreamExt;
 use nixxa_contracts::Credentials;
+use nixxa_contracts::Knowledge;
 use nixxa_contracts::{
     AccountRef, Brain, OpenTerminal, Sandbox, SessionId, Store, TerminalEvent, TerminalSize, WorkspaceInfo,
 };
 use nixxa_controller::Command;
 use nixxa_controller::scrub::Scrubber;
+use nixxa_knowledge::Context7;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -22,7 +24,7 @@ use crate::place::Place;
 use crate::ports::{UiEvent, UiLink};
 use crate::settings::Settings;
 use crate::setup::Setup;
-use crate::wiring::{self, Models};
+use crate::wiring::{self, Models, Services};
 use crate::workplace::{self, Workplace};
 use crate::{browser, logging, paths, policy, ui};
 use nixxa_accounts::StorageStatus;
@@ -81,7 +83,7 @@ async fn settle(
     match workplace {
         Some(place) => {
             let resume = continue_target(continue_latest, &**fixed.store, fixed.workspace, app).await;
-            if let Some(scrubber) = session_scrubber(Some(found), app).await {
+            if let Some(services) = session_services(Some(found), app).await {
                 *session = Some(start_session(
                     start,
                     fixed.workspace.clone(),
@@ -89,7 +91,7 @@ async fn settle(
                     fixed.store.clone(),
                     fixed.link,
                     resume,
-                    scrubber,
+                    services,
                 ));
             }
         }
@@ -231,10 +233,10 @@ fn start_session(
     store: Arc<dyn Store>,
     ui: &UiLink,
     resume: Option<SessionId>,
-    scrubber: Arc<Scrubber>,
+    services: Services,
 ) -> Session {
     let (commands, rx) = mpsc::channel(32);
-    let mut controller = wiring::controller(brain.clone(), account.clone(), workspace, workplace, store, ui, scrubber);
+    let mut controller = wiring::controller(brain.clone(), account.clone(), workspace, workplace, store, ui, services);
     let ui_tx = ui.tx.clone();
     let task = tokio::spawn(async move {
         let started = match &resume {
@@ -252,10 +254,10 @@ fn start_session(
     Session { commands, task, brain, account }
 }
 
-/// A new session's scrubber (D-074), knowing every secret Nixxa holds (D-075), shared with the
+/// A new session's scrubber (D-074) and library documentation (D-135), knowing every secret Nixxa holds (D-075), shared with the
 /// app to show what a message will have replaced. Without one no session starts: nothing would
 /// stand between a key and the provider.
-async fn session_scrubber(models: Option<&Models>, app: &mut App) -> Option<Arc<Scrubber>> {
+async fn session_services(models: Option<&Models>, app: &mut App) -> Option<Services> {
     let scrubber = match Scrubber::new() {
         Ok(scrubber) => Arc::new(scrubber),
         Err(err) => {
@@ -272,7 +274,17 @@ async fn session_scrubber(models: Option<&Models>, app: &mut App) -> Option<Arc<
     }
     app.scrubber = Some(scrubber.clone());
     app.send_anyway.clear();
-    Some(scrubber)
+    let docs = match models {
+        Some(models) => match models.docs_key().await {
+            Ok(key) => Some(Arc::new(Context7::remote(key)) as Arc<dyn Knowledge>),
+            Err(err) => {
+                app.note(format!("Library documentation is off this session: the Context7 key can't be read ({err})."));
+                None
+            }
+        },
+        None => None,
+    };
+    Some(Services { scrubber, docs })
 }
 
 /// Gives `scrubber` the fingerprints of every secret Nixxa holds now. With `--fake` it holds
@@ -630,8 +642,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                                     None => match &workplace {
                                         Some(place) => {
                                             let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                            if let Some(scrubber) = session_scrubber(models.as_deref(), &mut app).await {
-                                                session = Some(start_session((brain, account), workspace.clone(), place, store.clone(), &link, resume, scrubber));
+                                            if let Some(services) = session_services(models.as_deref(), &mut app).await {
+                                                session = Some(start_session((brain, account), workspace.clone(), place, store.clone(), &link, resume, services));
                                             }
                                         }
                                         None => waiting = Some((brain, account)),
@@ -855,7 +867,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             }
                             if let Some((brain, account)) = waiting.take() {
                                 let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                if let Some(scrubber) = session_scrubber(models.as_deref(), &mut app).await {
+                                if let Some(services) = session_services(models.as_deref(), &mut app).await {
                                     session = Some(start_session(
                                         (brain, account),
                                         workspace.clone(),
@@ -863,7 +875,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                                         store.clone(),
                                         &link,
                                         resume,
-                                        scrubber,
+                                        services,
                                     ));
                                 }
                             }
@@ -999,7 +1011,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             continue_latest = false;
                             app.start_over();
                             app.note(place_note(place, &workspace));
-                            if let Some(scrubber) = session_scrubber(models.as_deref(), &mut app).await {
+                            if let Some(services) = session_services(models.as_deref(), &mut app).await {
                                 session = Some(start_session(
                                     (brain, account),
                                     workspace.clone(),
@@ -1007,7 +1019,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                                     store.clone(),
                                     &link,
                                     Some(id),
-                                    scrubber,
+                                    services,
                                 ));
                             }
                         }
@@ -1270,7 +1282,7 @@ mod tests {
         let place = crate::cloud::CloudPlace::Vertex { project: "p".into(), location: "global".into() };
         found.save_cloud("prod", place, "gemini-3.8-flash").await.unwrap();
         let mut app = App::new(false);
-        let scrubber = session_scrubber(Some(&found), &mut app).await.expect("a scrubber");
+        let scrubber = session_services(Some(&found), &mut app).await.expect("a scrubber").scrubber;
         let output = format!("ran it: {TOKEN}");
         assert!(scrubber.scrub(&output).text.contains(TOKEN), "no cloud session yet: nothing to know");
 

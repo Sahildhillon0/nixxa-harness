@@ -16,8 +16,8 @@ use nixxa_brain::{
     AnthropicBrain, AnthropicConfig, ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig, Profile, ServerContext,
 };
 use nixxa_contracts::{
-    AccountInfo, AccountRef, AccountUsage, Brain, BrainError, Credential, Credentials, CredentialsError, ProviderId,
-    Revocation, Secret, SessionId, Store, StoreError, WorkspaceInfo,
+    AccountInfo, AccountRef, AccountUsage, Brain, BrainError, Credential, Credentials, CredentialsError, Knowledge,
+    ProviderId, Revocation, Secret, SessionId, Store, StoreError, WorkspaceInfo,
 };
 use nixxa_controller::scrub::Scrubber;
 use nixxa_controller::{Controller, ControllerConfig, StillConfirmed};
@@ -94,18 +94,23 @@ pub(crate) fn controller(
     workplace: &Workplace,
     store: Arc<dyn Store>,
     ui: &UiLink,
-    scrubber: Arc<Scrubber>,
+    services: Services,
 ) -> Controller {
     Controller::new(
         brain,
         workplace.sandbox.clone(),
         store,
-        Arc::new(Sources::new(vec![Arc::new(FakeKnowledge), Arc::new(CodeGraph::discover(workspace.root.clone()))])),
+        Arc::new(Sources::new(
+            [Arc::new(FakeKnowledge) as Arc<dyn Knowledge>, Arc::new(CodeGraph::discover(workspace.root.clone()))]
+                .into_iter()
+                .chain(services.docs)
+                .collect(),
+        )),
         Arc::new(TuiApprovals::new(ui.tx.clone(), ui.auto.clone())),
         Arc::new(ChannelSink::new(ui.tx.clone(), ui.generation.clone())),
         {
             let (place, launch) = (workplace.clone(), workspace.clone());
-            let mut config = ControllerConfig::new(workspace, account, workplace.instructions(), scrubber);
+            let mut config = ControllerConfig::new(workspace, account, workplace.instructions(), services.scrubber);
             config.policy = workplace.policy();
             config.checks = workplace.checks();
             // Read again right before they run: an agent that rewrote the script behind
@@ -187,6 +192,17 @@ pub(crate) struct ProfileData {
     pub(crate) context: Result<ServerContext, String>,
 }
 
+/// The provider Context7's key is saved under (and its environment account's).
+const DOCS_PROVIDER: &str = "context7";
+
+/// What a session is given beyond its brain, place and store.
+pub(crate) struct Services {
+    /// Scrubs what leaves for the model (D-074).
+    pub(crate) scrubber: Arc<Scrubber>,
+    /// Library documentation (Stage 10); none under `--fake`, which stays off the network.
+    pub(crate) docs: Option<Arc<dyn Knowledge>>,
+}
+
 /// What the accounts screen shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Overview {
@@ -204,7 +220,9 @@ impl Models {
         let env_keys = settings
             .env_keys
             .iter()
-            .map(|(provider, secret)| EnvKey { provider: ProviderId::new(*provider), secret: secret.clone() })
+            .map(|(provider, secret)| (*provider, secret))
+            .chain(settings.docs_key.as_ref().map(|secret| (DOCS_PROVIDER, secret)))
+            .map(|(provider, secret)| EnvKey { provider: ProviderId::new(provider), secret: secret.clone() })
             .collect();
         let cloud = CloudCli::all();
         let accounts = KeychainConfig {
@@ -567,6 +585,19 @@ impl Models {
         Ok(info)
     }
 
+    /// Context7's API key: its default account's, from the keychain or from `CONTEXT7_API_KEY`.
+    /// None when there is no account, which Context7 allows at a lower rate.
+    pub(crate) async fn docs_key(&self) -> Result<Option<Secret>, String> {
+        let provider = ProviderId::new(DOCS_PROVIDER);
+        let Some(account) = self.credentials.default_account(&provider).await.map_err(|err| err.to_string())? else {
+            return Ok(None);
+        };
+        match self.credentials.get(&account).await.map_err(|err| err.to_string())? {
+            Credential::ApiKey(key) => Ok(Some(key)),
+            _ => Err(format!("`{account}` is not an API key")),
+        }
+    }
+
     /// The account for a provider's key from the environment (`GEMINI_API_KEY`…): read-only,
     /// so only its model choice is ever saved (D-102).
     fn env_account(provider: KeyProvider) -> AccountRef {
@@ -832,6 +863,10 @@ pub(crate) mod tests {
     fn test_scrubber() -> Arc<Scrubber> {
         Arc::new(Scrubber::with_key([3; 32]))
     }
+
+    fn test_services() -> Services {
+        Services { scrubber: test_scrubber(), docs: None }
+    }
     use crate::app::tests::key;
     use crate::app::{ActivityState, App, Effect, Speaker};
     use crate::place::Place;
@@ -950,7 +985,7 @@ pub(crate) mod tests {
             &sandboxed(),
             Arc::new(MemoryStore::default()),
             &UiLink::new(ui_tx, AutoApprove::default()),
-            test_scrubber(),
+            test_services(),
         );
         controller.start_session().await.expect("session starts");
         let task = tokio::spawn(async move { controller.run(cmd_rx).await });
@@ -1080,8 +1115,15 @@ pub(crate) mod tests {
         let link = UiLink::new(ui_tx, AutoApprove::default());
         let scrubber = test_scrubber();
         let (_, account) = scripted();
-        let mut controller =
-            controller(brain.clone(), account, workspace, &place, store.clone(), &link, scrubber.clone());
+        let mut controller = controller(
+            brain.clone(),
+            account,
+            workspace,
+            &place,
+            store.clone(),
+            &link,
+            Services { scrubber: scrubber.clone(), docs: None },
+        );
         controller.start_session().await.unwrap();
         let (commands, rx) = mpsc::channel(8);
         let task = tokio::spawn(async move { controller.run(rx).await });
@@ -1168,7 +1210,7 @@ pub(crate) mod tests {
         assert_eq!(start, home);
         let brain = models.brain_for(&start).await.unwrap();
         let mut controller =
-            controller(brain, start, scratch.workspace(), &sandboxed(), store.clone(), &link, test_scrubber());
+            controller(brain, start, scratch.workspace(), &sandboxed(), store.clone(), &link, test_services());
         let session = controller.start_session().await.unwrap().id;
         let (commands, rx) = mpsc::channel(8);
         let task = tokio::spawn(async move { controller.run(rx).await });
@@ -1319,7 +1361,7 @@ pub(crate) mod tests {
         let (store, _) = store(true, None).await;
         let (_, account) = scripted();
         let mut controller =
-            controller(brain.clone(), account, workspace.clone(), &place, store, &link, test_scrubber());
+            controller(brain.clone(), account, workspace.clone(), &place, store, &link, test_services());
         controller.start_session().await.unwrap();
         let (commands, rx) = mpsc::channel(8);
         let task = tokio::spawn(async move { controller.run(rx).await });
@@ -1376,7 +1418,7 @@ pub(crate) mod tests {
             let link = UiLink::new(ui_tx, AutoApprove::default());
             let (_, account) = scripted();
             let mut controller =
-                controller(brain.clone(), account, workspace, &sandboxed(), store, &link, test_scrubber());
+                controller(brain.clone(), account, workspace, &sandboxed(), store, &link, test_services());
             match resume {
                 Some(id) => controller.resume_session(id).await.expect("resumes"),
                 None => controller.start_session().await.expect("starts"),
@@ -1644,7 +1686,7 @@ pub(crate) mod tests {
             &here,
             Arc::new(MemoryStore::default()),
             &UiLink::new(ui_tx, AutoApprove::default()),
-            test_scrubber(),
+            test_services(),
         );
         controller.start_session().await.expect("session starts");
         let task = tokio::spawn(async move { controller.run(cmd_rx).await });
@@ -1685,7 +1727,7 @@ pub(crate) mod tests {
             &sandboxed(),
             Arc::new(MemoryStore::default()),
             &UiLink::new(ui_tx, AutoApprove::default()),
-            test_scrubber(),
+            test_services(),
         );
         controller.start_session().await.expect("session starts");
         let task = tokio::spawn(async move { controller.run(cmd_rx).await });
@@ -1834,6 +1876,22 @@ pub(crate) mod tests {
         use futures::StreamExt;
         let events: Vec<_> = brain.think(context).await.unwrap().collect().await;
         assert!(events.iter().all(Result::is_ok), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn context7_gets_the_key_of_its_account_and_none_when_there_is_no_account() {
+        let mut models = replaying(&Replay::new());
+        assert_eq!(models.docs_key().await.unwrap(), None, "no account: Context7 goes without a key");
+
+        let env_keys = vec![EnvKey { provider: ProviderId::new(DOCS_PROVIDER), secret: Secret::new("ctx7sk-env") }];
+        models.credentials =
+            Arc::new(KeychainCredentials::in_memory(KeychainConfig { env_keys, ..KeychainConfig::default() }));
+        assert_eq!(models.docs_key().await.unwrap().as_ref().map(Secret::expose), Some("ctx7sk-env"));
+
+        let saved = AccountRef::new(DOCS_PROVIDER, "work");
+        models.credentials.add(saved.clone(), Credential::ApiKey(Secret::new("ctx7sk-saved"))).await.unwrap();
+        models.credentials.set_default(&saved).await.unwrap();
+        assert_eq!(models.docs_key().await.unwrap().as_ref().map(Secret::expose), Some("ctx7sk-saved"));
     }
 
     #[tokio::test]
@@ -2235,7 +2293,7 @@ pub(crate) mod tests {
             &sandboxed(),
             Arc::new(MemoryStore::default()),
             &UiLink::new(ui_tx, AutoApprove::default()),
-            test_scrubber(),
+            test_services(),
         );
         controller.start_session().await.expect("session starts");
         let task = tokio::spawn(async move { controller.run(cmd_rx).await });
