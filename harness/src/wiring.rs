@@ -4,7 +4,7 @@
 //! (the key providers, [`crate::providers`]), a local or OpenRouter model, all with keys in the OS
 //! keychain ([`KeychainCredentials`]); or the Stage 2 scripted brain with `--fake`. The sandbox comes from the start-up choice ([`Workplace`]); the store is
 //! [`SqliteStore`] (or [`MemoryStore`] with `--fake`, or when the database can't be opened);
-//! knowledge is still the Stage 2 fake.
+//! knowledge is CodeGraph beside the Stage 2 fake.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use nixxa_controller::{Controller, ControllerConfig, StillConfirmed};
 use nixxa_db::SqliteStore;
 use nixxa_db::memory::MemoryStore;
 use nixxa_knowledge::fake::FakeKnowledge;
+use nixxa_knowledge::{CodeGraph, Sources};
 
 use crate::cloud::{CLOUDS, CloudKind, CloudPlace, place_setting};
 use crate::pins::Pins;
@@ -99,7 +100,7 @@ pub(crate) fn controller(
         brain,
         workplace.sandbox.clone(),
         store,
-        Arc::new(FakeKnowledge),
+        Arc::new(Sources::new(vec![Arc::new(FakeKnowledge), Arc::new(CodeGraph::discover(workspace.root.clone()))])),
         Arc::new(TuiApprovals::new(ui.tx.clone(), ui.auto.clone())),
         Arc::new(ChannelSink::new(ui.tx.clone(), ui.generation.clone())),
         {
@@ -957,7 +958,7 @@ pub(crate) mod tests {
         let mut app = App::new(false);
         let prompts = drive(&mut app, &mut ui_rx, &cmd_tx, "hello").await;
 
-        assert_eq!(prompts, 2, "one approval for the knowledge query, one for the sandbox action");
+        assert_eq!(prompts, 1, "the knowledge query only reads, so only the sandbox action asks");
         let summary: Vec<_> = app.activity.iter().map(|a| (a.state, ui_kind(a))).collect();
         assert_eq!(summary, vec![(ActivityState::Done, "notes"), (ActivityState::Done, "exec")]);
         let said: Vec<_> = app.conversation.iter().map(|e| (e.speaker, e.text.as_str())).collect();
@@ -1479,20 +1480,26 @@ pub(crate) mod tests {
                 (Speaker::Agent, "I looked into that."),
                 (Speaker::Agent, "The command finished."),
                 (Speaker::User, "list it again"),
+                (Speaker::Agent, "I looked into that."),
                 (Speaker::System, "interrupted by the user"),
             ]
         );
         assert_eq!(second.activity(), before.1, "the activity pane is back as it was");
         assert_eq!(
             second.activity(),
-            vec![(ActivityState::Done, "notes"), (ActivityState::Done, "exec"), (ActivityState::Denied, "notes")]
+            vec![
+                (ActivityState::Done, "notes"),
+                (ActivityState::Done, "exec"),
+                (ActivityState::Done, "notes"),
+                (ActivityState::Denied, "exec")
+            ]
         );
         assert!(!second.app.busy, "no turn runs on resume");
 
         // The next message continues the same session, with the whole history behind it.
         let commands = second.commands.clone();
         let prompts = drive(&mut second.app, &mut second.ui, &commands, "and now?").await;
-        assert_eq!(prompts, 2);
+        assert_eq!(prompts, 1);
         let history = &second.brain.seen()[0].messages;
         let texts: Vec<_> = history
             .iter()
@@ -1509,6 +1516,7 @@ pub(crate) mod tests {
                 (Role::Agent, "I looked into that."),
                 (Role::Agent, "The command finished."),
                 (Role::User, "list it again"),
+                (Role::Agent, "I looked into that."),
                 (Role::System, "interrupted by the user"),
                 (Role::System, notice.1.as_str()),
                 (Role::User, "and now?"),
@@ -1527,7 +1535,7 @@ pub(crate) mod tests {
             m.role == Role::User && matches!(&m.content, nixxa_contracts::Content::Text { text } if text == "and now?")
         });
         assert!(appended, "appended to the same session");
-        assert_eq!(stored.actions.len(), 5, "three before the quit, two after");
+        assert_eq!(stored.actions.len(), 6, "four before the quit, two after");
         second.commands.send(Command::Shutdown).await.unwrap();
         second.task.await.unwrap();
     }
@@ -1553,8 +1561,8 @@ pub(crate) mod tests {
         let id = latest_session(&*store_two, &scratch.workspace().root).await.unwrap().unwrap();
         let mut second = Run::start(store_two, scratch.workspace(), Some(&id)).await;
         second.until(is_resumed_notice).await;
-        assert_eq!(second.activity(), vec![(ActivityState::Failed, "notes")]);
-        let failed = second.app.activity[0].observation.clone().unwrap();
+        assert_eq!(second.activity(), vec![(ActivityState::Done, "notes"), (ActivityState::Failed, "exec")]);
+        let failed = second.app.activity[1].observation.clone().unwrap();
         assert!(
             matches!(&failed.outcome, nixxa_contracts::Outcome::Failed { message } if message.contains("Nixxa quit")),
             "{failed:?}"
@@ -1563,7 +1571,7 @@ pub(crate) mod tests {
         drive(&mut second.app, &mut second.ui, &commands, "again").await;
         let history = &second.brain.seen()[0].messages;
         let proposal =
-            history.iter().position(|m| matches!(m.content, nixxa_contracts::Content::Action { .. })).unwrap();
+            history.iter().rposition(|m| matches!(m.content, nixxa_contracts::Content::Action { .. })).unwrap();
         assert!(
             matches!(&history[proposal + 1].content, nixxa_contracts::Content::Observation { observation } if observation.outcome == failed.outcome),
             "the dangling call is answered right after it"

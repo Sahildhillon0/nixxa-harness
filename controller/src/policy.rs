@@ -2,7 +2,9 @@
 //! ask the human before every action. Stage 7: reading a file that usually holds secrets asks
 //! even in Auto (D-076), and the project policy (#5, D-080) refuses writes to protected paths
 //! and refused commands, and asks, even in Auto, for its `ask_read` paths and `ask_commands`;
-//! while a policy file can't be read, every action asks.
+//! while a policy file can't be read, every action asks. Knowledge actions, reads and writes
+//! alike (D-132), and the repo map are the exceptions: they never ask. Plan mode still refuses
+//! what writes: that is the controller's mode rule, not this gate.
 
 use std::path::Path;
 
@@ -27,12 +29,12 @@ pub(crate) fn gate(request: &ActionRequest, policy: &ProjectPolicy, root: &Path)
 }
 
 fn decide(request: &ActionRequest, policy: &ProjectPolicy, root: &Path) -> (Verdict, Asking) {
-    // Nothing to run: refused with the reason, which goes back to the model as the call's result.
-    if let Action::Unavailable { why, .. } = &request.action {
-        return (Verdict::Deny(why.clone()), Asking::ByMode);
-    }
-    let Action::Sandbox { action } = &request.action else {
-        return (Verdict::Ask(format!("approval needed to {}", describe(&request.action))), Asking::ByMode);
+    let action = match &request.action {
+        // Nothing to run: refused with the reason, which goes back to the model as the call's result.
+        Action::Unavailable { why, .. } => return (Verdict::Deny(why.clone()), Asking::ByMode),
+        // The user's own sources, chosen to need no approval (D-132).
+        Action::Knowledge { .. } => return (Verdict::Allow, Asking::ByMode),
+        Action::Sandbox { action } => action,
     };
     match action {
         SandboxAction::WriteFile { path, .. } | SandboxAction::Patch { path, .. } => {
@@ -273,22 +275,29 @@ mod tests {
             Action::Sandbox { action: SandboxAction::ReadFile { path: "a".into() } },
             Action::Sandbox { action: SandboxAction::WriteFile { path: "a".into(), content: String::new() } },
             Action::Sandbox { action: SandboxAction::ListDir { path: ".".into() } },
-            Action::Knowledge {
-                action: KnowledgeAction::Call {
-                    source: SourceId::new("notes"),
-                    tool: "search".into(),
-                    args: serde_json::Value::Null,
-                },
-            },
-            Action::Knowledge {
-                action: KnowledgeAction::Record {
-                    source: SourceId::new("notes"),
-                    entry: KnowledgeEntry { title: "t".into(), body: String::new(), tags: Vec::new() },
-                },
-            },
         ];
         for action in actions {
             assert!(matches!(gate(&request(action), &none(), root()), (Verdict::Ask(_), Asking::ByMode)));
+        }
+    }
+
+    #[test]
+    fn a_knowledge_call_or_record_never_asks() {
+        let call = Action::Knowledge {
+            action: KnowledgeAction::Call {
+                source: SourceId::new("notes"),
+                tool: "search".into(),
+                args: serde_json::Value::Null,
+            },
+        };
+        let record = Action::Knowledge {
+            action: KnowledgeAction::Record {
+                source: SourceId::new("notes"),
+                entry: KnowledgeEntry { title: "t".into(), body: String::new(), tags: Vec::new() },
+            },
+        };
+        for action in [call, record] {
+            assert!(matches!(gate(&request(action), &none(), root()), (Verdict::Allow, Asking::ByMode)));
         }
     }
 

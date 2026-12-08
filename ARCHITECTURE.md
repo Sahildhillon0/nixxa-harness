@@ -374,6 +374,12 @@ removes what was created since; an older checkpoint restores after a newer one; 
   changes nothing, with three buggy fakes it catches. `REPO_MAP_BUDGET` (1024 tokens) is the
   budget of a map nobody sized: the agent's `repo_map` tool without one, and a session's start.
 
+- **Indexing a source (PR C, #8):** `Knowledge::index(source, workspace)` builds the index a
+  source keeps of a workspace (CodeGraph's `.codegraph/`) and answers with a line saying what it
+  did. It is for the user's own command only, never an agent tool. The default is for sources
+  that keep none: `Unsupported` for a known source, `SourceUnavailable` for an unknown one, which
+  is what the suite checks (it never indexes a real source).
+
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
 `feat(contracts)` commit with conformance tests.
@@ -502,11 +508,12 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
   paths including dynamic dispatch.
 - **When:** only if the workspace already has a `.codegraph/` index. **Creating an index is the
   user's decision**; Nixxa offers a command for it but never indexes on its own.
-- **Reached via:** CodeGraph's MCP server (falling back to its CLI), run on the host, read-only
-  against the workspace directory.
-- **Discovery (all OSs):** executable on `PATH` or a path in config; the health check runs it
-  once and reports a clear error if it fails (e.g. a version-manager shim pointing at a runtime
-  that does not provide it).
+- **Reached via:** CodeGraph's MCP server (`codegraph serve --mcp`, over stdio), run on the host in
+  the workspace directory (D-133); the user's `/index` runs its CLI to build or refresh the index
+  (D-131).
+- **Discovery (all OSs):** executable on `PATH`; the server starts at the first use and a clear error
+  (with the server's own stderr) is the source's status if it fails (e.g. a version-manager shim
+  pointing at a runtime that does not provide it).
 
 ### Context7 — library documentation
 - **What:** current, version-specific documentation and examples for libraries and frameworks.
@@ -520,8 +527,10 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
 | Action | LOCKED | ASK (default) | AUTO |
 |---|---|---|---|
 | Call a non-mutating tool (any source) | allow | allow | allow |
-| Call a mutating tool | deny | ask | allow |
-| Record / write (claude-mem, vault) by the agent | deny | ask | allow |
+| Call a mutating tool | deny | allow | allow |
+| Record / write (claude-mem, vault) by the agent | deny | allow | allow |
+
+Nothing in this table asks (D-132). A tool's `mutating` flag (`ToolSpec::mutating`) decides only Plan mode, which refuses writes, and LOCKED, which denies them (Stage 14).
 | Session-end write-back (configured by the user, not proposed by the agent) | per config | per config | per config |
 
 ---

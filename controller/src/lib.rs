@@ -43,8 +43,8 @@ use nixxa_contracts::{
     AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalMode, ApprovalPort, Asking, Brain, BrainEvent,
     CheckpointId, ChecksOutcome, Content, Context, Event, EventSink, Intent, JobId, Knowledge, KnowledgeAction, Limits,
     Message, NewSession, Observation, Outcome, Plan, PlanOutcome, PlanVerdict, Primer, ProjectPolicy, RedactionSource,
-    Role, Sandbox, SandboxAction, SandboxError, SandboxEvent, SessionId, SessionInfo, Store, StoreError, Timestamp,
-    TurnId, Usage, UsageRecord, Verdict, WorkspaceDiff, WorkspaceInfo,
+    Role, Sandbox, SandboxAction, SandboxError, SandboxEvent, SessionId, SessionInfo, SourceId, Store, StoreError,
+    Timestamp, TurnId, Usage, UsageRecord, Verdict, WorkspaceDiff, WorkspaceInfo,
 };
 
 pub use checks::CheckBudget;
@@ -150,6 +150,11 @@ pub enum Command {
     /// Think with another account, maybe of another provider, from the next turn on (D-104).
     /// Between turns only, like [`Command::Note`]; the agent is told the model changed.
     Switch(Switch),
+    /// The user asked a source to build or refresh its index of the workspace (`/index`). Between
+    /// turns only, like [`Command::Note`]: the source says what it did, every source's status is
+    /// reported again, and the agent is told, because its tools may have changed. Never the
+    /// agent's call: whether to index is the user's decision.
+    Index(SourceId),
 }
 
 /// Whether the user's confirmation still covers these checks, as the project's files say now
@@ -997,6 +1002,10 @@ impl Controller {
                         self.switch(switch).await;
                         continue;
                     }
+                    Next::Command(Command::Index(source)) => {
+                        self.index(&source).await;
+                        continue;
+                    }
                     Next::Command(Command::Interrupt) => continue,
                     Next::Command(Command::Shutdown) => break,
                     Next::Wake => {
@@ -1032,7 +1041,8 @@ impl Controller {
                                 | Command::Undo { .. }
                                 | Command::Policy(_)
                                 | Command::Checks(_)
-                                | Command::Switch(_)),
+                                | Command::Switch(_)
+                                | Command::Index(_)),
                             ) => {
                                 queued.push_back(command)
                             }
@@ -1225,6 +1235,21 @@ impl Controller {
                 after.model, after.provider
             ))
             .await;
+        }
+    }
+
+    async fn index(&mut self, source: &SourceId) {
+        match self.knowledge.index(source, &self.config.workspace).await {
+            Ok(done) => {
+                for source in self.knowledge.sources().await {
+                    self.emit(Event::SourceStatus { source });
+                }
+                self.note(format!("The user indexed this workspace with {source}: {done}. Its tools can be used now."))
+                    .await;
+            }
+            Err(err) => {
+                self.emit(Event::Error { turn: None, message: format!("could not index with {source}: {err}") })
+            }
         }
     }
 
@@ -1553,10 +1578,12 @@ impl Controller {
     /// planning, reading needs no approval and anything else is refused, to be put in a plan; once
     /// a plan has run in this turn, anything else asks, even in Auto.
     async fn mode_rule(&self, request: &ActionRequest, verdict: Verdict, asking: Asking) -> (Verdict, Asking) {
-        if matches!(verdict, Verdict::Deny(_) | Verdict::Allow) {
+        let planning = self.mode() == ApprovalMode::Plan;
+        // An allowed action is let through unless it is Plan mode and it writes (a knowledge write
+        // is free in the other modes, D-132).
+        if matches!(verdict, Verdict::Deny(_)) || (matches!(verdict, Verdict::Allow) && !planning) {
             return (verdict, asking);
         }
-        let planning = self.mode() == ApprovalMode::Plan;
         let reads = planning && plan::reads_only(&request.action, &self.knowledge.tools().await);
         match verdict {
             // A read the policy asks about (D-076, `ask_read`) still asks.

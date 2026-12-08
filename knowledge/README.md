@@ -5,7 +5,7 @@ Runs on the host; never inside, or reachable from, the sandbox.
 
 | | |
 |---|---|
-| **Owns** | One adapter per source under `sources/` (claude-mem, Obsidian vault, CodeGraph, Context7), a private MCP client (stdio + HTTP), cross-OS discovery, health checks, result shaping |
+| **Owns** | One adapter per source (`codegraph/` is live; claude-mem, Obsidian vault and Context7 follow), `sources.rs` which uses several sets as one, a private MCP client (`mcp/`: stdio + HTTP), cross-OS discovery, health checks, result shaping |
 | **Does not own** | Deciding when to query or write (controller), Nixxa's own transcripts (db) |
 | **Contract** | Implements `Knowledge` |
 | **Depends on** | `contracts` only (gets `Credentials` from the harness) |
@@ -18,4 +18,4 @@ Runs on the host; never inside, or reachable from, the sandbox.
 | CodeGraph | on, if the workspace has `.codegraph/` | executable on `PATH` |
 | Context7 | on | remote MCP endpoint (optional API key from `accounts`) |
 
-See [ARCHITECTURE.md § 5](../ARCHITECTURE.md#5-integrations-the-knowledge-module). Crate exists but is empty until the stage above.
+See [ARCHITECTURE.md § 5](../ARCHITECTURE.md#5-integrations-the-knowledge-module). The MCP client and CodeGraph are live (Stage 10 PR C); Context7 follows in PR D, and the fake `notes` and `vault` stay until Stage 11.

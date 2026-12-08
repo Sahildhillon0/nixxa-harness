@@ -31,6 +31,9 @@ use crate::sessions::{ListKey, SessionList};
 use crate::setup::Setup;
 use crate::terminal::{self, PaneKey, TerminalPane};
 use crate::undo::{self, Checkpoints, UndoView, ViewKey};
+
+/// What the user types to have the workspace indexed.
+const INDEX_COMMAND: &str = "/index";
 use nixxa_contracts::TerminalSize;
 
 /// How long a first ctrl-c waits for a second one to quit.
@@ -278,6 +281,8 @@ pub(crate) enum Effect {
         pending: Box<Pending>,
         remount: bool,
     },
+    /// Have this source index the workspace, through the controller (`/index`).
+    Index(nixxa_contracts::SourceId),
 }
 
 /// Everything the TUI shows.
@@ -981,6 +986,19 @@ impl App {
         }
     }
 
+    /// `/index`: has CodeGraph build or refresh its index of the workspace, between turns.
+    fn index_workspace(&mut self) -> Vec<Effect> {
+        if self.busy {
+            self.notice =
+                Some("/index works between turns: wait for this one to finish, or stop it with ctrl-c".into());
+            return Vec::new();
+        }
+        self.notice = Some(
+            "Indexing this workspace with CodeGraph: it can take a while, and the agent waits until it is done.".into(),
+        );
+        vec![Effect::Index(nixxa_contracts::SourceId::new("codegraph"))]
+    }
+
     /// Opens the undo view, or says why it can't open.
     fn open_undo(&mut self) -> Vec<Effect> {
         if self.busy {
@@ -1468,6 +1486,9 @@ impl App {
                 let from_terminal = std::mem::take(&mut self.shared);
                 if text.trim() == undo::COMMAND {
                     return self.open_undo();
+                }
+                if text.trim() == INDEX_COMMAND {
+                    return self.index_workspace();
                 }
                 if !text.trim().is_empty() {
                     if self.busy {
@@ -2622,6 +2643,25 @@ pub(crate) mod tests {
         let effects = app.handle_key(key(KeyCode::Enter));
         assert_eq!(effects, vec![Effect::UndoDiff(nixxa_contracts::CheckpointId::new("c2"))], "not sent as a message");
         assert!(app.input.is_empty() && app.undo.is_some());
+    }
+
+    #[test]
+    fn slash_index_asks_codegraph_to_index_and_is_not_a_message() {
+        let mut app = App::new(false);
+        type_text(&mut app, "/index");
+        let effects = app.handle_key(key(KeyCode::Enter));
+        assert_eq!(effects, vec![Effect::Index(SourceId::new("codegraph"))]);
+        assert!(app.input.is_empty());
+        assert!(app.notice.as_deref().unwrap().contains("Indexing this workspace with CodeGraph"));
+    }
+
+    #[test]
+    fn slash_index_waits_for_the_running_turn_to_end() {
+        let mut app = App::new(false);
+        app.apply(Event::TurnStarted { turn: turn() });
+        type_text(&mut app, "/index");
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        assert!(app.notice.as_deref().unwrap().contains("works between turns"));
     }
 
     #[test]

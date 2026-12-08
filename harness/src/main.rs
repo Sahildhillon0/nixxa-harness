@@ -2,7 +2,7 @@
 //!
 //! The harness: the TUI and the composition root. Claude, local or OpenRouter models with keys
 //! in the OS keychain (or `--fake` for the scripted Stage 2 brain), the sandbox chosen at start-up,
-//! and sessions kept in SQLite; knowledge is still a fake. See ARCHITECTURE.md § Stages.
+//! and sessions kept in SQLite; knowledge is CodeGraph beside a fake. See ARCHITECTURE.md § Stages.
 
 mod accounts_view;
 mod app;

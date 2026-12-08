@@ -1089,6 +1089,11 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         read_policy(place, &workspace, &ui_tx);
                     }
                 }
+                Effect::Index(source) => {
+                    if let Some(running) = &session {
+                        let _ = running.commands.send(Command::Index(source)).await;
+                    }
+                }
                 Effect::Quit => quit = true,
             }
         }

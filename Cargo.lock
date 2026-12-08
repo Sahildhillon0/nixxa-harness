@@ -1530,8 +1530,11 @@ name = "nixxa-knowledge"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "futures",
  "nixxa-contracts",
+ "reqwest",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
 ]
 

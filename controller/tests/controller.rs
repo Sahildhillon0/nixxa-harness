@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nixxa_contracts::{
-    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalPort, Brain, BrainError, BrainEvent, BrainInfo,
-    BrainStream, Content, Context, Event, EventSink, Intent, Knowledge, KnowledgeAction, KnowledgeEntry,
-    KnowledgeError, Message, NetRequest, NetResult, NetworkAccess, NetworkPolicy, NewSession, Observation, Outcome,
-    Primer, PrimerSection, ProviderId, Role, Sandbox, SandboxAction, SandboxActionKind, SandboxCapabilities,
-    SandboxError, SearchHit, SessionId, SessionInfo, SessionRecord, SourceId, SourceInfo, SourceStatus, Store,
-    StoreError, Timestamp, ToolSpec, TurnId, Usage, Verdict, WorkspaceInfo,
+    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalMode, ApprovalPort, Brain, BrainError,
+    BrainEvent, BrainInfo, BrainStream, Content, Context, Event, EventSink, Intent, Knowledge, KnowledgeAction,
+    KnowledgeEntry, KnowledgeError, Message, NetRequest, NetResult, NetworkAccess, NetworkPolicy, NewSession,
+    Observation, Outcome, Primer, PrimerSection, ProviderId, Role, Sandbox, SandboxAction, SandboxActionKind,
+    SandboxCapabilities, SandboxError, SearchHit, SessionId, SessionInfo, SessionRecord, SourceId, SourceInfo,
+    SourceStatus, Store, StoreError, Timestamp, ToolSpec, TurnId, Usage, Verdict, WorkspaceInfo,
 };
 use nixxa_controller::scrub::Scrubber;
 use nixxa_controller::{Command, Controller, ControllerConfig, DEFAULT_MAX_STEPS};
@@ -362,6 +362,14 @@ impl Knowledge for FakeKnowledge {
     ) -> Result<Observation, KnowledgeError> {
         Ok(Observation::new(id, Outcome::Recorded { location: None }))
     }
+
+    async fn index(&self, source: &SourceId, _workspace: &WorkspaceInfo) -> Result<String, KnowledgeError> {
+        match source.as_str() {
+            "notes" => Ok("3 files indexed".into()),
+            "vault" => Err(KnowledgeError::Unsupported("vault keeps no index".into())),
+            _ => Err(KnowledgeError::SourceUnavailable(source.clone())),
+        }
+    }
 }
 
 /// Answers from a queue of verdicts (allowing once it runs dry), or never answers.
@@ -587,6 +595,19 @@ fn search_request(id: &str) -> ActionRequest {
     }
 }
 
+fn record_request(id: &str) -> ActionRequest {
+    ActionRequest {
+        id: ActionId::new(id),
+        action: Action::Knowledge {
+            action: KnowledgeAction::Record {
+                source: SourceId::new("notes"),
+                entry: KnowledgeEntry { title: "a note".into(), body: "worth keeping".into(), tags: Vec::new() },
+            },
+        },
+        reason: Some("keep it".into()),
+    }
+}
+
 fn exec_observation(id: &str, stdout: &str) -> Observation {
     Observation::new(
         ActionId::new(id),
@@ -754,11 +775,49 @@ async fn knowledge_actions_route_to_knowledge() {
             exec_observation("x-1", "echo found"),
         ]
     );
-    assert!(events.contains(&Event::ApprovalNeeded {
-        turn: t0(),
-        request: search_request("k-1"),
-        reason: "approval needed to call `search` on notes".into(),
-    }));
+    let asked: Vec<&ActionId> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ApprovalNeeded { request, .. } => Some(&request.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, [&ActionId::new("x-1")], "the read-only knowledge call asks nothing; the command asks");
+}
+
+#[tokio::test]
+async fn a_knowledge_write_needs_no_approval() {
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(Intent::Act { request: record_request("w-1") })]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let approvals = ScriptedApprovals::answering(vec![Verdict::Deny("no".into())]);
+    let rig = Rig::start(brain, approvals.clone(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let events = rig.turn("note it").await;
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ActionFinished { observation, .. }
+            if *observation == Observation::new(ActionId::new("w-1"), Outcome::Recorded { location: None })
+    )));
+    assert!(approvals.asked.lock().unwrap().is_empty(), "nothing asked");
+}
+
+#[tokio::test]
+async fn plan_mode_still_refuses_a_knowledge_write() {
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(Intent::Act { request: record_request("w-1") })]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    rig.tx.send(Command::Mode(ApprovalMode::Plan)).await.unwrap();
+    let events = rig.turn("note it").await;
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ActionFinished { observation, .. }
+            if matches!(&observation.outcome, Outcome::Denied { reason } if reason.contains("refused while planning"))
+    )));
 }
 
 #[tokio::test]
@@ -1472,6 +1531,56 @@ async fn a_note_is_recorded_between_turns_never_inside_one() {
     let observation = roles.iter().position(|(role, _)| *role == Role::Observation);
     let second = roles.iter().position(|(role, text)| *role == Role::User && text == "second");
     assert!(observation < note && note < second, "the note sits after the first turn: {roles:?}");
+}
+
+#[tokio::test]
+async fn an_index_the_user_asked_for_reports_every_source_again_and_is_noted_for_the_agent() {
+    let brain = ScriptedBrain::new(vec![step(vec![intent(Intent::Done { summary: "done".into() })])]);
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let status = |event: &Event| matches!(event, Event::SourceStatus { .. });
+    rig.sink.wait(2, status).await;
+    rig.tx.send(Command::Index(SourceId::new("notes"))).await.unwrap();
+    rig.sink.wait(4, status).await;
+    rig.turn("hello").await;
+    let told: Vec<String> = rig
+        .brain
+        .contexts()
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .filter_map(|m| match &m.content {
+            Content::Text { text } if m.role == Role::System => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        told.iter().any(|text| text.contains("indexed this workspace with notes: 3 files indexed")),
+        "the agent is told: {told:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_index_a_source_cannot_build_is_an_error_for_the_user_and_nothing_for_the_agent() {
+    let brain = ScriptedBrain::new(vec![step(vec![intent(Intent::Done { summary: "done".into() })])]);
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    rig.tx.send(Command::Index(SourceId::new("vault"))).await.unwrap();
+    rig.sink.wait(1, |event| matches!(event, Event::Error { .. })).await;
+    let message = rig.sink.all().into_iter().find_map(|event| match event {
+        Event::Error { turn: None, message } => Some(message),
+        _ => None,
+    });
+    assert_eq!(message.as_deref(), Some("could not index with vault: unsupported: vault keeps no index"));
+    rig.turn("hello").await;
+    let noted = rig
+        .brain
+        .contexts()
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .any(|m| matches!(&m.content, Content::Text { text } if text.contains("indexed this workspace")));
+    assert!(!noted, "a failed index is not something the agent is told happened");
 }
 
 // ---------------------------------------------------------------------------------------------
