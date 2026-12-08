@@ -246,20 +246,20 @@ async fn a_program_that_does_not_exist_is_a_clear_error() {
 }
 
 /// What a scripted HTTP server was asked.
-struct Asked {
-    headers: HashMap<String, String>,
-    body: Value,
+pub(crate) struct Asked {
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: Value,
 }
 
-struct Answer {
-    status: u16,
-    headers: Vec<(&'static str, String)>,
-    body: String,
-    delay: Duration,
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(&'static str, String)>,
+    pub(crate) body: String,
+    pub(crate) delay: Duration,
 }
 
 impl Answer {
-    fn json(body: Value) -> Self {
+    pub(crate) fn json(body: Value) -> Self {
         Self {
             status: 200,
             headers: vec![("Content-Type", "application/json".into())],
@@ -268,13 +268,13 @@ impl Answer {
         }
     }
 
-    fn status(status: u16, body: &str) -> Self {
+    pub(crate) fn status(status: u16, body: &str) -> Self {
         Self { status, headers: vec![], body: body.into(), delay: Duration::ZERO }
     }
 }
 
 /// A server on a local port that answers each POST as `reply` says; returns its URL.
-async fn http_server(reply: impl Fn(Asked) -> Answer + Send + Sync + 'static) -> String {
+pub(crate) async fn http_server(reply: impl Fn(Asked) -> Answer + Send + Sync + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let reply = Arc::new(reply);

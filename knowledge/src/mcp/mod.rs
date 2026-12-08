@@ -2,7 +2,6 @@
 //! HTTP, enough for a source to list a server's tools and call them. Nothing outside this crate
 //! sees the protocol; a source turns what it gets into the contract's terms.
 
-#[allow(dead_code)]
 mod http;
 mod stdio;
 #[cfg(test)]
@@ -13,7 +12,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-#[allow(unused_imports)]
 pub(crate) use http::Http;
 pub(crate) use stdio::{Spawn, Stdio};
 

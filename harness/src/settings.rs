@@ -40,6 +40,8 @@ pub(crate) struct Settings {
     pub(crate) effort: Option<Effort>,
     /// Keys from the environment, by provider, trimmed (a pasted trailing newline is common).
     pub(crate) env_keys: Vec<(&'static str, Secret)>,
+    /// Context7's key from `CONTEXT7_API_KEY`, trimmed. Not a model provider's, so apart from `env_keys`.
+    pub(crate) docs_key: Option<Secret>,
     /// What fires when a job or turn finishes while the user is away (`NIXXA_NOTIFY`).
     pub(crate) notify: crate::notify::Channels,
 }
@@ -90,6 +92,7 @@ pub(crate) fn parse(
     };
     settings.env_keys =
         ENV_VARS.iter().filter_map(|(provider, name)| var(name).map(|key| (*provider, Secret::new(key)))).collect();
+    settings.docs_key = var("CONTEXT7_API_KEY").map(Secret::new);
     if let Some(notify) = var("NIXXA_NOTIFY") {
         settings.notify = crate::notify::Channels::parse(&notify)?;
     }
@@ -110,6 +113,14 @@ mod tests {
             Parsed::Run(settings) => Ok(settings),
             other => Err(format!("{other:?}")),
         }
+    }
+
+    #[test]
+    fn the_context7_key_comes_from_its_variable_and_is_not_a_model_key() {
+        let settings = run(&[], &[("CONTEXT7_API_KEY", " ctx7sk-abc \n")]).unwrap();
+        assert_eq!(settings.docs_key.as_ref().map(Secret::expose), Some("ctx7sk-abc"));
+        assert!(settings.env_keys.is_empty());
+        assert!(run(&[], &[]).unwrap().docs_key.is_none());
     }
 
     #[test]
