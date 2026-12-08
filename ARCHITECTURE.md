@@ -517,10 +517,13 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
 
 ### Context7 — library documentation
 - **What:** current, version-specific documentation and examples for libraries and frameworks.
-- **Reached via:** the Context7 MCP server (remote HTTP by default, local stdio optional);
-  optional API key from config, held on the host.
-- **Privacy:** only library names and topics are sent — never code, vault or memory content.
-  Every call is visible in the activity pane.
+- **Reached via:** the Context7 MCP server, remote over streamable HTTP (D-135); the optional API
+  key is the default `context7` account's (keychain, or `CONTEXT7_API_KEY`), read when a session
+  starts and held on the host.
+- **Tools:** `resolve-library-id` and `query-docs`, nothing else the server lists.
+- **Privacy:** only a library's name, its id, a topic and a language are sent — never code, vault
+  or memory content: the source rebuilds a call's arguments from those fields and refuses the rest
+  before connecting. Every call is shown as an action in the conversation.
 
 ### Policy defaults for knowledge actions
 
@@ -547,7 +550,7 @@ Any account, any provider, any integration — and as many per provider as the u
 | `Cloud` | Bedrock, Vertex AI, Azure / Microsoft Foundry | the name of the user's own profile (AWS profile, gcloud configuration, Entra tenant); short-lived credentials from the cloud's own CLI, in memory only (D-114) |
 | `SignIn` | providers that officially allow third-party OAuth sign-in. First: OpenRouter's OAuth PKCE flow (Stage 3), which issues a user-controlled key | the key or token in the OS keychain; refresh where a provider issues expiring tokens (Stage 9) |
 | `Local` | Ollama, LM Studio, llama.cpp | base URL only |
-| `Env` | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` (not `GOOGLE_API_KEY`, D-102) | not stored; read at startup, shown as a read-only account |
+| `Env` | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY`, `CONTEXT7_API_KEY` (documentation only, D-135) (not `GOOGLE_API_KEY`, D-102) | not stored; read at startup, shown as a read-only account |
 
 Each brain provider adapter and each knowledge source declares which methods it accepts. The
 accounts module stays generic; a provider-specific sign-in flow lives in

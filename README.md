@@ -126,7 +126,7 @@ goes through one place, and you can keep several accounts per provider (e.g. *wo
 | Cloud account | Claude on Amazon Bedrock; Gemini or Claude on Google Vertex AI; OpenAI models or Claude on Azure / Microsoft Foundry | name your AWS profile, gcloud configuration or Entra tenant; Nixxa asks the cloud's own CLI (`aws`, `gcloud`, `az`) for short-lived credentials and never stores them |
 | Sign-in (OAuth) | Providers that officially allow third-party apps to sign in | browser or device-code login, tokens refreshed automatically |
 | Local | Ollama, LM Studio, llama.cpp server | base URL, no secret |
-| Environment | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY` | picked up automatically as a read-only account |
+| Environment | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY`, `CONTEXT7_API_KEY` (Context7's key, not a model's) | picked up automatically as a read-only account |
 
 **Model providers so far:** Anthropic (Messages API), Google Gemini (its native API), OpenAI
 (the Responses API), Mistral, Groq, OpenRouter, any OpenAI-compatible server you name, and local
