@@ -1067,6 +1067,8 @@ Every stage ends with something that runs and a checklist that must be true befo
   Studio / Ollama) as a second setup option, and OpenRouter OAuth sign-in moved forward from
   Stage 8 as the first sign-in method (D-037).
 - Token counting and context-window trimming.
+- Live check: a basic conversation against the Anthropic API (`claude-sonnet-5-5`) has passed;
+  the full checklist and the ignored tests are still pending.
 - **Exit:** a real model chats and proposes real actions (still executed by fakes); the key
   survives a restart without ever being written to a plain-text file.
 

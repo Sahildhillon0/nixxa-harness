@@ -86,9 +86,9 @@ view and the loop in the harness (D-087).
   `Sandbox::protect` mounting protected paths and their parents read-only (D-080); the `ctrl+p`
   view (D-081).
 
-**Stage 6 — Working in the sandbox: done.** Stage 3's Anthropic live checks are still
-pending. The roadmap was re-planned on 2026-11-23 (D-060): see ARCHITECTURE.md §11 for where each
-new capability lives and the Stages section for the order.
+**Stage 6 — Working in the sandbox: done.** Stage 3's full Anthropic live checklist is still
+pending (a basic live conversation passed). The roadmap was re-planned on 2026-11-23 (D-060):
+see ARCHITECTURE.md §11 for where each new capability lives and the Stages section for the order.
 
 **Stage 6 so far:**
 - PR A, the job model and background jobs: the daemon tracks each job as its own process tree
@@ -126,7 +126,9 @@ new capability lives and the Stages section for the order.
     the brain from the start account's provider; `--fake` runs the scripted brain;
   - option (3), signing in with OpenRouter (OAuth PKCE, `accounts/src/methods/`), the first
     sign-in method.
-- **Pending:** the Anthropic live checks, which need a key.
+- **Pending:** the full Anthropic live checklist. A basic live conversation (`claude-sonnet-5-5`)
+  passed; the tool loop, interrupt, long answer, resume and the ignored `live_conformance` /
+  `live_tool_loop` tests haven't been run.
 
 
 **Stage 4 — Real sandbox (Linux), done:**

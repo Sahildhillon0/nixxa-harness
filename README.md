@@ -12,7 +12,8 @@ Replace one, and the rest never notice.
 > **Status: Stage 3 — Real brain (in progress).** `cargo run -p nixxa-harness` talks to Claude (`claude-sonnet-5-5` by default) with streaming and
 > tool use, or to a **local model** (LM Studio / Ollama, through their OpenAI-compatible
 > endpoint), or to **OpenRouter** or **Anthropic** after signing in through the browser, all chosen on the setup
-> screen. Keys stay in the OS keychain, never in a file. The live checks against the Anthropic API haven't been run yet.
+> screen. Keys stay in the OS keychain, never in a file. A live conversation against the Anthropic
+> API has passed; the full live checklist is still pending.
 >
 > **Stage 4 — Real sandbox (Linux): done.** Every launch asks where the agent works: an **empty
 > sandbox**, **this directory** (your real files, no isolation), or **this directory inside the
@@ -161,7 +162,7 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 0 | Foundations | Repo, docs, folder skeleton | done |
 | 1 | Contracts | Cargo workspace, shared types/traits/events, CI on Linux/macOS/Windows, boundary checks | done |
 | 2 | Walking skeleton | TUI + minimal controller loop with fake brain, sandbox, store and knowledge | done |
-| 3 | Real brain | First LLM provider, streaming, context-window management; first API key stored in the OS keychain | **in progress** (Anthropic live checks pending) |
+| 3 | Real brain | First LLM provider, streaming, context-window management; first API key stored in the OS keychain | **in progress** (basic Anthropic live check passed; full checklist pending) |
 | 4 | Real sandbox | Out-of-process isolated sandbox on Linux (bubblewrap + Landlock + seccomp) | done |
 | 5 | Real memory | SQLite store, session resume, transcript search | done |
 | 6 | Working in the sandbox | **Network allowlist** through a logging host-side proxy (crates.io, npm, PyPI…, or open), the **`ctrl+t` terminal**, background jobs and notifications | **done** |
