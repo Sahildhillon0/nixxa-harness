@@ -31,7 +31,13 @@ knowledge MCP client and CodeGraph; D, Context7.
 - PR D, Context7 (merged, PR #44): asked only a library's name, id, topic and language, and its key an
   account's (D-135).
 
-**Next: Stage 11, knowledge: personal (Obsidian + claude-mem).**
+**Stage 11, knowledge: personal (Obsidian + claude-mem): in progress.**
+- Done (D-137 to D-141): claude-mem at its worker (`search`, `timeline`, `get_observations`;
+  the recent-context primer; a session saved at its `/api/memory/save`), the Obsidian vault
+  (cross-OS discovery, `search`/`read`/`links`, the project-note primer, the session note),
+  both in real sessions in place of the fake, and the session written back when the TUI quits.
+- Remaining: the `ctrl-k` knowledge panel and per-source config (enable/disable, path
+  overrides).
 
 **After Stage 10:** Anthropic sign-in (a Claude subscription or a Console-created API key) was added at the user's request, superseding D-091 (D-136).
 
@@ -141,7 +147,7 @@ see ARCHITECTURE.md §11 for where each new capability lives and the Stages sect
   the workspace guard (D-049); unavailable choices say why, with no fallback (D-051);
 - Ask/Auto approval modes on `shift-tab`, in the harness (D-052).
 
-Knowledge is still a fake.
+Knowledge is real since Stage 11: the fake stays only for `--fake` and tests.
 Do not implement module behaviour until its stage starts. The stage table in README.md is the source of truth for what is in scope.
 
 ---

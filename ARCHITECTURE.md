@@ -480,8 +480,8 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
 - **Write:** Nixxa sessions are recorded into claude-mem (prompts, actions, summary) so memory
   flows both ways between Claude Code and Nixxa.
 - **Reached via:** claude-mem's local worker service (host/port read from claude-mem's own
-  settings file in its data directory) and its MCP search server. The exact API is pinned
-  against a specific claude-mem version in Stage 11 and covered by a contract test.
+  settings file in its data directory) and its MCP search server. Its worker endpoints are pinned
+  by tests against a stand-in worker, never a real claude-mem (D-137).
 - **Discovery (all OSs):** data directory `~/.claude-mem` (`%USERPROFILE%\.claude-mem` on
   Windows), overridable by `CLAUDE_MEM_DATA_DIR` or Nixxa config.
 
@@ -1259,11 +1259,17 @@ Every stage ends with something that runs and a checklist that must be true befo
   - in an indexed repo, "who calls X" goes through CodeGraph;
   - a named library's docs come from Context7.
 
-### Stage 11 — Knowledge: personal (Obsidian + claude-mem)
+### Stage 11 — Knowledge: personal (Obsidian + claude-mem) *(in progress)*
 - `knowledge` crate with its MCP client (stdio + HTTP) and source-status reporting.
 - Obsidian: cross-OS vault discovery, search/read/links, project-note primer, session-note
   write-back.
 - claude-mem: discovery, primer, search/timeline/get tools, session write-back.
+- Done so far (D-137 to D-141): claude-mem at its worker (`search`, `timeline`,
+  `get_observations`; the recent-context primer; a session saved at `/api/memory/save`), the
+  vault (cross-OS discovery, `search`/`read`/`links`, the project-note primer, the session
+  note), both in real sessions in place of the fake, and the session written back when the TUI
+  quits. Remaining: the `ctrl-k` knowledge panel and per-source config (enable/disable, path
+  overrides).
 - **Exit:** on a fresh machine with Obsidian and claude-mem installed, Nixxa finds both with
   zero config on Linux, macOS and Windows; a session starts primed with memory and the
   project note, and ends with a note in the vault and a session in claude-mem that Claude
