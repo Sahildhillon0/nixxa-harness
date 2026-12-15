@@ -588,8 +588,9 @@ fn add_note(folder: &Path, name: &str, text: &str) -> Result<PathBuf, KnowledgeE
                 return Ok(path);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                // A filesystem without hard links: write the name directly, still never replacing one.
+            Err(_) => {
+                // A filesystem without hard links (vfat and exFAT say `PermissionDenied`, not
+                // `Unsupported`): write the name directly, still never replacing one.
                 match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                     Ok(mut file) => {
                         let done = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
@@ -603,10 +604,6 @@ fn add_note(folder: &Path, name: &str, text: &str) -> Result<PathBuf, KnowledgeE
                         break;
                     }
                 }
-            }
-            Err(err) => {
-                trouble = Some(err);
-                break;
             }
         }
     }
