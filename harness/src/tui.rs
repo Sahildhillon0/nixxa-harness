@@ -11,15 +11,17 @@ use futures::StreamExt;
 use nixxa_contracts::Credentials;
 use nixxa_contracts::Knowledge;
 use nixxa_contracts::{
-    AccountRef, Brain, OpenTerminal, Sandbox, SessionId, Store, TerminalEvent, TerminalSize, WorkspaceInfo,
+    AccountRef, ActionId, Brain, KnowledgeEntry, OpenTerminal, Sandbox, SessionId, SourceStatus, Store, TerminalEvent,
+    TerminalSize, WorkspaceInfo,
 };
 use nixxa_controller::Command;
 use nixxa_controller::scrub::Scrubber;
-use nixxa_knowledge::Context7;
+use nixxa_knowledge::fake::FakeKnowledge;
+use nixxa_knowledge::{ClaudeMem, Context7, Obsidian};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::app::{App, Effect};
+use crate::app::{ActivityState, App, Effect, Speaker};
 use crate::place::Place;
 use crate::ports::{UiEvent, UiLink};
 use crate::settings::Settings;
@@ -37,6 +39,8 @@ use crate::setup::SignInKind;
 
 /// How long quitting waits for the controller to end the session.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+/// How long quitting waits for the session to be written back to memory and the vault.
+const WRITE_BACK_GRACE: Duration = Duration::from_secs(3);
 /// How long the sandbox gets to start and answer once a sandboxed place is chosen.
 const SANDBOX_START: Duration = Duration::from_secs(30);
 
@@ -225,6 +229,8 @@ struct Session {
     task: JoinHandle<()>,
     brain: Arc<dyn Brain>,
     account: AccountRef,
+    /// The sources a session's end is written back to (Stage 11).
+    personal: Vec<Arc<dyn Knowledge>>,
 }
 
 /// Starts a controller for `account` and runs its loop in the background: a new session, or
@@ -239,6 +245,7 @@ fn start_session(
     services: Services,
 ) -> Session {
     let (commands, rx) = mpsc::channel(32);
+    let personal = services.personal.clone();
     let mut controller = wiring::controller(brain.clone(), account.clone(), workspace, workplace, store, ui, services);
     let ui_tx = ui.tx.clone();
     let task = tokio::spawn(async move {
@@ -254,7 +261,7 @@ fn start_session(
         }
         controller.run(rx).await;
     });
-    Session { commands, task, brain, account }
+    Session { commands, task, brain, account, personal }
 }
 
 /// A new session's scrubber (D-074) and library documentation (D-135), knowing every secret Nixxa holds (D-075), shared with the
@@ -287,7 +294,27 @@ async fn session_services(models: Option<&Models>, app: &mut App) -> Option<Serv
         },
         None => None,
     };
-    Some(Services { scrubber, docs })
+    let personal: Vec<Arc<dyn Knowledge>> = match models {
+        // Found once per session: the user's own memory and vault, on the host.
+        Some(_) => vec![Arc::new(ClaudeMem::discover()), Arc::new(Obsidian::discover())],
+        // The scripted demo answers from the Stage 2 fake instead.
+        None => vec![Arc::new(FakeKnowledge)],
+    };
+    if models.is_some() {
+        // A missing source is not an error, but the session says it starts without it.
+        let mut missing = Vec::new();
+        for source in &personal {
+            for info in source.sources().await {
+                if info.status == SourceStatus::Missing {
+                    missing.push(info.name);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            app.note(format!("Not found on this machine: {}. The session starts without it.", missing.join(", ")));
+        }
+    }
+    Some(Services { scrubber, docs, personal })
 }
 
 /// Gives `scrubber` the fingerprints of every secret Nixxa holds now. With `--fake` it holds
@@ -345,6 +372,82 @@ fn end_session(session: Session) {
         let _ = session.commands.send(Command::Shutdown).await;
         let _ = tokio::time::timeout(SHUTDOWN_GRACE, session.task).await;
     });
+}
+
+/// Writes the session into the user's memory and vault as it ends: each ready source gets one
+/// entry, and shapes it its own way (claude-mem as a memory, the vault as a note). A failure is
+/// logged, never shown as an error of the user's, and none holds up the others.
+async fn write_back(app: &App, workspace: &WorkspaceInfo, personal: &[Arc<dyn Knowledge>]) {
+    let Some(entry) = session_entry(app, workspace) else { return };
+    let id = ActionId::new(format!("write-back-{}", app.session.as_ref().map_or("session", |id| id.as_str())));
+    let mut ready = Vec::new();
+    for source in personal {
+        for info in source.sources().await {
+            if info.status == SourceStatus::Ready {
+                ready.push((source.clone(), info.id));
+            }
+        }
+    }
+    let writes = ready.iter().map(|(source, source_id)| {
+        let (entry, id) = (entry.clone(), id.clone());
+        async move {
+            match source.record(id, source_id, entry).await {
+                Ok(_) => tracing::info!(source = %source_id, "the session was written back"),
+                Err(err) => tracing::warn!(source = %source_id, %err, "the session was not written back"),
+            }
+        }
+    });
+    if tokio::time::timeout(WRITE_BACK_GRACE, futures::future::join_all(writes)).await.is_err() {
+        tracing::warn!("writing the session back took too long and was cut");
+    }
+}
+
+/// What a session leaves behind: its first request as the title, the agent's last words as the
+/// summary, and the actions it ran. `None` when the user said nothing.
+fn session_entry(app: &App, workspace: &WorkspaceInfo) -> Option<KnowledgeEntry> {
+    let session = app.session.as_ref()?;
+    let said = |speaker: Speaker| {
+        app.conversation
+            .iter()
+            .filter(move |entry| entry.speaker == speaker)
+            .map(|entry| entry.text.trim())
+            .filter(|text| !text.is_empty())
+    };
+    let first = said(Speaker::User).next()?;
+    let title = first.lines().next().unwrap_or(first).trim();
+    let title = if title.chars().count() > 60 {
+        format!("{}…", title.chars().take(60).collect::<String>())
+    } else {
+        title.to_string()
+    };
+    let mut body = format!("A Nixxa session in `{}` (`{session}`).\n", workspace.name);
+    if let Some(last) = said(Speaker::Agent).next_back() {
+        body.push_str(&format!("\n## Summary\n\n{}\n", short(last, 2000)));
+    }
+    if !app.activity.is_empty() {
+        body.push_str("\n## Actions\n\n");
+        for activity in &app.activity {
+            let (kind, target) = crate::ui::describe(&activity.request);
+            let state = match activity.state {
+                ActivityState::Proposed => "proposed",
+                ActivityState::Asking => "asked",
+                ActivityState::Running => "running",
+                ActivityState::Done => "done",
+                ActivityState::Denied => "denied",
+                ActivityState::Failed => "failed",
+            };
+            body.push_str(&format!("- {kind}: {} ({state})\n", short(&target, 200)));
+        }
+    }
+    Some(KnowledgeEntry { title, body, tags: vec!["nixxa".into(), "session".into()] })
+}
+
+/// `text` cut to `cap` characters.
+fn short(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(cap).collect::<String>())
 }
 
 /// Where the agent works, in words for the conversation once the start-up question is answered.
@@ -1186,7 +1289,9 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
         link.task.abort();
         let _ = link.task.await;
     }
+    let mut personal = Vec::new();
     if let Some(session) = session {
+        personal = session.personal.clone();
         let _ = session.commands.send(Command::Shutdown).await;
         if tokio::time::timeout(SHUTDOWN_GRACE, session.task).await.is_err() {
             tracing::warn!("the controller did not end the session in time");
@@ -1200,6 +1305,9 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
     }
     let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
+    if !personal.is_empty() {
+        write_back(&app, &workspace, &personal).await;
+    }
     if let Some(copy) = workplace.as_ref().and_then(|w| w.copy.as_ref()) {
         println!("nixxa: the copy the agent worked on is at {}", copy.display());
     }
@@ -1374,5 +1482,117 @@ mod tests {
         let _: Vec<_> = brain.think(context).await.unwrap().collect().await;
         let scrubbed = scrubber.scrub(&output).text;
         assert!(!scrubbed.contains(TOKEN), "the session's scrubber learnt the token the step got: {scrubbed}");
+    }
+
+    fn workspace() -> WorkspaceInfo {
+        WorkspaceInfo { name: "w".into(), root: std::path::PathBuf::from("/nowhere") }
+    }
+
+    /// One entry per session, with the first request as its title, the last answer as the
+    /// summary and the actions as a list; nothing is written for an empty session.
+    #[test]
+    fn a_session_leaves_a_note_with_its_summary_and_actions() {
+        let mut app = App::new(false);
+        assert_eq!(session_entry(&app, &workspace()), None, "no session, nothing to write");
+        app.session = Some(SessionId::new("s1"));
+        assert_eq!(session_entry(&app, &workspace()), None, "nothing said, nothing to write");
+        app.conversation.push(crate::app::Entry { speaker: Speaker::User, text: "fix the parser\nplease".into() });
+        app.conversation.push(crate::app::Entry { speaker: Speaker::Agent, text: "Fixed it.".into() });
+        app.activity.push(crate::app::Activity {
+            request: nixxa_contracts::ActionRequest {
+                id: ActionId::new("a1"),
+                action: nixxa_contracts::Action::Sandbox {
+                    action: nixxa_contracts::SandboxAction::Exec {
+                        command: "cargo test".into(),
+                        cwd: None,
+                        timeout_ms: None,
+                        background: false,
+                    },
+                },
+                reason: None,
+            },
+            state: ActivityState::Done,
+            observation: None,
+            auto_approved: false,
+        });
+        let entry = session_entry(&app, &workspace()).expect("a note");
+        assert_eq!(entry.title, "fix the parser");
+        assert_eq!(entry.tags, ["nixxa", "session"]);
+        assert!(entry.body.contains("Fixed it."), "{}", entry.body);
+        assert!(entry.body.contains("exec: cargo test (done)"), "{}", entry.body);
+        assert!(entry.body.contains("s1"), "{}", entry.body);
+    }
+
+    /// Write-back goes to every ready source, never to a missing one, and one source's failure
+    /// doesn't stop the others.
+    #[tokio::test]
+    async fn write_back_reaches_every_ready_source() {
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use nixxa_contracts::{
+            Knowledge, KnowledgeError, Observation, Outcome, Primer, SourceId, SourceInfo, SourceStatus, ToolSpec,
+        };
+
+        struct Recorder {
+            id: &'static str,
+            status: SourceStatus,
+            fails: bool,
+            written: Mutex<usize>,
+        }
+
+        impl Recorder {
+            fn new(id: &'static str, status: SourceStatus, fails: bool) -> Arc<Self> {
+                Arc::new(Self { id, status, fails, written: Mutex::new(0) })
+            }
+        }
+
+        #[async_trait]
+        impl Knowledge for Recorder {
+            async fn sources(&self) -> Vec<SourceInfo> {
+                vec![SourceInfo { id: SourceId::new(self.id), name: self.id.into(), status: self.status.clone() }]
+            }
+            async fn tools(&self) -> Vec<ToolSpec> {
+                Vec::new()
+            }
+            async fn primer(&self, _workspace: &WorkspaceInfo) -> Result<Primer, KnowledgeError> {
+                Ok(Primer::default())
+            }
+            async fn call(
+                &self,
+                _id: ActionId,
+                source: &SourceId,
+                _tool: &str,
+                _args: serde_json::Value,
+            ) -> Result<Observation, KnowledgeError> {
+                Err(KnowledgeError::SourceUnavailable(source.clone()))
+            }
+            async fn record(
+                &self,
+                id: ActionId,
+                _source: &SourceId,
+                _entry: KnowledgeEntry,
+            ) -> Result<Observation, KnowledgeError> {
+                if self.fails {
+                    return Err(KnowledgeError::Other("no room".into()));
+                }
+                *self.written.lock().unwrap() += 1;
+                Ok(Observation::new(id, Outcome::Recorded { location: None }))
+            }
+        }
+
+        let ready = Recorder::new("ready", SourceStatus::Ready, false);
+        let missing = Recorder::new("missing", SourceStatus::Missing, false);
+        let broken = Recorder::new("broken", SourceStatus::Ready, true);
+        let after = Recorder::new("after", SourceStatus::Ready, false);
+        let mut app = App::new(false);
+        app.session = Some(SessionId::new("s2"));
+        app.conversation.push(crate::app::Entry { speaker: Speaker::User, text: "hello".into() });
+        let personal: Vec<Arc<dyn Knowledge>> = vec![ready.clone(), missing.clone(), broken.clone(), after.clone()];
+        write_back(&app, &workspace(), &personal).await;
+        assert_eq!(*ready.written.lock().unwrap(), 1);
+        assert_eq!(*missing.written.lock().unwrap(), 0, "missing sources are left alone");
+        assert_eq!(*broken.written.lock().unwrap(), 0, "a failing source writes nothing");
+        assert_eq!(*after.written.lock().unwrap(), 1, "one failure doesn't stop the rest");
     }
 }

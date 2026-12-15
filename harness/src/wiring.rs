@@ -24,6 +24,7 @@ use nixxa_controller::scrub::Scrubber;
 use nixxa_controller::{Controller, ControllerConfig, StillConfirmed};
 use nixxa_db::SqliteStore;
 use nixxa_db::memory::MemoryStore;
+#[cfg(test)]
 use nixxa_knowledge::fake::FakeKnowledge;
 use nixxa_knowledge::{CodeGraph, Sources};
 
@@ -87,7 +88,7 @@ pub(crate) async fn latest_session(store: &dyn Store, root: &Path) -> Result<Opt
 }
 
 /// A controller for `brain` and `account` working in `workplace`, recording to `store`, with the
-/// Stage 2 knowledge, reporting to the UI through `ui`.
+/// session's knowledge sources, reporting to the UI through `ui`.
 pub(crate) fn controller(
     brain: Arc<dyn Brain>,
     account: AccountRef,
@@ -102,8 +103,10 @@ pub(crate) fn controller(
         workplace.sandbox.clone(),
         store,
         Arc::new(Sources::new(
-            [Arc::new(FakeKnowledge) as Arc<dyn Knowledge>, Arc::new(CodeGraph::discover(workspace.root.clone()))]
+            services
+                .personal
                 .into_iter()
+                .chain([Arc::new(CodeGraph::discover(workspace.root.clone())) as Arc<dyn Knowledge>])
                 .chain(services.docs)
                 .collect(),
         )),
@@ -202,6 +205,8 @@ pub(crate) struct Services {
     pub(crate) scrubber: Arc<Scrubber>,
     /// Library documentation (Stage 10); none under `--fake`, which stays off the network.
     pub(crate) docs: Option<Arc<dyn Knowledge>>,
+    /// The user's memory and vault (Stage 11), or the Stage 2 fake under `--fake`.
+    pub(crate) personal: Vec<Arc<dyn Knowledge>>,
 }
 
 /// What the accounts screen shows.
@@ -899,7 +904,11 @@ pub(crate) mod tests {
     }
 
     fn test_services() -> Services {
-        Services { scrubber: test_scrubber(), docs: None }
+        Services {
+            scrubber: test_scrubber(),
+            docs: None,
+            personal: vec![Arc::new(FakeKnowledge) as Arc<dyn Knowledge>],
+        }
     }
     use crate::app::tests::key;
     use crate::app::{ActivityState, App, Effect, Speaker};
@@ -1157,7 +1166,11 @@ pub(crate) mod tests {
             &place,
             store.clone(),
             &link,
-            Services { scrubber: scrubber.clone(), docs: None },
+            Services {
+                scrubber: scrubber.clone(),
+                docs: None,
+                personal: vec![Arc::new(FakeKnowledge) as Arc<dyn Knowledge>],
+            },
         );
         controller.start_session().await.unwrap();
         let (commands, rx) = mpsc::channel(8);
