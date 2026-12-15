@@ -1246,7 +1246,7 @@ Every stage ends with something that runs and a checklist that must be true befo
     Bedrock API keys and non-Claude models, Foundry's non-OpenAI models, Azure API keys, model
     listing. Merged (PR #40).
 
-### Stage 10 — Code intelligence *(in progress)*
+### Stage 10 — Code intelligence *(done)*
 - **LSP (#8):** language servers as sandbox services; diagnostics, definition, references and
   hover as actions.
 - **The repo map (#8):** the sandbox's `RepoMap`, given to the agent at a session's start and

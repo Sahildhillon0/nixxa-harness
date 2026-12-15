@@ -14,7 +14,7 @@ Linux, macOS and Windows. See
 
 ## Current stage
 
-**Stage 10 — Code intelligence: in progress.** Four PRs, each merged before the next: A, LSP
+**Stage 10 — Code intelligence: done (PR #44 merged).** Four PRs, each merged before the next: A, LSP
 (diagnostics, definition, references and hover as sandbox actions); B, the repo map; C, the
 knowledge MCP client and CodeGraph; D, Context7.
 - PR A, LSP (merged, PR #41): the position convention (D-119); language servers inside the sandbox,
@@ -28,8 +28,10 @@ knowledge MCP client and CodeGraph; D, Context7.
 - PR C, the MCP client and CodeGraph (merged, PR #43): a source only for an indexed workspace, indexed by
   the user's `/index` (D-131); knowledge calls and records need no approval, answers capped (D-132); the private
   MCP client (D-133); knowledge sets used as one (D-134).
-- PR D, Context7 (in review): asked only a library's name, id, topic and language, and its key an
+- PR D, Context7 (merged, PR #44): asked only a library's name, id, topic and language, and its key an
   account's (D-135).
+
+**Next: Stage 11, knowledge: personal (Obsidian + claude-mem).**
 
 **After Stage 10:** Anthropic sign-in (a Claude subscription or a Console-created API key) was added at the user's request, superseding D-091 (D-136).
 
