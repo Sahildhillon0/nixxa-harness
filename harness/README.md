@@ -48,7 +48,8 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
     account setting `model.<account>`.
 
   `wiring::Models` picks the brain from the account's provider. `--fake` uses the scripted Stage 2
-  brain. Knowledge is still the Stage 2 fake; the store is real since Stage 5.
+  brain. Knowledge is real since Stage 11 (claude-mem, the Obsidian vault, CodeGraph, Context7),
+  with the Stage 2 fake under `--fake`; the store is real since Stage 5.
 - **Where the agent works (`place.rs`, `workplace.rs`, `copy.rs`):** asked at every launch: an
   empty sandbox, this directory (`HostSandbox`, not isolated), or this directory in the sandbox,
   as the real files or a copy (`BwrapSandbox`). `workplace::blocked` lists the choices that can't
