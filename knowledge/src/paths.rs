@@ -223,15 +223,18 @@ mod tests {
 
     #[test]
     fn the_first_registry_that_names_a_vault_is_used() {
-        let reads = |path: &Path| match path.to_str()? {
-            "/cfg/obsidian/obsidian.json" => Some(r#"{"vaults":{"a":{"path":"/vaults/flatpak","ts":1}}}"#.to_string()),
-            "/home/me/.var/app/md.obsidian.Obsidian/config/obsidian/obsidian.json" => {
-                Some(r#"{"vaults":{"a":{"path":"/vaults/native","ts":2}}}"#.to_string())
-            }
-            _ => None,
-        };
         let vars = env(&[("HOME", "/home/me"), ("XDG_CONFIG_HOME", "/cfg")]);
-        assert_eq!(obsidian_vault(Platform::Linux, &vars, &reads), Some(abs("vaults/flatpak")));
+        let places = obsidian_registries(Platform::Linux, &vars);
+        let reads = |path: &Path| {
+            if path == places[0] {
+                Some(r#"{"vaults":{"a":{"path":"/vaults/native","ts":1}}}"#.to_string())
+            } else if path == places[1] {
+                Some(r#"{"vaults":{"a":{"path":"/vaults/flatpak","ts":2}}}"#.to_string())
+            } else {
+                None
+            }
+        };
+        assert_eq!(obsidian_vault(Platform::Linux, &vars, &reads), Some(abs("vaults/native")));
         let unreadable = |_: &Path| None;
         assert_eq!(obsidian_vault(Platform::Linux, &vars, &unreadable), None);
     }

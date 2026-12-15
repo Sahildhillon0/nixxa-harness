@@ -27,8 +27,9 @@ use crate::paths::{Env, Platform, claude_mem_data};
 /// The source's id: what the status bar shows.
 const ID: &str = "mem";
 const NAME: &str = "claude-mem";
-/// The worker's port when nothing says otherwise (its per-user default is `37700 + uid % 100`;
-/// settings.json carries the real one once claude-mem has run).
+/// The worker's port when nothing says otherwise. claude-mem's per-user default is
+/// `37700 + uid % 100`; Nixxa can't read the user id on every OS, so it starts at the base, and
+/// `settings.json` (written once claude-mem has run) carries the real one.
 const DEFAULT_PORT: u16 = 37700;
 /// The most of one answer that reaches the model.
 const RESULT_CAP: usize = 32 * 1024;
@@ -245,10 +246,12 @@ impl Knowledge for ClaudeMem {
                 let query = match query {
                     Query::Anchor(anchor) => anchor,
                     Query::Search { query, mut rest } => {
+                        // `format=json`, not the table `index` gives: the anchor's id is read
+                        // from `observations[].id`, which only the JSON answer has.
                         let mut find = vec![
                             ("query".into(), query),
                             ("type".into(), "observations".into()),
-                            ("format".into(), "index".into()),
+                            ("format".into(), "json".into()),
                             ("limit".into(), "1".into()),
                         ];
                         find.extend(rest.iter().cloned());
@@ -271,7 +274,7 @@ impl Knowledge for ClaudeMem {
             }
             other => return Err(KnowledgeError::UnknownTool { source_id: source.clone(), tool: other.into() }),
         };
-        Ok(Observation::new(id, Outcome::Text { content: capped_to(&pretty(&answer), RESULT_CAP) }))
+        Ok(Observation::new(id, Outcome::Text { content: capped_to(&readable(&answer), RESULT_CAP) }))
     }
 
     async fn record(
@@ -577,8 +580,30 @@ fn first_id(answer: &Value) -> Option<String> {
     None
 }
 
-/// The recent context as readable text.
+/// The text of an MCP-shaped answer (the `text` parts of its `content`), which is what the
+/// worker's table and context routes send. `None` when it isn't one.
+fn mcp_text(answer: &Value) -> Option<String> {
+    let parts = answer.get("content")?.as_array()?;
+    let text: Vec<&str> = parts
+        .iter()
+        .filter_map(|part| {
+            let kind = part.get("type").and_then(Value::as_str)?;
+            (kind == "text").then(|| part.get("text").and_then(Value::as_str)).flatten()
+        })
+        .collect();
+    if text.is_empty() { None } else { Some(text.join("\n")) }
+}
+
+/// An answer as the model should read it: the text the worker meant, else the JSON.
+fn readable(answer: &Value) -> String {
+    mcp_text(answer).unwrap_or_else(|| pretty(answer))
+}
+
+/// The recent context as readable text: the worker's own text, else the object form.
 fn recent_text(project: &str, answer: &Value) -> String {
+    if let Some(text) = mcp_text(answer) {
+        return text;
+    }
     let rows = |kind: &str| answer.get(kind).and_then(Value::as_array).cloned().unwrap_or_default();
     let (summaries, observations) = (rows("summaries"), rows("observations"));
     if summaries.is_empty() && observations.is_empty() {

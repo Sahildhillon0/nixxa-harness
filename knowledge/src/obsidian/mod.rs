@@ -7,8 +7,8 @@
 //!
 //! Everything stays inside the vault: a path is refused if it is absolute, climbs out with `..`,
 //! resolves through a link to somewhere else, or names Obsidian's own `.obsidian` folder (read
-//! or written). Writes only add files, with a fresh name, written whole and renamed into place;
-//! nothing is ever deleted, renamed or overwritten.
+//! or written). Writes only add files, with a fresh name, written whole and linked into place;
+//! nothing of the user's is ever deleted, renamed or overwritten.
 
 #[cfg(test)]
 mod tests;
@@ -35,6 +35,8 @@ const RESULT_CAP: usize = 32 * 1024;
 const PRIMER_CAP: usize = 16 * 1024;
 /// The most of one note that is read while searching or following links.
 const NOTE_MAX: u64 = 1024 * 1024;
+/// The most notes one look at the vault lists, so a huge vault can't stall a session.
+const NOTES_MAX: usize = 5000;
 /// How many notes a search returns unless it asks otherwise, and the most it may ask.
 const SEARCH_DEFAULT: u64 = 10;
 const SEARCH_MAX: u64 = 50;
@@ -119,13 +121,15 @@ impl Obsidian {
         Ok(real)
     }
 
-    /// Every Markdown note in the vault, in path order, without following links or looking in
-    /// hidden folders (`.obsidian`, `.trash`).
-    fn notes(&self) -> Result<Vec<PathBuf>, KnowledgeError> {
+    /// Markdown notes in the vault, in path order, without following links or looking in hidden
+    /// folders (`.obsidian`, `.trash`). At most [`NOTES_MAX`] are listed; the flag says whether
+    /// there were more, so an answer can say it didn't see the whole vault.
+    fn notes(&self) -> Result<(Vec<PathBuf>, bool), KnowledgeError> {
         let root = self.root()?;
         let mut notes = Vec::new();
         let mut folders = vec![root.to_path_buf()];
-        while let Some(folder) = folders.pop() {
+        let mut cut = false;
+        'walk: while let Some(folder) = folders.pop() {
             let entries = match std::fs::read_dir(&folder) {
                 Ok(entries) => entries,
                 Err(err) if folder == root => {
@@ -144,11 +148,15 @@ impl Obsidian {
                     folders.push(path);
                 } else if kind.is_file() && markdown(&path) {
                     notes.push(path);
+                    if notes.len() >= NOTES_MAX {
+                        cut = true;
+                        break 'walk;
+                    }
                 }
             }
         }
         notes.sort();
-        Ok(notes)
+        Ok((notes, cut))
     }
 
     /// The project note for `workspace`: one named after it, else one whose frontmatter says
@@ -159,7 +167,7 @@ impl Obsidian {
             return Ok(None);
         }
         let mut found: Vec<(u8, usize, PathBuf)> = Vec::new();
-        for note in self.notes()? {
+        for note in self.notes()?.0 {
             let stem = note.file_stem().map(|stem| stem.to_string_lossy().to_lowercase()).unwrap_or_default();
             let text = read_note(&note).unwrap_or_default();
             let by_project = frontmatter(&text).is_some_and(|front| {
@@ -242,14 +250,22 @@ impl Knowledge for Obsidian {
         if entry.body.trim().is_empty() && entry.title.trim().is_empty() {
             return Err(KnowledgeError::Other("the note is empty, so nothing was written".into()));
         }
-        let folder = self.session_folder()?;
-        std::fs::create_dir_all(&folder)
+        let asked = self.session_folder()?;
+        std::fs::create_dir_all(&asked)
             .map_err(|err| KnowledgeError::Other(format!("the session folder can't be made: {err}")))?;
+        // The folder may itself be a link out of the vault: check where it really is, not just
+        // what it is called.
+        let real_root = std::fs::canonicalize(root)
+            .map_err(|err| KnowledgeError::Other(format!("the vault can't be reached: {err}")))?;
+        let folder = std::fs::canonicalize(&asked)
+            .map_err(|err| KnowledgeError::Other(format!("the session folder can't be reached: {err}")))?;
+        if !folder.starts_with(&real_root) {
+            return Err(KnowledgeError::Other(format!("`{}` resolves outside the vault", self.sessions)));
+        }
         let title = if entry.title.trim().is_empty() { "Session".to_string() } else { entry.title.clone() };
-        let note = free_name(&folder, file_name(&title));
         let text = session_note(&title, &entry);
-        write_new(&note, &text)?;
-        Ok(Observation::new(id, Outcome::Recorded { location: Some(shown(&note, root)) }))
+        let note = add_note(&folder, &file_name(&title), &text)?;
+        Ok(Observation::new(id, Outcome::Recorded { location: Some(shown(&note, &real_root)) }))
     }
 }
 
@@ -282,8 +298,9 @@ impl Obsidian {
         };
         let root = self.root()?;
         let wanted = query.to_lowercase();
+        let (notes, cut) = self.notes()?;
         let mut hits: Vec<(u32, PathBuf, String)> = Vec::new();
-        for note in self.notes()? {
+        for note in notes {
             let Some(text) = read_note(&note) else { continue };
             let stem = note.file_stem().map(|stem| stem.to_string_lossy().to_lowercase()).unwrap_or_default();
             let lower = text.to_lowercase();
@@ -312,6 +329,11 @@ impl Obsidian {
             if !snippet.is_empty() {
                 out.push_str(&format!("\n  {snippet}"));
             }
+        }
+        if cut {
+            out.push_str(&format!(
+                "\n\n[the vault has more notes than the {NOTES_MAX} read at once; some were not searched]"
+            ));
         }
         Ok(out)
     }
@@ -350,7 +372,7 @@ impl Obsidian {
             }
             out.push_str(&format!("Notes linking to `{}`:\n", shown(&note, root)));
             let mut incoming = Vec::new();
-            for other in self.notes()? {
+            for other in self.notes()?.0 {
                 if other == note {
                     continue;
                 }
@@ -520,21 +542,6 @@ fn file_name(title: &str) -> String {
     if short.is_empty() { "Session".into() } else { short }
 }
 
-/// `name.md`, or the first free `name 2.md`, `name 3.md`… nothing is overwritten.
-fn free_name(folder: &Path, name: String) -> PathBuf {
-    let first = folder.join(format!("{name}.md"));
-    if !first.exists() {
-        return first;
-    }
-    for number in 2..1000 {
-        let candidate = folder.join(format!("{name} {number}.md"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    folder.join(format!("{name} {}.md", std::process::id()))
-}
-
 fn session_note(title: &str, entry: &KnowledgeEntry) -> String {
     let mut out = String::from("---\nsource: nixxa\n");
     out.push_str(&format!("title: \"{}\"\n", title.replace('"', "'").replace('\n', " ")));
@@ -551,20 +558,64 @@ fn session_note(title: &str, entry: &KnowledgeEntry) -> String {
     out
 }
 
-/// Writes a new note whole, through a temporary file beside it, then moves it into place.
-fn write_new(path: &Path, text: &str) -> Result<(), KnowledgeError> {
-    let folder = path.parent().unwrap_or(Path::new("."));
-    let temporary = folder.join(format!(".nixxa-{}-{}.tmp", std::process::id(), text.len()));
+/// Adds `text` as `name.md`, or `name 2.md`, `name 3.md`…, never replacing a note that exists.
+/// The text is written whole to a temporary file and linked into place: a link fails if the name
+/// was taken meanwhile, so two writers can't overwrite each other.
+fn add_note(folder: &Path, name: &str, text: &str) -> Result<PathBuf, KnowledgeError> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let failed = |err: std::io::Error| KnowledgeError::Other(format!("the note can't be written: {err}"));
-    {
-        let mut file = std::fs::File::create(&temporary).map_err(failed)?;
-        file.write_all(text.as_bytes()).map_err(failed)?;
-        file.sync_all().map_err(failed)?;
-    }
-    std::fs::rename(&temporary, path).map_err(|err| {
+    let temporary = folder.join(format!(
+        ".nixxa-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(err) = written {
         let _ = std::fs::remove_file(&temporary);
-        KnowledgeError::Other(format!("the note can't be written: {err}"))
-    })
+        return Err(failed(err));
+    }
+    let mut trouble = None;
+    for number in 1..1000 {
+        let path =
+            if number == 1 { folder.join(format!("{name}.md")) } else { folder.join(format!("{name} {number}.md")) };
+        match std::fs::hard_link(&temporary, &path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&temporary);
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                // A filesystem without hard links: write the name directly, still never replacing one.
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(mut file) => {
+                        let done = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+                        let _ = std::fs::remove_file(&temporary);
+                        done.map_err(failed)?;
+                        return Ok(path);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        trouble = Some(err);
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                trouble = Some(err);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&temporary);
+    Err(failed(
+        trouble.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::AlreadyExists, "every name up to 1000 is taken")
+        }),
+    ))
 }
 
 /// `text` cut to `cap`, with a note when it was.

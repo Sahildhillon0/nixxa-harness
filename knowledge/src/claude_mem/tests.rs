@@ -202,12 +202,15 @@ async fn claude_mem_offers_its_three_tools() {
 #[tokio::test]
 async fn search_asks_the_worker_with_the_filters() {
     let data = Folder::new();
-    let worker = worker(vec![("/api/search", json!({ "observations": [{ "id": 1, "title": "Auth fix" }] }))]).await;
+    // The worker sends its table as MCP text, not as JSON rows.
+    let table = "# Search results\n\n| ID | Title |\n| 1 | Auth fix |";
+    let worker = worker(vec![("/api/search", json!({ "content": [{ "type": "text", "text": table }] }))]).await;
     let source = source(&data, &worker);
     let answer =
         call(&source, "search", json!({ "query": "auth", "type": "observations", "limit": 5, "project": "nixxa" }))
             .await;
     assert!(answer.contains("Auth fix"), "{answer}");
+    assert!(!answer.contains("\\n"), "the table is shown as text, not escaped JSON: {answer}");
     let seen = worker.requests();
     assert!(seen.contains("GET /api/search?"), "{seen}");
     for part in ["query=auth", "type=observations", "limit=5", "project=nixxa"] {
@@ -228,6 +231,7 @@ async fn timeline_finds_an_anchor_from_a_query() {
     assert!(answer.contains("\"id\": 42"), "{answer}");
     let seen = worker.requests();
     assert!(seen.contains("GET /api/search?"), "it looks the anchor up: {seen}");
+    assert!(seen.contains("format=json"), "the id is only in the JSON answer: {seen}");
     assert!(seen.contains("GET /api/timeline?anchor=42&depth_before=2"), "{seen}");
 }
 
@@ -246,11 +250,9 @@ async fn get_observations_batches_the_ids() {
 #[tokio::test]
 async fn the_primer_is_the_projects_recent_context() {
     let data = Folder::new();
-    let worker = worker(vec![(
-        "/api/context/recent",
-        json!({ "summaries": [], "observations": [{ "id": 1, "title": "Earlier fix", "narrative": "Did X" }] }),
-    )])
-    .await;
+    // The worker's /api/context/recent sends MCP text, not `summaries`/`observations` rows.
+    let text = "# Recent Session Context\n\n## Earlier fix\n\nDid X";
+    let worker = worker(vec![("/api/context/recent", json!({ "content": [{ "type": "text", "text": text }] }))]).await;
     let source = source(&data, &worker);
     let primer = source.primer(&workspace("nixxa")).await.unwrap();
     assert_eq!(primer.sections.len(), 1);

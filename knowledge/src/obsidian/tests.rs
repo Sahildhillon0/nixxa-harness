@@ -230,6 +230,21 @@ async fn a_session_folder_outside_the_vault_or_in_dot_folders_is_refused() {
     assert!(!vault.path().join("escape").exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_folder_linking_out_of_the_vault_is_refused() {
+    let vault = Vault::new();
+    let outside = std::env::temp_dir().join(format!("nixxa-session-link-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&outside);
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, vault.path().join("Sessions")).unwrap();
+    let entry = KnowledgeEntry { title: "t".into(), body: "b".into(), tags: vec![] };
+    let err = vault.source().record(ActionId::new("a"), &SourceId::new(ID), entry).await.unwrap_err();
+    assert!(matches!(err, KnowledgeError::Other(_)), "{err:?}");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0, "nothing is written outside the vault");
+    fs::remove_dir_all(&outside).unwrap();
+}
+
 #[tokio::test]
 async fn an_unknown_source_or_tool_is_refused() {
     let vault = Vault::new();
