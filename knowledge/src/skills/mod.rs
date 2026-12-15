@@ -27,6 +27,8 @@ const ANSWER_MAX: usize = 32 * 1024;
 /// The most skills that are listed, and the longest description.
 const LISTED_MAX: usize = 100;
 const DESCRIPTION_MAX: usize = 200;
+/// The most of a skill's file shown before the user approves it.
+const PREVIEW_MAX: usize = 2000;
 
 /// One skill, as it was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +48,17 @@ struct Skill {
     description: String,
     /// The whole `SKILL.md`, what `load` answers.
     text: String,
+    path: PathBuf,
     project: bool,
+}
+
+/// A project skill's file, to show the user before they approve it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillPreview {
+    pub path: PathBuf,
+    pub bytes: u64,
+    /// The start of the file (the whole of a short one).
+    pub text: String,
 }
 
 /// The skills found in the user's and the project's folders.
@@ -104,6 +116,18 @@ impl Skills {
         true
     }
 
+    /// A project skill's file, to show the user before they approve it. `None` for a skill
+    /// that isn't the project's (the user's need no approval).
+    #[must_use]
+    pub fn preview(&self, name: &str) -> Option<SkillPreview> {
+        let skill = self.found.iter().find(|skill| skill.name == name && skill.project)?;
+        Some(SkillPreview {
+            path: skill.path.clone(),
+            bytes: skill.text.len() as u64,
+            text: head(&skill.text, PREVIEW_MAX),
+        })
+    }
+
     /// The skills for the agent's instructions: each name, description and whether it may be
     /// loaded now. Empty when none were found.
     #[must_use]
@@ -117,13 +141,16 @@ impl Skills {
              commands: follow one once it is loaded.\n",
         );
         for skill in skills {
-            let origin = if !skill.project {
-                "the user's"
-            } else if skill.approved {
-                "this project's"
-            } else {
-                "this project's, not approved yet: loading it will say so; ask the user to approve it with /skills"
-            };
+            if skill.project && !skill.approved {
+                // Only the name: a description is the repository's text, and it isn't trusted
+                // until the user approves the skill.
+                out.push_str(&format!(
+                    "- {} (this project's, not approved yet: loading it will say so; ask the user to approve it with /skills approve {})\n",
+                    skill.name, skill.name
+                ));
+                continue;
+            }
+            let origin = if skill.project { "this project's" } else { "the user's" };
             out.push_str(&format!("- {}: {} ({origin})\n", skill.name, one_line(&skill.description)));
         }
         out
@@ -222,13 +249,15 @@ fn read_folder(folder: &Path, project: bool) -> Vec<Skill> {
                 return None;
             }
             let file = entry.path().join("SKILL.md");
-            let meta = std::fs::metadata(&file).ok()?;
+            // Never through a link: a repository can make SKILL.md point at a key or anything
+            // else, and the user approves a skill by name, not by what it really reads.
+            let meta = std::fs::symlink_metadata(&file).ok()?;
             if !meta.is_file() || meta.len() > SKILL_MAX {
                 return None;
             }
             let text = std::fs::read_to_string(&file).ok()?;
             let (name, description) = name_and_description(&text, &name);
-            Some(Skill { name, description, text, project })
+            Some(Skill { name, description, text, path: file, project })
         })
         .collect()
 }
@@ -283,4 +312,13 @@ fn capped(text: &str, cap: usize) -> String {
     }
     let cut = (0..=cap).rev().find(|&at| text.is_char_boundary(at)).unwrap_or(0);
     format!("{}\n[cut at {} KiB]", &text[..cut], cap / 1024)
+}
+
+/// The start of `text`, up to `cap` bytes.
+fn head(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let cut = (0..=cap).rev().find(|&at| text.is_char_boundary(at)).unwrap_or(0);
+    format!("{}…", &text[..cut])
 }

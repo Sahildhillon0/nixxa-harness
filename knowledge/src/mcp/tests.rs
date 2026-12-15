@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, duplex, split};
 use tokio::net::TcpListener;
 
-use super::{Client, Http, McpError, McpTool, Spawn, Stdio, ToolResult};
+use super::{Client, Http, McpError, McpTool, Spawn, Stdio, ToolResult, checked_base};
 
 const QUICK: Duration = Duration::from_millis(300);
 pub(crate) const CHILD_ENV: &str = "NIXXA_MCP_TEST_CHILD";
@@ -397,4 +397,17 @@ async fn http_reads_an_answer_that_comes_as_an_event_stream_after_other_events()
     .await;
     let client = Client::connect(Http::new(&url, None, QUICK)).await.unwrap();
     assert_eq!(client.tools().await.unwrap().len(), 1);
+}
+
+#[test]
+fn a_base_is_http_only_on_this_machine_and_https_anywhere() {
+    assert_eq!(checked_base("http://127.0.0.1:37700/"), Ok("http://127.0.0.1:37700".into()));
+    assert_eq!(checked_base("http://localhost:3000/mcp"), Ok("http://localhost:3000/mcp".into()));
+    assert_eq!(checked_base("http://[::1]:8080"), Ok("http://[::1]:8080".into()));
+    assert_eq!(checked_base("https://memory.example/mcp/"), Ok("https://memory.example/mcp".into()));
+    let refused = checked_base("http://memory.example/mcp").unwrap_err();
+    assert!(refused.contains("not on this machine"), "{refused}");
+    assert!(checked_base("ftp://localhost").unwrap_err().contains("not http or https"));
+    assert!(checked_base("localhost:3000").unwrap_err().contains("needs http"));
+    assert!(checked_base("http:///x").unwrap_err().contains("no host"));
 }

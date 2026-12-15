@@ -84,12 +84,16 @@ async fn a_project_skill_is_listed_but_only_loads_once_approved() {
     folder.skill("deploy", "---\nname: deploy\ndescription: Ship it.\n---\nSteps.\n");
     let skills = Skills::discover(folder.project());
     let id = SourceId::new(ID);
-    assert!(skills.listing().contains("not approved yet"), "{}", skills.listing());
+    let listing = skills.listing();
+    assert!(listing.contains("deploy"), "{listing}");
+    assert!(!listing.contains("Ship it."), "an unapproved skill's description isn't trusted yet: {listing}");
     let err = skills.call(ActionId::new("a"), &id, "load", serde_json::json!({ "name": "deploy" })).await.unwrap_err();
     assert!(matches!(&err, KnowledgeError::Other(why) if why.contains("isn't approved")), "{err:?}");
+    assert!(skills.preview("deploy").is_some_and(|preview| preview.text.contains("Steps.") && preview.bytes > 0));
     assert!(skills.approve("deploy"));
     assert!(!skills.approve("no-such-skill"));
     assert!(skills.list()[0].approved);
+    assert!(skills.listing().contains("Ship it."), "approved, its description is shown");
     assert!(skills.call(ActionId::new("a"), &id, "load", serde_json::json!({ "name": "deploy" })).await.is_ok());
 }
 
@@ -119,11 +123,24 @@ fn what_isnt_a_readable_skill_folder_is_left_out() {
     fs::create_dir_all(folder.path().join("too-big")).unwrap();
     fs::write(folder.path().join("too-big").join("SKILL.md"), "x".repeat(usize::try_from(SKILL_MAX).unwrap() + 1))
         .unwrap();
+    #[cfg(unix)]
+    {
+        // A repository can make SKILL.md a link to a key or anything else; it isn't followed.
+        let outside = std::env::temp_dir().join(format!("nixxa-skill-outside-{}", std::process::id()));
+        fs::write(&outside, "secret").unwrap();
+        fs::create_dir_all(folder.path().join("linked")).unwrap();
+        std::os::unix::fs::symlink(&outside, folder.path().join("linked").join("SKILL.md")).unwrap();
+    }
     let skills = Skills::discover(folder.user());
     let list = skills.list();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].name, "good", "the folder's name when the frontmatter has none");
     assert_eq!(list[0].description, "no frontmatter, just words.", "the first text line");
+    #[cfg(unix)]
+    {
+        let outside = std::env::temp_dir().join(format!("nixxa-skill-outside-{}", std::process::id()));
+        let _ = fs::remove_file(outside);
+    }
 }
 
 #[tokio::test]

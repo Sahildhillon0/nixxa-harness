@@ -180,3 +180,33 @@ async fn a_stdio_server_whose_program_is_missing_says_so() {
     assert!(matches!(&sources[0].status, SourceStatus::Error(why) if why.contains("not on PATH")));
     assert!(mcp.tools().await.is_empty());
 }
+
+#[tokio::test]
+async fn a_key_never_goes_over_plain_http_to_another_machine() {
+    let config = ServerConfig {
+        name: "far".into(),
+        transport: Transport::Http { url: "http://memory.example/mcp".into(), key: Some(Secret::new("k-1234")) },
+        read_only: false,
+    };
+    let mcp = UserMcp::new(vec![config], PathBuf::from("/nowhere"));
+    assert!(mcp.tools().await.is_empty());
+    let sources = mcp.sources().await;
+    assert!(
+        matches!(&sources[0].status, SourceStatus::Error(why) if why.contains("not on this machine")),
+        "{:?}",
+        sources[0].status
+    );
+}
+
+#[test]
+fn a_failed_server_rests_before_the_tool_list_tries_it_again() {
+    assert!(!cooling(&Link::default()));
+    let cooling_now = Link {
+        failed: Some("down".into()),
+        retry_at: Some(std::time::Instant::now() + RETRY_AFTER),
+        ..Link::default()
+    };
+    assert!(cooling(&cooling_now));
+    let over = Link { retry_at: Some(std::time::Instant::now() - RETRY_AFTER), ..Link::default() };
+    assert!(!cooling(&over), "the wait is over");
+}

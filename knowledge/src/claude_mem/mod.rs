@@ -384,7 +384,7 @@ fn worker_base(data: &Path, env: Env<'_>) -> Result<String, String> {
             .filter(|value| !value.is_empty())
     };
     if let Some(url) = text("CLAUDE_MEM_WORKER_URL") {
-        return checked_base(&url);
+        return crate::mcp::checked_base(&url);
     }
     let settings = settings(&data.join("settings.json"))?;
     let host = text("CLAUDE_MEM_WORKER_HOST")
@@ -393,7 +393,7 @@ fn worker_base(data: &Path, env: Env<'_>) -> Result<String, String> {
     let port = text("CLAUDE_MEM_WORKER_PORT")
         .or_else(|| setting(&settings, "CLAUDE_MEM_WORKER_PORT"))
         .unwrap_or_else(|| DEFAULT_PORT.to_string());
-    checked_base(&format!("http://{}:{port}", bracket_host(host.trim())))
+    crate::mcp::checked_base(&format!("http://{}:{port}", bracket_host(host.trim())))
 }
 
 /// claude-mem's settings, or an empty object when it has none yet.
@@ -419,42 +419,7 @@ fn setting(settings: &Value, name: &str) -> Option<String> {
     }
 }
 
-/// A worker URL we may use: http only to this machine (the worker holds the user's memory),
-/// https anywhere.
-fn checked_base(url: &str) -> Result<String, String> {
-    let url = url.trim().trim_end_matches('/');
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return Err(format!("the worker URL `{url}` needs http:// or https://"));
-    };
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "http" && scheme != "https" {
-        return Err(format!("the worker URL `{url}` is not http or https"));
-    }
-    let host = host_of(rest);
-    if host.is_empty() {
-        return Err(format!("the worker URL `{url}` has no host"));
-    }
-    if scheme == "http" && !is_loopback(host) {
-        return Err(format!(
-            "the worker at `{url}` is not on this machine: plain http is only used for a local claude-mem"
-        ));
-    }
-    Ok(url.to_string())
-}
-
-fn host_of(rest: &str) -> &str {
-    let authority = rest.split('/').next().unwrap_or("");
-    if let Some(after) = authority.strip_prefix('[') {
-        return after.split(']').next().unwrap_or("");
-    }
-    authority.split(':').next().unwrap_or("")
-}
-
-fn is_loopback(host: &str) -> bool {
-    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    matches!(host.as_str(), "localhost" | "::1") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
+/// A host, bracketed when it is IPv6, for putting a port after it in a URL.
 fn bracket_host(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() }
 }

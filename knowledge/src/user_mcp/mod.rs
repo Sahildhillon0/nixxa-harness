@@ -3,13 +3,15 @@
 //!
 //! The harness reads the servers from `config.toml` and resolves their credentials through
 //! `accounts`; this module only runs them, over stdio on the host or over streamable HTTP, and
-//! turns their tools into the contract's. Its tools are treated as mutating (the policy gate's
-//! business) unless the user marked the server read-only (D-143). Nothing here reads config.
+//! turns their tools into the contract's. Its tools are treated as mutating (a mutating one asks
+//! in Ask mode, D-145) unless the user marked the server read-only (D-143). Nothing here reads
+//! config.
 
 #[cfg(test)]
 mod tests;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nixxa_contracts::{
@@ -23,6 +25,9 @@ use crate::mcp::{Client, Http, McpTool, REQUEST_TIMEOUT, Spawn, Stdio};
 
 /// The most of one answer that reaches the model.
 const RESULT_CAP: usize = 32 * 1024;
+/// How long a server that failed is left alone before the tool list tries it again; a direct
+/// call still tries at once.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// What a server is given of this process's environment, besides its credentials.
 const PASSED_ON: [&str; 12] = [
     "PATH",
@@ -79,6 +84,8 @@ struct Up {
 struct Link {
     up: Option<Up>,
     failed: Option<String>,
+    /// When a failed server may be tried again by the tool list.
+    retry_at: Option<Instant>,
 }
 
 /// One server and its connection, started when first needed.
@@ -134,7 +141,15 @@ impl UserMcp {
                 Client::connect(stdio).await.map_err(|err| err.to_string())?
             }
             Transport::Http { url, key } => {
-                let http = Http::new(url, key.as_ref().map(|key| key.expose().to_string()), REQUEST_TIMEOUT);
+                // A key never goes over plain http to another machine (where the server runs is
+                // the user's choice, but a secret in the clear isn't).
+                let url = match key {
+                    Some(_) => {
+                        crate::mcp::checked_base(url).map_err(|why| format!("the server URL is refused: {why}"))?
+                    }
+                    None => url.clone(),
+                };
+                let http = Http::new(&url, key.as_ref().map(|key| key.expose().to_string()), REQUEST_TIMEOUT);
                 Client::connect(http).await.map_err(|err| err.to_string())?
             }
         };
@@ -148,16 +163,24 @@ impl UserMcp {
             match self.start(server).await {
                 Ok(up) => {
                     link.failed = None;
+                    link.retry_at = None;
                     link.up = Some(up);
                 }
                 Err(why) => {
                     link.failed = Some(why.clone());
+                    link.retry_at = Some(Instant::now() + RETRY_AFTER);
                     return Err(KnowledgeError::Other(format!("{}: {why}", server.config.name)));
                 }
             }
         }
         link.up.as_ref().ok_or_else(|| KnowledgeError::SourceUnavailable(SourceId::new(&server.config.name)))
     }
+}
+
+/// Whether a server that failed should be left alone for now: the tool list skips it rather
+/// than starting it again on every step.
+fn cooling(link: &Link) -> bool {
+    link.up.is_none() && link.retry_at.is_some_and(|at| at > Instant::now())
 }
 
 /// The status of one server: its program (for stdio), then its last failure.
@@ -186,6 +209,9 @@ impl Knowledge for UserMcp {
         let mut all = Vec::new();
         for server in &self.servers {
             let mut link = server.link.lock().await;
+            if cooling(&link) {
+                continue;
+            }
             let Ok(up) = self.up(server, &mut link).await else { continue };
             all.extend(up.tools.iter().map(|tool| ToolSpec {
                 source: SourceId::new(&server.config.name),

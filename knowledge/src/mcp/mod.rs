@@ -152,3 +152,38 @@ impl Client {
         Ok(ToolResult { text, is_error })
     }
 }
+
+/// A server URL Nixxa may use: http only to this machine, https anywhere. A local server is
+/// often plain http, but a secret must never go in the clear to another machine. The URL comes
+/// back without a trailing slash.
+pub(crate) fn checked_base(url: &str) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/');
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(format!("the server URL `{url}` needs http:// or https://"));
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("the server URL `{url}` is not http or https"));
+    }
+    let host = host_of(rest);
+    if host.is_empty() {
+        return Err(format!("the server URL `{url}` has no host"));
+    }
+    if scheme == "http" && !is_loopback(host) {
+        return Err(format!("the server at `{url}` is not on this machine: plain http is only used for a local one"));
+    }
+    Ok(url.to_string())
+}
+
+fn host_of(rest: &str) -> &str {
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Some(after) = authority.strip_prefix('[') {
+        return after.split(']').next().unwrap_or("");
+    }
+    authority.split(':').next().unwrap_or("")
+}
+
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    matches!(host.as_str(), "localhost" | "::1") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
