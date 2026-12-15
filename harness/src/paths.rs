@@ -56,6 +56,11 @@ pub(crate) fn policy_path() -> Option<PathBuf> {
     config_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("policy.toml"))
 }
 
+/// The user's slash-command templates: `<config dir>/nixxa/commands`.
+pub(crate) fn commands_dir() -> Option<PathBuf> {
+    config_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("commands"))
+}
+
 /// The per-user config directory:
 /// * Linux: `$XDG_CONFIG_HOME`, else `~/.config`;
 /// * macOS: `~/Library/Application Support`;

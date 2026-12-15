@@ -8,14 +8,11 @@
 //! which the controller runs between turns. Everything shown that came from the workspace or
 //! the agent (paths, diffs, link targets, commands) is drawn through `safe::line`.
 //!
-//! It is a small, replaceable piece: `/undo` and `/index` are the only slash commands until
-//! Stage 12's command system.
+//! It is a small, replaceable piece: the harness's command system (Stage 12) sends `/undo` here,
+//! and `/index` to CodeGraph.
 
 use crossterm::event::{KeyCode, KeyEvent};
 use nixxa_contracts::{CheckpointId, WorkspaceDiff};
-
-/// What the user typed to open the view.
-pub(crate) const COMMAND: &str = "/undo";
 
 /// One checkpoint the controller took, with what it was taken before.
 #[derive(Debug, Clone, PartialEq, Eq)]

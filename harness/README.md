@@ -167,6 +167,13 @@ Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` focus · `shi
 `j` `k` / arrows move · `end` back to newest · `ctrl-t` terminal · `ctrl-s` sessions · `ctrl-n` network ·
 `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit).
 
+**Slash commands (D-142, `commands.rs`):** `/ask`, `/plan`, `/auto` set the approval mode,
+`/net` opens the network settings, `/terminal` the terminal pane, `/undo` the undo view,
+`/index` indexes the workspace with CodeGraph, and `/help` lists them all. A Markdown file in
+`<config dir>/nixxa/commands` or `.nixxa/commands` is a command of its own (its file stem is the
+name), its `$ARGUMENTS` replaced by what you type after the name. The user's folder is read
+first, and a project command is shown and approved once per session before it runs.
+
 **The terminal (`ctrl+t`, D-066, D-067):** a shell in the same place as the agent (in the
 sandbox, a PTY job in the daemon; in This directory, your `$SHELL`), in place of the detail pane
 (the whole body under 100 columns). While you type in it every key is the shell's, `ctrl+c` and
@@ -238,4 +245,4 @@ kinds. Both places start servers with `LspConfig::default()`; there is no config
 the log (D-130).
 
 Not yet: LOCKED and `m` (Stage 14), "allow all" / edit in the prompt (Stage 14),
-knowledge panel (Stage 11), slash commands other than `/undo` (Stage 12), tabs and worktrees (Stage 13), accounts screen (Stage 9), help overlay.
+knowledge panel (Stage 11), skills and user MCP servers (Stage 12), tabs and worktrees (Stage 13), accounts screen (Stage 9), the `?` help overlay.

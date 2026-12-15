@@ -9,6 +9,7 @@ mod app;
 mod browser;
 mod checks;
 mod cloud;
+mod commands;
 #[cfg(target_os = "linux")]
 mod copy;
 mod logging;

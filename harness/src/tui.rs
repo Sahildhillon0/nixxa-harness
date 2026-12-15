@@ -524,6 +524,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
     let workspace = wiring::workspace(&std::env::current_dir()?);
     let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let mut app = App::new(color);
+    let project_commands = workspace.root.join(".nixxa").join("commands");
+    app.commands = crate::commands::Commands::read(crate::paths::commands_dir().as_deref(), Some(&project_commands));
     app.notifications.channels = settings.notify;
     // Asked on every launch; no session starts until it is answered.
     app.directory = workspace.root.display().to_string();

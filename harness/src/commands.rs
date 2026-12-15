@@ -1,0 +1,196 @@
+//! Slash commands the user and the project add: Markdown prompt templates.
+//!
+//! A file `<folder>/foo.md` is `/foo`, and `$ARGUMENTS` in it becomes whatever the user types
+//! after the name. The user's folder is read before the project's, so a project file never
+//! replaces one of theirs. Project commands are untrusted input (like `AGENTS.md`): the TUI
+//! shows one and asks before its first use in a session.
+
+use std::path::{Path, PathBuf};
+
+/// The most of one template that is read; a longer file is left out.
+const TEMPLATE_MAX: u64 = 64 * 1024;
+
+/// Where a command came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// The user's own folder.
+    User,
+    /// The project's `.nixxa/commands`: untrusted, approved before its first use.
+    Project,
+}
+
+/// One command: `/name` stands for its template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Template {
+    pub(crate) name: String,
+    pub(crate) text: String,
+    pub(crate) origin: Origin,
+    pub(crate) path: PathBuf,
+}
+
+impl Template {
+    /// The prompt it stands for: `$ARGUMENTS` becomes `arguments`, or, when the template has
+    /// no placeholder, the arguments are added after it.
+    pub(crate) fn expand(&self, arguments: &str) -> String {
+        if self.text.contains("$ARGUMENTS") {
+            self.text.replace("$ARGUMENTS", arguments)
+        } else if arguments.trim().is_empty() {
+            self.text.clone()
+        } else {
+            format!("{}\n\n{}", self.text.trim_end(), arguments.trim())
+        }
+    }
+}
+
+/// The commands found for a workspace, the user's first, each name once.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Commands {
+    found: Vec<Template>,
+}
+
+impl Commands {
+    /// Reads `*.md` from the user's folder and the project's. A file whose name isn't a plain
+    /// command name, that can't be read, or that is too long is left out; no link is followed.
+    pub(crate) fn read(user: Option<&Path>, project: Option<&Path>) -> Self {
+        let mut found: Vec<Template> = Vec::new();
+        for (folder, origin) in [(user, Origin::User), (project, Origin::Project)] {
+            let Some(folder) = folder else { continue };
+            let Ok(entries) = std::fs::read_dir(folder) else { continue };
+            let mut here: Vec<Template> = entries.flatten().filter_map(|entry| read_one(&entry, origin)).collect();
+            here.sort_by(|a, b| a.name.cmp(&b.name));
+            // The user's first: a project file never replaces one of theirs.
+            for command in here {
+                if !found.iter().any(|known| known.name == command.name) {
+                    found.push(command);
+                }
+            }
+        }
+        Self { found }
+    }
+
+    /// The command with this name (without its slash), whatever its case.
+    pub(crate) fn find(&self, name: &str) -> Option<&Template> {
+        let name = name.to_lowercase();
+        self.found.iter().find(|command| command.name == name)
+    }
+
+    /// Every command, the user's first.
+    pub(crate) fn all(&self) -> &[Template] {
+        &self.found
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.found.is_empty()
+    }
+}
+
+/// One `*.md` file as a command, if it is one.
+fn read_one(entry: &std::fs::DirEntry, origin: Origin) -> Option<Template> {
+    let path = entry.path();
+    // Links are not followed, and only plain files are commands.
+    if !entry.file_type().ok()?.is_file() {
+        return None;
+    }
+    if path.extension()?.to_string_lossy().to_lowercase() != "md" {
+        return None;
+    }
+    let name = path.file_stem()?.to_string_lossy().to_lowercase();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    if entry.metadata().ok()?.len() > TEMPLATE_MAX {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    if text.len() as u64 > TEMPLATE_MAX {
+        return None;
+    }
+    Some(Template { name, text, origin, path })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// A throwaway folder, removed when the test ends.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "nixxa-commands-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::SeqCst)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, text: &str) -> PathBuf {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn files_become_commands_and_expand_their_arguments() {
+        let user = Folder::new();
+        let project = Folder::new();
+        user.write("Review.md", "Review: $ARGUMENTS\nBe strict.");
+        project.write("ship.md", "Ship it.");
+        let commands = Commands::read(Some(&user.0), Some(&project.0));
+        let names: Vec<&str> = commands.all().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["review", "ship"], "the user's first, by name");
+        let review = commands.find("REVIEW").expect("found whatever its case");
+        assert_eq!(review.origin, Origin::User);
+        assert_eq!(review.expand("src/lib.rs"), "Review: src/lib.rs\nBe strict.");
+        let ship = commands.find("ship").unwrap();
+        assert_eq!(ship.origin, Origin::Project);
+        assert_eq!(ship.expand("now"), "Ship it.\n\nnow", "no placeholder: added after it");
+        assert_eq!(ship.expand("  "), "Ship it.");
+    }
+
+    #[test]
+    fn the_users_command_wins_over_the_projects() {
+        let user = Folder::new();
+        let project = Folder::new();
+        user.write("same.md", "the user's");
+        project.write("same.md", "the project's");
+        let commands = Commands::read(Some(&user.0), Some(&project.0));
+        assert_eq!(commands.all().len(), 1);
+        assert_eq!(commands.find("same").unwrap().text, "the user's");
+    }
+
+    #[test]
+    fn what_isnt_a_readable_plain_markdown_file_is_left_out() {
+        let folder = Folder::new();
+        folder.write("good.md", "fine");
+        folder.write("bad name.md", "spaces aren't a command name");
+        folder.write("notes.txt", "not markdown");
+        folder.write(".hidden.md", "hidden");
+        folder.write("sub/inner.md", "a folder isn't read");
+        folder.write("big.md", &"x".repeat(usize::try_from(TEMPLATE_MAX).unwrap() + 1));
+        let commands = Commands::read(Some(&folder.0), None);
+        let names: Vec<&str> = commands.all().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["good"]);
+    }
+
+    #[test]
+    fn no_folder_is_no_command() {
+        assert!(Commands::read(None, None).is_empty());
+        assert!(Commands::read(Some(Path::new("/no/such/folder")), None).is_empty());
+    }
+}

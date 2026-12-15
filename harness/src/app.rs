@@ -30,10 +30,8 @@ use crate::profile_view::{ProfileKey, ProfileView};
 use crate::sessions::{ListKey, SessionList};
 use crate::setup::Setup;
 use crate::terminal::{self, PaneKey, TerminalPane};
-use crate::undo::{self, Checkpoints, UndoView, ViewKey};
+use crate::undo::{Checkpoints, UndoView, ViewKey};
 
-/// What the user types to have the workspace indexed.
-const INDEX_COMMAND: &str = "/index";
 use nixxa_contracts::TerminalSize;
 
 /// How long a first ctrl-c waits for a second one to quit.
@@ -373,6 +371,12 @@ pub(crate) struct App {
     pub(crate) send_anyway: Vec<String>,
     /// Whether the message holds lines shared from the terminal.
     pub(crate) shared: bool,
+    /// The user's and the project's slash commands, read when Nixxa starts.
+    pub(crate) commands: crate::commands::Commands,
+    /// A project command waiting for the user's first yes, with its arguments.
+    pending_command: Option<(crate::commands::Template, String)>,
+    /// Project commands the user approved this session.
+    approved_commands: std::collections::HashSet<PathBuf>,
 }
 
 impl App {
@@ -425,6 +429,9 @@ impl App {
             scrubber: None,
             send_anyway: Vec::new(),
             shared: false,
+            commands: crate::commands::Commands::default(),
+            pending_command: None,
+            approved_commands: std::collections::HashSet::new(),
         }
     }
 
@@ -461,35 +468,44 @@ impl App {
     }
 
     /// Shift-tab: Ask → Plan → Auto → Ask. In This directory, switching to Auto takes a second
-    /// press within [`CONFIRM_AUTO_WINDOW`]. Switching to Auto also approves any prompt already
-    /// open. LOCKED (Stage 14) is a mode the user can't leave this way.
+    /// press within [`CONFIRM_AUTO_WINDOW`]. LOCKED (Stage 14) is a mode the user can't leave
+    /// this way.
     pub(crate) fn toggle_mode(&mut self, now: Instant) {
-        match self.mode {
-            ApprovalMode::Ask => {
-                self.set_mode(ApprovalMode::Plan);
+        let next = match self.mode {
+            ApprovalMode::Ask => ApprovalMode::Plan,
+            ApprovalMode::Plan => ApprovalMode::Auto,
+            ApprovalMode::Auto => ApprovalMode::Ask,
+            ApprovalMode::Locked => {
+                self.notice = Some("LOCKED can't be changed here.".into());
+                return;
+            }
+        };
+        if next == ApprovalMode::Auto && self.here && !self.confirming_auto(now) {
+            self.confirm_auto_until = Some(now + CONFIRM_AUTO_WINDOW);
+            self.notice = Some("Auto in your real files, without isolation? Press shift-tab again to confirm.".into());
+            return;
+        }
+        self.enter_mode(next);
+    }
+
+    /// Enters `mode` and says what it means; Auto also approves any prompt already open.
+    fn enter_mode(&mut self, mode: ApprovalMode) {
+        self.set_mode(mode);
+        match mode {
+            ApprovalMode::Ask => self.notice = Some("Ask mode: every action asks first.".into()),
+            ApprovalMode::Plan => {
                 self.notice = Some(
                     "Plan mode: the agent only reads, then proposes one plan for you to approve. shift-tab: Auto."
                         .into(),
                 );
             }
-            ApprovalMode::Plan => {
-                if self.here && !self.confirming_auto(now) {
-                    self.confirm_auto_until = Some(now + CONFIRM_AUTO_WINDOW);
-                    self.notice =
-                        Some("Auto in your real files, without isolation? Press shift-tab again to confirm.".into());
-                    return;
-                }
-                self.set_mode(ApprovalMode::Auto);
+            ApprovalMode::Auto => {
                 self.notice = Some("Auto mode: actions run without asking. shift-tab goes back to Ask.".into());
                 while let Some(prompt) = self.approvals.pop_front() {
                     let id = prompt.request.id.clone();
                     prompt.answer(Verdict::Allow);
                     self.auto_approved(&id);
                 }
-            }
-            ApprovalMode::Auto => {
-                self.set_mode(ApprovalMode::Ask);
-                self.notice = Some("Ask mode: every action asks first.".into());
             }
             ApprovalMode::Locked => self.notice = Some("LOCKED can't be changed here.".into()),
         }
@@ -753,6 +769,8 @@ impl App {
         self.selected = None;
         self.scroll_back = 0;
         self.approvals.clear();
+        self.pending_command = None;
+        self.approved_commands.clear();
         self.busy = false;
         self.ended = false;
     }
@@ -1482,7 +1500,115 @@ impl App {
         }
     }
 
+    /// While a project command waits for its first yes: y runs it, n or esc skips it, and every
+    /// other key is held back.
+    fn answer_pending_command(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let (command, arguments) = self.pending_command.clone()?;
+        match key.code {
+            KeyCode::Char('y') => {
+                self.pending_command = None;
+                self.approved_commands.insert(command.path.clone());
+                Some(self.run_command(&command, &arguments))
+            }
+            KeyCode::Char('n') | KeyCode::Esc => {
+                self.pending_command = None;
+                self.note(format!("Command /{} skipped.", command.name));
+                Some(Vec::new())
+            }
+            _ => Some(Vec::new()),
+        }
+    }
+
+    /// What a slash command does, or `None` when the text isn't one and is sent as a message.
+    /// A built-in wins over a file of the same name.
+    fn slash(&mut self, text: &str) -> Option<Vec<Effect>> {
+        let text = text.trim();
+        let (name, arguments) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let name = name.strip_prefix('/')?.to_lowercase();
+        let arguments = arguments.trim();
+        match name.as_str() {
+            "undo" => return Some(self.open_undo()),
+            "index" => return Some(self.index_workspace()),
+            "plan" => {
+                self.enter_mode(ApprovalMode::Plan);
+                return Some(vec![Effect::Send(Command::Mode(ApprovalMode::Plan))]);
+            }
+            "ask" => {
+                self.enter_mode(ApprovalMode::Ask);
+                return Some(vec![Effect::Send(Command::Mode(ApprovalMode::Ask))]);
+            }
+            "auto" => {
+                self.enter_mode(ApprovalMode::Auto);
+                return Some(vec![Effect::Send(Command::Mode(ApprovalMode::Auto))]);
+            }
+            "net" => {
+                self.network.open = true;
+                self.network.error = None;
+                return Some(Vec::new());
+            }
+            "terminal" => return Some(self.toggle_terminal()),
+            "help" => {
+                self.help();
+                return Some(Vec::new());
+            }
+            _ => {}
+        }
+        // A command file. It is cloned so the borrow ends before anything changes.
+        let command = self.commands.find(&name)?.clone();
+        if command.origin == crate::commands::Origin::Project && !self.approved_commands.contains(&command.path) {
+            self.note(format!("The project adds the command /{}:\n\n{}", command.name, command.text));
+            self.note("Press y to run it this first time, n to skip.");
+            self.pending_command = Some((command, arguments.to_string()));
+            return Some(Vec::new());
+        }
+        Some(self.run_command(&command, arguments))
+    }
+
+    /// Sends a command's expanded template as the user's message.
+    fn run_command(&mut self, command: &crate::commands::Template, arguments: &str) -> Vec<Effect> {
+        let text = command.expand(arguments);
+        if text.trim().is_empty() {
+            self.note(format!("/{} is empty, so nothing was sent.", command.name));
+            return Vec::new();
+        }
+        if self.busy {
+            let shown = self.scrubber.as_ref().map_or_else(|| text.clone(), |scrubber| scrubber.scrub(&text).text);
+            self.queued.push_back(shown);
+        }
+        vec![Effect::Send(Command::UserMessage(UserMessage { text, send_anyway: Vec::new(), from_terminal: false }))]
+    }
+
+    /// Lists the built-in commands and the ones found in the user's and project's folders.
+    fn help(&mut self) {
+        let mut lines = vec![
+            "Commands:".to_string(),
+            "  /ask /plan /auto  choose the approval mode (shift-tab does the same)".into(),
+            "  /net              network settings".into(),
+            "  /terminal         the terminal pane".into(),
+            "  /undo             undo back to a checkpoint".into(),
+            "  /index            index the workspace (CodeGraph)".into(),
+            "  /help             this list".into(),
+        ];
+        if !self.commands.is_empty() {
+            lines.push(String::new());
+            lines.push("From your folders:".into());
+            for command in self.commands.all() {
+                let origin = match command.origin {
+                    crate::commands::Origin::User => "your",
+                    crate::commands::Origin::Project => "this project's",
+                };
+                lines.push(format!("  /{}   ({origin} command)", command.name));
+            }
+        }
+        lines.push(String::new());
+        lines.push("A command is a Markdown template: $ARGUMENTS in it becomes what you type after the name.".into());
+        self.note(lines.join("\n"));
+    }
+
     fn edit_input(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if let Some(answer) = self.answer_pending_command(key) {
+            return answer;
+        }
         let newline = key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         match key.code {
             KeyCode::Enter if newline => self.input.push('\n'),
@@ -1494,11 +1620,8 @@ impl App {
                     .filter(|placeholder| secrets.iter().any(|found| &found.placeholder == placeholder))
                     .collect();
                 let from_terminal = std::mem::take(&mut self.shared);
-                if text.trim() == undo::COMMAND {
-                    return self.open_undo();
-                }
-                if text.trim() == INDEX_COMMAND {
-                    return self.index_workspace();
+                if let Some(effects) = self.slash(&text) {
+                    return effects;
                 }
                 if !text.trim().is_empty() {
                     if self.busy {
@@ -2672,6 +2795,114 @@ pub(crate) mod tests {
         type_text(&mut app, "/index");
         assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
         assert!(app.notice.as_deref().unwrap().contains("works between turns"));
+    }
+
+    /// A folder of command templates, removed when the test ends.
+    struct CommandFolder(std::path::PathBuf);
+
+    impl CommandFolder {
+        fn new(name: &str, template: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "nixxa-app-commands-{}-{name}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.md")), template).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for CommandFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn slash_modes_set_the_mode_and_tell_the_controller() {
+        let mut app = App::new(false);
+        for (typed, mode) in [("/plan", ApprovalMode::Plan), ("/auto", ApprovalMode::Auto), ("/ask", ApprovalMode::Ask)]
+        {
+            type_text(&mut app, typed);
+            assert_eq!(app.handle_key(key(KeyCode::Enter)), vec![Effect::Send(Command::Mode(mode))], "{typed}");
+            assert_eq!(app.mode, mode, "{typed}");
+        }
+    }
+
+    #[test]
+    fn slash_net_opens_the_network_settings_and_slash_help_lists_the_commands() {
+        let mut app = App::new(false);
+        type_text(&mut app, "/net");
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        assert!(app.network.open);
+        app.network.open = false;
+        type_text(&mut app, "/help");
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        let help = app.conversation.last().unwrap();
+        for part in ["/plan", "/net", "/undo", "/index", "$ARGUMENTS"] {
+            assert!(help.text.contains(part), "{part} in {}", help.text);
+        }
+    }
+
+    #[test]
+    fn a_user_command_expands_and_sends_its_template() {
+        let folder = CommandFolder::new("review", "Review $ARGUMENTS strictly.");
+        let mut app = App::new(false);
+        app.commands = crate::commands::Commands::read(Some(&folder.0), None);
+        type_text(&mut app, "/review src/lib.rs");
+        let effects = app.handle_key(key(KeyCode::Enter));
+        match effects.as_slice() {
+            [Effect::Send(Command::UserMessage(message))] => {
+                assert_eq!(message.text, "Review src/lib.rs strictly.");
+                assert!(message.send_anyway.is_empty() && !message.from_terminal);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_project_command_is_shown_and_asks_the_first_time_only() {
+        let folder = CommandFolder::new("deploy", "Deploy $ARGUMENTS.");
+        let mut app = App::new(false);
+        app.commands = crate::commands::Commands::read(None, Some(&folder.0));
+        type_text(&mut app, "/deploy prod");
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty(), "not run before the user says yes");
+        assert!(
+            app.conversation.iter().any(|entry| entry.text.contains("Deploy $ARGUMENTS.")),
+            "shown first: {:?}, pending: {:?}",
+            app.conversation,
+            app.pending_command
+        );
+        let effects = app.handle_key(key(KeyCode::Char('y')));
+        assert!(
+            matches!(effects.as_slice(), [Effect::Send(Command::UserMessage(message))] if message.text == "Deploy prod.")
+        );
+        type_text(&mut app, "/deploy staging");
+        let effects = app.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(effects.as_slice(), [Effect::Send(Command::UserMessage(message))] if message.text == "Deploy staging."),
+            "the second use doesn't ask: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_project_command_is_skipped_on_n_and_an_unknown_slash_is_a_message() {
+        let folder = CommandFolder::new("deploy", "Deploy.");
+        let mut app = App::new(false);
+        app.commands = crate::commands::Commands::read(None, Some(&folder.0));
+        type_text(&mut app, "/deploy");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.handle_key(key(KeyCode::Char('n'))).is_empty());
+        assert!(app.pending_command.is_none());
+        type_text(&mut app, "/no-such-command");
+        let effects = app.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(effects.as_slice(), [Effect::Send(Command::UserMessage(message))] if message.text == "/no-such-command"),
+            "an unknown slash is still the user's text: {effects:?}"
+        );
     }
 
     #[test]
