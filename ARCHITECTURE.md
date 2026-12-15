@@ -1285,8 +1285,8 @@ Every stage ends with something that runs and a checklist that must be true befo
   user's, the project's and `.claude/skills`, listed in the instructions and loaded through the
   `skills` source, a project's approved with `/skills` first); user-added MCP servers from
   `config.toml`, run on the host (stdio or HTTP) with credentials from accounts, their tools
-  through the gate and mutating unless marked read-only (a sandboxed one is refused until the
-  sandbox can start a service).
+  through the gate and mutating unless marked read-only (a mutating one asks in Ask mode,
+  D-145; a sandboxed one is refused until the sandbox can start a service).
 - **Exit:**
   - a user-added stdio MCP server's tool is called through the policy gate;
   - a skill is loaded on demand;

@@ -32,12 +32,12 @@ knowledge MCP client and CodeGraph; D, Context7.
   account's (D-135).
 
 **Stage 12, extensibility (MCP servers, skills, slash commands): in progress.**
-- Done (D-142 to D-144): slash commands (built-ins and user/project Markdown templates,
+- Done (D-142 to D-145): slash commands (built-ins and user/project Markdown templates,
   `$ARGUMENTS`, a project command approved once per session); skills (`SKILL.md` folders from
   the user, the project and `.claude/skills`, listed in the instructions and loaded through the
-  `skills` source, a project's approved with `/skills` first); user-added MCP servers from
-  `config.toml` (host-run stdio or HTTP, credentials from accounts, tools through the gate,
-  mutating unless marked read-only).
+  `skills` source, a project's approved with `/skills` first, its file shown); user-added MCP
+  servers from `config.toml` (host-run stdio or HTTP, credentials from accounts, tools through
+  the gate, mutating unless marked read-only and asking in Ask mode, a failed one rested).
 - Remaining: running an MCP server inside the sandbox (needs a sandbox service), and the
   `ctrl-k` knowledge panel and per-source config from Stage 11.
 
