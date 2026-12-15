@@ -465,7 +465,7 @@ sandbox action or knowledge call and records the interruption.
 
 ## 5. Integrations (the `knowledge` module)
 
-All four are **on by default** and **auto-detected**. Each reports a status
+All of them are **on by default** and **auto-detected**. Each reports a status
 (`ready` / `missing` / `error: <reason>`), shown in the TUI status bar. A missing source
 removes its tools from the brain's tool list; it never stops Nixxa from starting.
 
@@ -1279,10 +1279,14 @@ Every stage ends with something that runs and a checklist that must be true befo
 - User-added MCP servers (#10), on the host or in the sandbox.
 - Skills (user and project).
 - Built-in and user slash commands.
-- Done so far (D-142): slash commands in the harness: the built-ins whose features
-  exist (`/ask`, `/plan`, `/auto`, `/net`, `/terminal`, `/undo`, `/index`, `/help`) and
-  Markdown templates from `<config dir>/nixxa/commands` and `.nixxa/commands`, expanded with
-  `$ARGUMENTS`; a project command is shown and approved once per session.
+- Done so far (D-142 to D-144): slash commands in the harness (the built-ins whose features
+  exist, and Markdown templates from the user's and the project's folders, expanded with
+  `$ARGUMENTS`, a project's approved once per session); skills (`SKILL.md` folders from the
+  user's, the project's and `.claude/skills`, listed in the instructions and loaded through the
+  `skills` source, a project's approved with `/skills` first); user-added MCP servers from
+  `config.toml`, run on the host (stdio or HTTP) with credentials from accounts, their tools
+  through the gate and mutating unless marked read-only (a sandboxed one is refused until the
+  sandbox can start a service).
 - **Exit:**
   - a user-added stdio MCP server's tool is called through the policy gate;
   - a skill is loaded on demand;

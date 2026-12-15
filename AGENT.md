@@ -32,13 +32,14 @@ knowledge MCP client and CodeGraph; D, Context7.
   account's (D-135).
 
 **Stage 12, extensibility (MCP servers, skills, slash commands): in progress.**
-- Done (D-142): slash commands in the harness: built-ins whose features exist (`/ask`,
-  `/plan`, `/auto`, `/net`, `/terminal`, `/undo`, `/index`, `/help`) and Markdown templates
-  from the user's and the project's folders (`$ARGUMENTS`), the project's approved once per
-  session.
-- Next: skills, then user-added MCP servers.
-- Remaining from Stage 11: the `ctrl-k` knowledge panel and per-source config (enable/disable,
-  path overrides).
+- Done (D-142 to D-144): slash commands (built-ins and user/project Markdown templates,
+  `$ARGUMENTS`, a project command approved once per session); skills (`SKILL.md` folders from
+  the user, the project and `.claude/skills`, listed in the instructions and loaded through the
+  `skills` source, a project's approved with `/skills` first); user-added MCP servers from
+  `config.toml` (host-run stdio or HTTP, credentials from accounts, tools through the gate,
+  mutating unless marked read-only).
+- Remaining: running an MCP server inside the sandbox (needs a sandbox service), and the
+  `ctrl-k` knowledge panel and per-source config from Stage 11.
 
 **After Stage 10:** Anthropic sign-in (a Claude subscription or a Console-created API key) was added at the user's request, superseding D-091 (D-136).
 
