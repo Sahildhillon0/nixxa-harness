@@ -90,7 +90,7 @@ async fn settle(
     match workplace {
         Some(place) => {
             let resume = continue_target(continue_latest, &**fixed.store, fixed.workspace, app).await;
-            if let Some(services) = session_services(Some(found), app).await {
+            if let Some(services) = session_services(Some(found), fixed.workspace, app).await {
                 *session = Some(start_session(
                     start,
                     fixed.workspace.clone(),
@@ -267,7 +267,7 @@ fn start_session(
 /// A new session's scrubber (D-074) and library documentation (D-135), knowing every secret Nixxa holds (D-075), shared with the
 /// app to show what a message will have replaced. Without one no session starts: nothing would
 /// stand between a key and the provider.
-async fn session_services(models: Option<&Models>, app: &mut App) -> Option<Services> {
+async fn session_services(models: Option<&Models>, workspace: &WorkspaceInfo, app: &mut App) -> Option<Services> {
     let scrubber = match Scrubber::new() {
         Ok(scrubber) => Arc::new(scrubber),
         Err(err) => {
@@ -295,8 +295,12 @@ async fn session_services(models: Option<&Models>, app: &mut App) -> Option<Serv
         None => None,
     };
     let personal: Vec<Arc<dyn Knowledge>> = match models {
-        // Found once per session: the user's own memory and vault, on the host.
-        Some(_) => vec![Arc::new(ClaudeMem::discover()), Arc::new(Obsidian::discover())],
+        // Found once per session: the user's own memory and vault, on the host. claude-mem is
+        // told the project, so what a session writes is what the next one's primer finds.
+        Some(_) => vec![
+            Arc::new(ClaudeMem::discover().with_project(workspace.name.clone()).with_cwd(workspace.root.clone())),
+            Arc::new(Obsidian::discover()),
+        ],
         // The scripted demo answers from the Stage 2 fake instead.
         None => vec![Arc::new(FakeKnowledge)],
     };
@@ -366,20 +370,34 @@ fn sign_in_words(err: &SignInError) -> String {
     words
 }
 
-/// Ends a session in the background (the controller emits `SessionEnded`).
-fn end_session(session: Session) {
+/// Ends a session in the background (the controller emits `SessionEnded`), leaving `entry`
+/// behind in the user's memory and vault.
+fn end_session(session: Session, entry: Option<KnowledgeEntry>) {
     tokio::spawn(async move {
+        let personal = session.personal;
         let _ = session.commands.send(Command::Shutdown).await;
         let _ = tokio::time::timeout(SHUTDOWN_GRACE, session.task).await;
+        leave(entry, &personal).await;
     });
 }
 
-/// Writes the session into the user's memory and vault as it ends: each ready source gets one
-/// entry, and shapes it its own way (claude-mem as a memory, the vault as a note). A failure is
-/// logged, never shown as an error of the user's, and none holds up the others.
-async fn write_back(app: &App, workspace: &WorkspaceInfo, personal: &[Arc<dyn Knowledge>]) {
-    let Some(entry) = session_entry(app, workspace) else { return };
-    let id = ActionId::new(format!("write-back-{}", app.session.as_ref().map_or("session", |id| id.as_str())));
+/// The entry a session leaves behind, scrubbed like everything else that leaves it (D-074), or
+/// `None` when the user said nothing.
+fn write_back_entry(app: &App, workspace: &WorkspaceInfo) -> Option<KnowledgeEntry> {
+    let mut entry = session_entry(app, workspace)?;
+    if let Some(scrubber) = &app.scrubber {
+        entry.title = scrubber.scrub(&entry.title).text;
+        entry.body = scrubber.scrub(&entry.body).text;
+    }
+    Some(entry)
+}
+
+/// Leaves `entry` in every ready source at once: each shapes it its own way (claude-mem as a
+/// memory, the vault as a note). A failure is logged, never shown as an error of the user's,
+/// and none holds up the others.
+async fn leave(entry: Option<KnowledgeEntry>, personal: &[Arc<dyn Knowledge>]) {
+    let Some(entry) = entry else { return };
+    let id = ActionId::new(format!("write-back-{}", entry.title));
     let mut ready = Vec::new();
     for source in personal {
         for info in source.sources().await {
@@ -773,7 +791,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                                     None => match &workplace {
                                         Some(place) => {
                                             let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                            if let Some(services) = session_services(models.as_deref(), &mut app).await {
+                                            if let Some(services) = session_services(models.as_deref(), &workspace, &mut app).await {
                                                 session = Some(start_session((brain, account), workspace.clone(), place, store.clone(), &link, resume, services));
                                             }
                                         }
@@ -1037,7 +1055,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             }
                             if let Some((brain, account)) = waiting.take() {
                                 let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                if let Some(services) = session_services(models.as_deref(), &mut app).await {
+                                if let Some(services) = session_services(models.as_deref(), &workspace, &mut app).await
+                                {
                                     session = Some(start_session(
                                         (brain, account),
                                         workspace.clone(),
@@ -1175,13 +1194,13 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             tracing::info!("resuming a stored session");
                             link.generation.advance();
                             if let Some(old) = session.take() {
-                                end_session(old);
+                                end_session(old, write_back_entry(&app, &workspace));
                             }
                             waiting = None;
                             continue_latest = false;
                             app.start_over();
                             app.note(place_note(place, &workspace));
-                            if let Some(services) = session_services(models.as_deref(), &mut app).await {
+                            if let Some(services) = session_services(models.as_deref(), &workspace, &mut app).await {
                                 session = Some(start_session(
                                     (brain, account),
                                     workspace.clone(),
@@ -1306,7 +1325,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
     let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     if !personal.is_empty() {
-        write_back(&app, &workspace, &personal).await;
+        leave(write_back_entry(&app, &workspace), &personal).await;
     }
     if let Some(copy) = workplace.as_ref().and_then(|w| w.copy.as_ref()) {
         println!("nixxa: the copy the agent worked on is at {}", copy.display());
@@ -1457,7 +1476,7 @@ mod tests {
         let place = crate::cloud::CloudPlace::Vertex { project: "p".into(), location: "global".into() };
         found.save_cloud("prod", place, "gemini-3.8-flash").await.unwrap();
         let mut app = App::new(false);
-        let scrubber = session_services(Some(&found), &mut app).await.expect("a scrubber").scrubber;
+        let scrubber = session_services(Some(&found), &workspace(), &mut app).await.expect("a scrubber").scrubber;
         let output = format!("ran it: {TOKEN}");
         assert!(scrubber.scrub(&output).text.contains(TOKEN), "no cloud session yet: nothing to know");
 
@@ -1589,7 +1608,7 @@ mod tests {
         app.session = Some(SessionId::new("s2"));
         app.conversation.push(crate::app::Entry { speaker: Speaker::User, text: "hello".into() });
         let personal: Vec<Arc<dyn Knowledge>> = vec![ready.clone(), missing.clone(), broken.clone(), after.clone()];
-        write_back(&app, &workspace(), &personal).await;
+        leave(write_back_entry(&app, &workspace()), &personal).await;
         assert_eq!(*ready.written.lock().unwrap(), 1);
         assert_eq!(*missing.written.lock().unwrap(), 0, "missing sources are left alone");
         assert_eq!(*broken.written.lock().unwrap(), 0, "a failing source writes nothing");
