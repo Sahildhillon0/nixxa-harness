@@ -373,6 +373,8 @@ pub(crate) struct App {
     pub(crate) shared: bool,
     /// The user's and the project's slash commands, read when Nixxa starts.
     pub(crate) commands: crate::commands::Commands,
+    /// The skills of this session, for `/skills` to list and approve (Stage 12).
+    pub(crate) skills: Option<Arc<nixxa_knowledge::Skills>>,
     /// A project command waiting for the user's first yes, with its arguments.
     pending_command: Option<(crate::commands::Template, String)>,
     /// Project commands the user approved this session.
@@ -430,6 +432,7 @@ impl App {
             send_anyway: Vec::new(),
             shared: false,
             commands: crate::commands::Commands::default(),
+            skills: None,
             pending_command: None,
             approved_commands: std::collections::HashSet::new(),
         }
@@ -771,6 +774,7 @@ impl App {
         self.approvals.clear();
         self.pending_command = None;
         self.approved_commands.clear();
+        self.skills = None;
         self.busy = false;
         self.ended = false;
     }
@@ -1547,6 +1551,10 @@ impl App {
                 return Some(Vec::new());
             }
             "terminal" => return Some(self.toggle_terminal()),
+            "skills" => {
+                self.skills_command(arguments);
+                return Some(Vec::new());
+            }
             "help" => {
                 self.help();
                 return Some(Vec::new());
@@ -1587,6 +1595,7 @@ impl App {
             "  /terminal         the terminal pane".into(),
             "  /undo             undo back to a checkpoint".into(),
             "  /index            index the workspace (CodeGraph)".into(),
+            "  /skills           list the skills, /skills approve <name> a project's".into(),
             "  /help             this list".into(),
         ];
         if !self.commands.is_empty() {
@@ -1603,6 +1612,44 @@ impl App {
         lines.push(String::new());
         lines.push("A command is a Markdown template: $ARGUMENTS in it becomes what you type after the name.".into());
         self.note(lines.join("\n"));
+    }
+
+    /// `/skills`: what was found, and `/skills approve <name>` for a project's.
+    fn skills_command(&mut self, arguments: &str) {
+        let Some(skills) = self.skills.clone() else {
+            self.note("No skills folder was read this session.");
+            return;
+        };
+        let (verb, name) = arguments.split_once(char::is_whitespace).unwrap_or((arguments, ""));
+        let name = name.trim();
+        match verb {
+            "" => {
+                let list = skills.list();
+                if list.is_empty() {
+                    self.note("No skills found in your folders or this project's.");
+                    return;
+                }
+                let mut lines = vec!["Skills:".to_string()];
+                for skill in list {
+                    let origin = match (skill.project, skill.approved) {
+                        (false, _) => "yours",
+                        (true, true) => "this project's, approved",
+                        (true, false) => "this project's, not approved",
+                    };
+                    lines.push(format!("  {} - {} ({origin})", skill.name, skill.description));
+                }
+                lines.push("Approve a project's skill with /skills approve <name>.".into());
+                self.note(lines.join("\n"));
+            }
+            "approve" => {
+                if skills.approve(name) {
+                    self.note(format!("The project skill `{name}` is approved for this session."));
+                } else {
+                    self.note(format!("No project skill is named `{name}`."));
+                }
+            }
+            other => self.note(format!("`/skills {other}` isn't a thing: /skills, or /skills approve <name>.")),
+        }
     }
 
     fn edit_input(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -2797,25 +2844,30 @@ pub(crate) mod tests {
         assert!(app.notice.as_deref().unwrap().contains("works between turns"));
     }
 
-    /// A folder of command templates, removed when the test ends.
-    struct CommandFolder(std::path::PathBuf);
+    /// A folder of templates or skills, removed when the test ends.
+    struct TempFolder(std::path::PathBuf);
 
-    impl CommandFolder {
-        fn new(name: &str, template: &str) -> Self {
+    impl TempFolder {
+        fn new(name: &str) -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
-                "nixxa-app-commands-{}-{name}-{}",
+                "nixxa-app-{name}-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("{name}.md")), template).unwrap();
             Self(dir)
+        }
+
+        fn write(&self, relative: &str, text: &str) {
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         }
     }
 
-    impl Drop for CommandFolder {
+    impl Drop for TempFolder {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -2849,7 +2901,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_user_command_expands_and_sends_its_template() {
-        let folder = CommandFolder::new("review", "Review $ARGUMENTS strictly.");
+        let folder = TempFolder::new("commands");
+        folder.write("review.md", "Review $ARGUMENTS strictly.");
         let mut app = App::new(false);
         app.commands = crate::commands::Commands::read(Some(&folder.0), None);
         type_text(&mut app, "/review src/lib.rs");
@@ -2865,7 +2918,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_project_command_is_shown_and_asks_the_first_time_only() {
-        let folder = CommandFolder::new("deploy", "Deploy $ARGUMENTS.");
+        let folder = TempFolder::new("commands");
+        folder.write("deploy.md", "Deploy $ARGUMENTS.");
         let mut app = App::new(false);
         app.commands = crate::commands::Commands::read(None, Some(&folder.0));
         type_text(&mut app, "/deploy prod");
@@ -2890,7 +2944,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_project_command_is_skipped_on_n_and_an_unknown_slash_is_a_message() {
-        let folder = CommandFolder::new("deploy", "Deploy.");
+        let folder = TempFolder::new("commands");
+        folder.write("deploy.md", "Deploy.");
         let mut app = App::new(false);
         app.commands = crate::commands::Commands::read(None, Some(&folder.0));
         type_text(&mut app, "/deploy");
@@ -2903,6 +2958,23 @@ pub(crate) mod tests {
             matches!(effects.as_slice(), [Effect::Send(Command::UserMessage(message))] if message.text == "/no-such-command"),
             "an unknown slash is still the user's text: {effects:?}"
         );
+    }
+
+    #[test]
+    fn slash_skills_lists_and_approves_a_projects_skill() {
+        let folder = TempFolder::new("skills");
+        folder.write("deploy/SKILL.md", "---\nname: deploy\ndescription: Ship it.\n---\nSteps.\n");
+        let skills = Arc::new(nixxa_knowledge::Skills::discover(vec![(folder.0.clone(), false)]));
+        let mut app = App::new(false);
+        app.skills = Some(skills.clone());
+        type_text(&mut app, "/skills");
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        let listed = &app.conversation.last().unwrap().text;
+        assert!(listed.contains("deploy - Ship it. (this project's, not approved)"), "{listed}");
+        type_text(&mut app, "/skills approve deploy");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(skills.list()[0].approved);
+        assert!(app.conversation.last().unwrap().text.contains("approved for this session"));
     }
 
     #[test]
