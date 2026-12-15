@@ -329,6 +329,8 @@ pub(crate) struct App {
     pub(crate) notice: Option<String>,
     pub(crate) ended: bool,
     last_ctrl_c: Option<Instant>,
+    /// An `/auto` in This directory waiting for a second one.
+    auto_again: bool,
     /// The setup screen, when open.
     pub(crate) setup: Option<Setup>,
     /// Whether the setup form can be opened (not with `--fake`).
@@ -377,6 +379,8 @@ pub(crate) struct App {
     pub(crate) skills: Option<Arc<nixxa_knowledge::Skills>>,
     /// A project command waiting for the user's first yes, with its arguments.
     pending_command: Option<(crate::commands::Template, String)>,
+    /// A project skill waiting for the user's yes, after it was shown.
+    pending_skill: Option<String>,
     /// Project commands the user approved this session.
     approved_commands: std::collections::HashSet<PathBuf>,
 }
@@ -412,6 +416,7 @@ impl App {
             notice: None,
             ended: false,
             last_ctrl_c: None,
+            auto_again: false,
             setup: None,
             setup_available: false,
             place: None,
@@ -434,6 +439,7 @@ impl App {
             commands: crate::commands::Commands::default(),
             skills: None,
             pending_command: None,
+            pending_skill: None,
             approved_commands: std::collections::HashSet::new(),
         }
     }
@@ -474,6 +480,7 @@ impl App {
     /// press within [`CONFIRM_AUTO_WINDOW`]. LOCKED (Stage 14) is a mode the user can't leave
     /// this way.
     pub(crate) fn toggle_mode(&mut self, now: Instant) {
+        self.auto_again = false;
         let next = match self.mode {
             ApprovalMode::Ask => ApprovalMode::Plan,
             ApprovalMode::Plan => ApprovalMode::Auto,
@@ -773,8 +780,10 @@ impl App {
         self.scroll_back = 0;
         self.approvals.clear();
         self.pending_command = None;
+        self.pending_skill = None;
         self.approved_commands.clear();
         self.skills = None;
+        self.auto_again = false;
         self.busy = false;
         self.ended = false;
     }
@@ -1504,6 +1513,29 @@ impl App {
         }
     }
 
+    /// While a project skill waits for its first yes: y approves it, n or esc leaves it.
+    fn answer_pending_skill(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let name = self.pending_skill.clone()?;
+        match key.code {
+            KeyCode::Char('y') => {
+                self.pending_skill = None;
+                let approved = self.skills.as_ref().is_some_and(|skills| skills.approve(&name));
+                if approved {
+                    self.note(format!("The project skill `{name}` is approved for this session."));
+                } else {
+                    self.note(format!("No project skill is named `{name}`."));
+                }
+                Some(Vec::new())
+            }
+            KeyCode::Char('n') | KeyCode::Esc => {
+                self.pending_skill = None;
+                self.note(format!("The project skill `{name}` was not approved."));
+                Some(Vec::new())
+            }
+            _ => Some(Vec::new()),
+        }
+    }
+
     /// While a project command waits for its first yes: y runs it, n or esc skips it, and every
     /// other key is held back.
     fn answer_pending_command(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
@@ -1529,6 +1561,9 @@ impl App {
         let text = text.trim();
         let (name, arguments) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let name = name.strip_prefix('/')?.to_lowercase();
+        if name != "auto" {
+            self.auto_again = false;
+        }
         let arguments = arguments.trim();
         match name.as_str() {
             "undo" => return Some(self.open_undo()),
@@ -1542,6 +1577,13 @@ impl App {
                 return Some(vec![Effect::Send(Command::Mode(ApprovalMode::Ask))]);
             }
             "auto" => {
+                if self.here && !self.auto_again {
+                    self.auto_again = true;
+                    self.notice =
+                        Some("Auto in your real files, without isolation? Type /auto again to confirm.".into());
+                    return Some(Vec::new());
+                }
+                self.auto_again = false;
                 self.enter_mode(ApprovalMode::Auto);
                 return Some(vec![Effect::Send(Command::Mode(ApprovalMode::Auto))]);
             }
@@ -1641,18 +1683,28 @@ impl App {
                 lines.push("Approve a project's skill with /skills approve <name>.".into());
                 self.note(lines.join("\n"));
             }
-            "approve" => {
-                if skills.approve(name) {
-                    self.note(format!("The project skill `{name}` is approved for this session."));
-                } else {
-                    self.note(format!("No project skill is named `{name}`."));
+            "approve" => match skills.preview(name) {
+                None => self.note(format!("No project skill is named `{name}`.")),
+                Some(preview) => {
+                    self.note(format!(
+                        "The project skill `{name}` is {} ({} bytes):\n\n{}\n\nPress y to approve it for this session, n to skip.",
+                        preview.path.display(),
+                        preview.bytes,
+                        preview.text
+                    ));
+                    self.pending_skill = Some(name.to_string());
                 }
-            }
-            other => self.note(format!("`/skills {other}` isn't a thing: /skills, or /skills approve <name>.")),
+            },
+            other => self.note(format!(
+                "There is no `/skills {other}`: /skills lists them, and /skills approve <name> approves a project's."
+            )),
         }
     }
 
     fn edit_input(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if let Some(answer) = self.answer_pending_skill(key) {
+            return answer;
+        }
         if let Some(answer) = self.answer_pending_command(key) {
             return answer;
         }
@@ -2885,6 +2937,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn slash_auto_in_this_directory_needs_a_second_auto() {
+        let mut app = App::new(false);
+        app.here = true;
+        type_text(&mut app, "/auto");
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(app.mode, ApprovalMode::Ask, "the first /auto only asks");
+        assert!(app.notice.as_deref().unwrap().contains("again"));
+        type_text(&mut app, "/auto");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), vec![Effect::Send(Command::Mode(ApprovalMode::Auto))]);
+        assert_eq!(app.mode, ApprovalMode::Auto);
+    }
+
+    #[test]
     fn slash_net_opens_the_network_settings_and_slash_help_lists_the_commands() {
         let mut app = App::new(false);
         type_text(&mut app, "/net");
@@ -2973,6 +3038,10 @@ pub(crate) mod tests {
         assert!(listed.contains("deploy - Ship it. (this project's, not approved)"), "{listed}");
         type_text(&mut app, "/skills approve deploy");
         app.handle_key(key(KeyCode::Enter));
+        assert!(!skills.list()[0].approved, "not before the user saw what it is");
+        let shown = &app.conversation.last().unwrap().text;
+        assert!(shown.contains("SKILL.md") && shown.contains("Steps."), "the file is shown: {shown}");
+        app.handle_key(key(KeyCode::Char('y')));
         assert!(skills.list()[0].approved);
         assert!(app.conversation.last().unwrap().text.contains("approved for this session"));
     }

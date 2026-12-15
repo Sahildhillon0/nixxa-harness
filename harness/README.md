@@ -237,7 +237,8 @@ name; the user's folder comes first), and `app.rs` dispatches the built-ins (`/a
 and approved once per session. `config.rs` reads `<config dir>/nixxa/config.toml`:
 `[mcp.<name>]` servers (`command` + `args` or `url`, `run`, `read_only`, `credentials` naming
 accounts). `wiring::mcp_servers` resolves the credentials through `accounts`, and `knowledge`
-runs the servers on the host. Skills are `SKILL.md` folders from `<config dir>/nixxa/skills`,
+runs the servers on the host: their tools are mutating unless the server is marked read-only,
+and a mutating one asks in Ask mode (D-145). Skills are `SKILL.md` folders from `<config dir>/nixxa/skills`,
 `.nixxa/skills` and `.claude/skills`: listed in the agent's instructions and loaded with the
 `skills` tool, and `/skills approve <name>` lets a project's be used.
 
