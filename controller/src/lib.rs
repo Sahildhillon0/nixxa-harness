@@ -1579,6 +1579,18 @@ impl Controller {
     /// a plan has run in this turn, anything else asks, even in Auto.
     async fn mode_rule(&self, request: &ActionRequest, verdict: Verdict, asking: Asking) -> (Verdict, Asking) {
         let planning = self.mode() == ApprovalMode::Plan;
+        // A knowledge tool that may change something outside Nixxa asks in Ask mode (D-145):
+        // D-132 keeps Nixxa's own sources free, but a user's MCP server can act on another
+        // machine with the user's credentials, and /undo can't take that back.
+        if matches!(verdict, Verdict::Allow) && self.mode() == ApprovalMode::Ask && !planning {
+            if let Action::Knowledge { action: KnowledgeAction::Call { source, tool, .. } } = &request.action {
+                let tools = self.knowledge.tools().await;
+                if tools.iter().any(|spec| spec.source == *source && spec.name == *tool && spec.mutating) {
+                    let reason = format!("`{tool}` on {source} may change something outside Nixxa");
+                    return (Verdict::Ask(reason), Asking::ByMode);
+                }
+            }
+        }
         // An allowed action is let through unless it is Plan mode and it writes (a knowledge write
         // is free in the other modes, D-132).
         if matches!(verdict, Verdict::Deny(_)) || (matches!(verdict, Verdict::Allow) && !planning) {
