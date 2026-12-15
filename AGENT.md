@@ -31,13 +31,14 @@ knowledge MCP client and CodeGraph; D, Context7.
 - PR D, Context7 (merged, PR #44): asked only a library's name, id, topic and language, and its key an
   account's (D-135).
 
-**Stage 11, knowledge: personal (Obsidian + claude-mem): in progress.**
-- Done (D-137 to D-141): claude-mem at its worker (`search`, `timeline`, `get_observations`;
-  the recent-context primer; a session saved at its `/api/memory/save`), the Obsidian vault
-  (cross-OS discovery, `search`/`read`/`links`, the project-note primer, the session note),
-  both in real sessions in place of the fake, and the session written back when the TUI quits.
-- Remaining: the `ctrl-k` knowledge panel and per-source config (enable/disable, path
-  overrides).
+**Stage 12, extensibility (MCP servers, skills, slash commands): in progress.**
+- Done (D-142): slash commands in the harness: built-ins whose features exist (`/ask`,
+  `/plan`, `/auto`, `/net`, `/terminal`, `/undo`, `/index`, `/help`) and Markdown templates
+  from the user's and the project's folders (`$ARGUMENTS`), the project's approved once per
+  session.
+- Next: skills, then user-added MCP servers.
+- Remaining from Stage 11: the `ctrl-k` knowledge panel and per-source config (enable/disable,
+  path overrides).
 
 **After Stage 10:** Anthropic sign-in (a Claude subscription or a Console-created API key) was added at the user's request, superseding D-091 (D-136).
 

@@ -1275,10 +1275,14 @@ Every stage ends with something that runs and a checklist that must be true befo
   project note, and ends with a note in the vault and a session in claude-mem that Claude
   Code can then find. With neither installed, Nixxa starts normally and says so.
 
-### Stage 12 — Extensibility: MCP servers, skills, slash commands
+### Stage 12 — Extensibility: MCP servers, skills, slash commands *(in progress)*
 - User-added MCP servers (#10), on the host or in the sandbox.
 - Skills (user and project).
 - Built-in and user slash commands.
+- Done so far (D-142): slash commands in the harness: the built-ins whose features
+  exist (`/ask`, `/plan`, `/auto`, `/net`, `/terminal`, `/undo`, `/index`, `/help`) and
+  Markdown templates from `<config dir>/nixxa/commands` and `.nixxa/commands`, expanded with
+  `$ARGUMENTS`; a project command is shown and approved once per session.
 - **Exit:**
   - a user-added stdio MCP server's tool is called through the policy gate;
   - a skill is loaded on demand;
