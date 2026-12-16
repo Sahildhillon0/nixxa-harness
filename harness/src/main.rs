@@ -13,6 +13,7 @@ mod commands;
 mod config;
 #[cfg(target_os = "linux")]
 mod copy;
+mod knowledge_view;
 mod logging;
 mod network;
 mod notify;

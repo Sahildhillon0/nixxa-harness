@@ -11,8 +11,8 @@ use futures::StreamExt;
 use nixxa_contracts::Credentials;
 use nixxa_contracts::Knowledge;
 use nixxa_contracts::{
-    AccountRef, ActionId, Brain, KnowledgeEntry, OpenTerminal, Sandbox, SessionId, SourceStatus, Store, TerminalEvent,
-    TerminalSize, WorkspaceInfo,
+    AccountRef, ActionId, Brain, KnowledgeEntry, OpenTerminal, Sandbox, SessionId, SourceId, SourceStatus, Store,
+    TerminalEvent, TerminalSize, WorkspaceInfo,
 };
 use nixxa_controller::Command;
 use nixxa_controller::scrub::Scrubber;
@@ -91,7 +91,9 @@ async fn settle(
     match workplace {
         Some(place) => {
             let resume = continue_target(continue_latest, &**fixed.store, fixed.workspace, app).await;
-            if let Some(services) = session_services(Some(found), fixed.workspace, fixed.config, app).await {
+            if let Some(services) =
+                session_services(Some(found), fixed.workspace, fixed.config, app, &place.sandbox).await
+            {
                 *session = Some(start_session(
                     start,
                     fixed.workspace.clone(),
@@ -232,6 +234,8 @@ struct Session {
     account: AccountRef,
     /// The sources a session's end is written back to (Stage 11).
     personal: Vec<Arc<dyn Knowledge>>,
+    /// The session's sources as one set, for the write-back's on/off check (D-148).
+    sources: Arc<nixxa_knowledge::Sources>,
 }
 
 /// Starts a controller for `account` and runs its loop in the background: a new session, or
@@ -247,6 +251,7 @@ fn start_session(
 ) -> Session {
     let (commands, rx) = mpsc::channel(32);
     let personal = services.personal.clone();
+    let sources = Arc::clone(&services.sources);
     let mut controller = wiring::controller(brain.clone(), account.clone(), workspace, workplace, store, ui, services);
     let ui_tx = ui.tx.clone();
     let task = tokio::spawn(async move {
@@ -262,7 +267,7 @@ fn start_session(
         }
         controller.run(rx).await;
     });
-    Session { commands, task, brain, account, personal }
+    Session { commands, task, brain, account, personal, sources }
 }
 
 /// A new session's scrubber (D-074) and library documentation (D-135), knowing every secret Nixxa holds (D-075), shared with the
@@ -273,6 +278,7 @@ async fn session_services(
     workspace: &WorkspaceInfo,
     config: &crate::config::Config,
     app: &mut App,
+    sandbox: &Arc<dyn Sandbox>,
 ) -> Option<Services> {
     let scrubber = match Scrubber::new() {
         Ok(scrubber) => Arc::new(scrubber),
@@ -301,14 +307,49 @@ async fn session_services(
         None => None,
     };
     let mut instructions = String::new();
+    // Where each source lives, for the knowledge panel (`ctrl-k`, D-148).
+    let mut details: std::collections::HashMap<SourceId, String> = std::collections::HashMap::new();
     let personal: Vec<Arc<dyn Knowledge>> = match models {
         // Found once per session: the user's own memory and vault, on the host. claude-mem is
         // told the project, so what a session writes is what the next one's primer finds.
+        // `[knowledge.<id>] path` in the config overrides where mem and the vault live (D-148).
         Some(found) => {
-            let mut personal: Vec<Arc<dyn Knowledge>> = vec![
-                Arc::new(ClaudeMem::discover().with_project(workspace.name.clone()).with_cwd(workspace.root.clone())),
-                Arc::new(Obsidian::discover()),
-            ];
+            let mem = match config.knowledge("mem").and_then(|source| source.path.as_ref()) {
+                Some(path) if path.is_dir() => ClaudeMem::in_dir(path.clone()),
+                Some(path) => {
+                    app.note(format!(
+                        "claude-mem: {} is not a folder, so Nixxa looks where it usually lives.",
+                        path.display()
+                    ));
+                    ClaudeMem::discover()
+                }
+                None => ClaudeMem::discover(),
+            }
+            .with_project(workspace.name.clone())
+            .with_cwd(workspace.root.clone());
+            details.insert(
+                SourceId::new("mem"),
+                mem.data_dir().map_or_else(
+                    || "no claude-mem data folder was found".to_string(),
+                    |path| path.display().to_string(),
+                ),
+            );
+            let vault = match config.knowledge("vault").and_then(|source| source.path.as_ref()) {
+                Some(path) if path.is_dir() => Obsidian::in_vault(path.clone()),
+                Some(path) => {
+                    app.note(format!(
+                        "the vault: {} is not a folder, so Nixxa looks for a vault where it usually does.",
+                        path.display()
+                    ));
+                    Obsidian::discover()
+                }
+                None => Obsidian::discover(),
+            };
+            details.insert(
+                SourceId::new("vault"),
+                vault.vault_path().map_or_else(|| "no vault was found".to_string(), |path| path.display().to_string()),
+            );
+            let mut personal: Vec<Arc<dyn Knowledge>> = vec![Arc::new(mem), Arc::new(vault)];
             let folders: Vec<(std::path::PathBuf, bool)> = [
                 (crate::paths::skills_dir(), true),
                 (Some(workspace.root.join(".nixxa").join("skills")), false),
@@ -317,11 +358,34 @@ async fn session_services(
             .into_iter()
             .filter_map(|(path, trusted)| path.map(|path| (path, trusted)))
             .collect();
+            details.insert(
+                SourceId::new("skills"),
+                folders
+                    .iter()
+                    .map(|(path, trusted)| {
+                        format!("{} ({})", path.display(), if *trusted { "yours" } else { "this project's" })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
             let skills = Arc::new(nixxa_knowledge::Skills::discover(folders));
             instructions = skills.listing();
             app.skills = Some(skills.clone());
             personal.push(skills);
-            let (servers, notes) = crate::wiring::mcp_servers(config, found).await;
+            for server in &config.mcp {
+                use crate::config::{Kind, Run};
+                let detail = match &server.transport {
+                    Kind::Stdio { command, args } => {
+                        let place = if server.run == Run::Sandbox { "in the sandbox" } else { "on the host" };
+                        let mut words = vec![command.as_str()];
+                        words.extend(args.iter().map(String::as_str));
+                        format!("{} — {place}", words.join(" "))
+                    }
+                    Kind::Http { url } => format!("{url} — remote"),
+                };
+                details.insert(SourceId::new(&server.name), detail);
+            }
+            let (servers, notes) = crate::wiring::mcp_servers(config, found, sandbox).await;
             for note in notes {
                 app.note(note);
             }
@@ -347,7 +411,35 @@ async fn session_services(
             app.note(format!("Not found on this machine: {}. The session starts without it.", missing.join(", ")));
         }
     }
-    Some(Services { scrubber, docs, personal, instructions })
+    // One set for the whole session (the controller reads it; the panel turns sources off
+    // in it, D-148), with the config's off-switches in force from the start.
+    let graph_dir = workspace.root.join(".codegraph");
+    details.insert(
+        SourceId::new("codegraph"),
+        format!(
+            "{} — {}",
+            graph_dir.display(),
+            if graph_dir.is_dir() { "indexed (run /index to refresh)" } else { "not indexed (run /index)" }
+        ),
+    );
+    if docs.is_some() {
+        details.insert(SourceId::new("context7"), "https://mcp.context7.com/mcp".into());
+    }
+    let mut parts: Vec<Arc<dyn Knowledge>> = personal.clone();
+    parts.push(Arc::new(nixxa_knowledge::CodeGraph::discover(workspace.root.clone())));
+    if let Some(docs) = &docs {
+        parts.push(Arc::clone(docs));
+    }
+    let sources = Arc::new(nixxa_knowledge::Sources::new(parts));
+    for source in &config.knowledge {
+        if !source.enabled {
+            sources.set_enabled(&SourceId::new(&source.id), false);
+        }
+    }
+    app.knowledge_sources = Some(Arc::clone(&sources));
+    app.knowledge_details = details;
+    app.knowledge = None;
+    Some(Services { scrubber, sources, personal, instructions })
 }
 
 /// Gives `scrubber` the fingerprints of every secret Nixxa holds now. With `--fake` it holds
@@ -404,9 +496,10 @@ fn sign_in_words(err: &SignInError) -> String {
 fn end_session(session: Session, entry: Option<KnowledgeEntry>) {
     tokio::spawn(async move {
         let personal = session.personal;
+        let sources = session.sources;
         let _ = session.commands.send(Command::Shutdown).await;
         let _ = tokio::time::timeout(SHUTDOWN_GRACE, session.task).await;
-        leave(entry, &personal).await;
+        leave(entry, &personal, &sources).await;
     });
 }
 
@@ -424,13 +517,14 @@ fn write_back_entry(app: &App, workspace: &WorkspaceInfo) -> Option<KnowledgeEnt
 /// Leaves `entry` in every ready source at once: each shapes it its own way (claude-mem as a
 /// memory, the vault as a note). A failure is logged, never shown as an error of the user's,
 /// and none holds up the others.
-async fn leave(entry: Option<KnowledgeEntry>, personal: &[Arc<dyn Knowledge>]) {
+async fn leave(entry: Option<KnowledgeEntry>, personal: &[Arc<dyn Knowledge>], sources: &nixxa_knowledge::Sources) {
     let Some(entry) = entry else { return };
     let id = ActionId::new(format!("write-back-{}", entry.title));
     let mut ready = Vec::new();
     for source in personal {
         for info in source.sources().await {
-            if info.status == SourceStatus::Ready {
+            // A source the user turned off this session gets no write-back either (D-148).
+            if info.status == SourceStatus::Ready && sources.is_enabled(&info.id) {
                 ready.push((source.clone(), info.id));
             }
         }
@@ -826,7 +920,9 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                                     None => match &workplace {
                                         Some(place) => {
                                             let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                            if let Some(services) = session_services(models.as_deref(), &workspace, &config, &mut app).await {
+                                            if let Some(services) =
+                                                session_services(models.as_deref(), &workspace, &config, &mut app, &place.sandbox).await
+                                            {
                                                 session = Some(start_session((brain, account), workspace.clone(), place, store.clone(), &link, resume, services));
                                             }
                                         }
@@ -1098,7 +1194,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             if let Some((brain, account)) = waiting.take() {
                                 let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
                                 if let Some(services) =
-                                    session_services(models.as_deref(), &workspace, &config, &mut app).await
+                                    session_services(models.as_deref(), &workspace, &config, &mut app, &chosen.sandbox)
+                                        .await
                                 {
                                     session = Some(start_session(
                                         (brain, account),
@@ -1244,7 +1341,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             app.start_over();
                             app.note(place_note(place, &workspace));
                             if let Some(services) =
-                                session_services(models.as_deref(), &workspace, &config, &mut app).await
+                                session_services(models.as_deref(), &workspace, &config, &mut app, &place.sandbox).await
                             {
                                 session = Some(start_session(
                                     (brain, account),
@@ -1370,7 +1467,9 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
     let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     if !personal.is_empty() {
-        leave(write_back_entry(&app, &workspace), &personal).await;
+        if let Some(sources) = &app.knowledge_sources {
+            leave(write_back_entry(&app, &workspace), &personal, sources).await;
+        }
     }
     if let Some(copy) = workplace.as_ref().and_then(|w| w.copy.as_ref()) {
         println!("nixxa: the copy the agent worked on is at {}", copy.display());
@@ -1521,10 +1620,12 @@ mod tests {
         let place = crate::cloud::CloudPlace::Vertex { project: "p".into(), location: "global".into() };
         found.save_cloud("prod", place, "gemini-3.8-flash").await.unwrap();
         let mut app = App::new(false);
-        let scrubber = session_services(Some(&found), &workspace(), &crate::config::Config::default(), &mut app)
-            .await
-            .expect("a scrubber")
-            .scrubber;
+        let sandbox: Arc<dyn Sandbox> = Arc::new(nixxa_sandbox::fake::FakeSandbox::default());
+        let scrubber =
+            session_services(Some(&found), &workspace(), &crate::config::Config::default(), &mut app, &sandbox)
+                .await
+                .expect("a scrubber")
+                .scrubber;
         let output = format!("ran it: {TOKEN}");
         assert!(scrubber.scrub(&output).text.contains(TOKEN), "no cloud session yet: nothing to know");
 
@@ -1656,10 +1757,12 @@ mod tests {
         app.session = Some(SessionId::new("s2"));
         app.conversation.push(crate::app::Entry { speaker: Speaker::User, text: "hello".into() });
         let personal: Vec<Arc<dyn Knowledge>> = vec![ready.clone(), missing.clone(), broken.clone(), after.clone()];
-        leave(write_back_entry(&app, &workspace()), &personal).await;
+        let sources = Arc::new(nixxa_knowledge::Sources::new(vec![]));
+        sources.set_enabled(&SourceId::new("after"), false);
+        leave(write_back_entry(&app, &workspace()), &personal, &sources).await;
         assert_eq!(*ready.written.lock().unwrap(), 1);
         assert_eq!(*missing.written.lock().unwrap(), 0, "missing sources are left alone");
         assert_eq!(*broken.written.lock().unwrap(), 0, "a failing source writes nothing");
-        assert_eq!(*after.written.lock().unwrap(), 1, "one failure doesn't stop the rest");
+        assert_eq!(*after.written.lock().unwrap(), 0, "a source turned off gets no write-back");
     }
 }

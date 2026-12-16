@@ -125,6 +125,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     draw_profile(frame, app, theme, body);
     draw_network(frame, app, theme, body);
     draw_policy(frame, app, theme, body);
+    draw_knowledge(frame, app, theme, body);
     draw_undo(frame, app, theme, body);
     draw_place(frame, app, theme, body);
     safe::scrub(frame.buffer_mut());
@@ -182,10 +183,12 @@ fn status_line(app: &App, theme: Theme) -> Line<'static> {
     if !app.sources.is_empty() {
         spans.push(Span::raw(" ─"));
         for source in &app.sources {
-            let (icon, style) = match source.status {
-                SourceStatus::Ready => ("●", theme.ok()),
-                SourceStatus::Missing => ("○", theme.dim()),
-                SourceStatus::Error(_) => ("✗", theme.bad()),
+            let on = app.knowledge_sources.as_ref().is_none_or(|sources| sources.is_enabled(&source.id));
+            let (icon, style) = match (&source.status, on) {
+                (SourceStatus::Ready, true) => ("●", theme.ok()),
+                (SourceStatus::Ready, false) | (SourceStatus::Missing, _) => ("○", theme.dim()),
+                (SourceStatus::Error(_), true) => ("✗", theme.bad()),
+                (SourceStatus::Error(_), false) => ("○", theme.dim()),
             };
             spans.push(Span::raw(format!(" {} ", safe::line(source.id.as_str()))));
             spans.push(Span::styled(icon, style));
@@ -775,7 +778,7 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
     } else {
         let key = if app.setup_available { " · ctrl-a accounts" } else { "" };
         format!(
-            "enter send · tab focus · shift-tab ask/plan/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
+            "enter send · tab focus · shift-tab ask/plan/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · ctrl-k knowledge · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
         )
     };
     let mode = match app.mode {
@@ -1809,6 +1812,23 @@ fn state_line(state: &SetupState, idle: &str, checking: &str, theme: Theme) -> L
     }
 }
 
+/// The knowledge panel (`ctrl-k`, D-148), over the panes. Every string goes through
+/// `safe::line`.
+fn draw_knowledge(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
+    let Some(view) = &app.knowledge else { return };
+    let width = over.width.min(110);
+    let inner = usize::from(width.saturating_sub(2));
+    let lines: Vec<Line> = view
+        .lines()
+        .into_iter()
+        .map(|(tone, text)| Line::styled(truncate(&safe::line(&text), inner), tone_style(tone, theme)))
+        .collect();
+    let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height: over.height };
+    let block = Block::bordered().title(" Knowledge ").border_style(theme.accent());
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+}
+
 /// The plan view (D-087), over the panes: the summary, then each step (a patch as its diff, a
 /// command as its text), with what the user removed or edited. Everything in it is the agent's:
 /// every string goes through `safe::line`.
@@ -2116,6 +2136,7 @@ pub(crate) mod tests {
                 terminal: true,
                 checkpoints: false,
                 lsp: false,
+                services: false,
                 actions: SandboxActionKind::ALL.to_vec(),
             },
         });
@@ -2184,6 +2205,19 @@ pub(crate) mod tests {
             assert!(status.contains(part), "missing {part:?} in {status:?}");
         }
         assert!(screen.contains("mode: ask"));
+    }
+
+    #[test]
+    fn ctrl_k_opens_the_knowledge_panel() {
+        let mut app = started();
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('k'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        let screen = screen(&mut app, 140, 24);
+        for part in ["Knowledge", "notes", "vault", "space turn"] {
+            assert!(screen.contains(part), "missing {part:?}:\n{screen}");
+        }
     }
 
     #[test]

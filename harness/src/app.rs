@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use nixxa_contracts::RedactionSource;
 use nixxa_contracts::{
     AccountRef, Action, ActionRequest, ApprovalMode, BrainInfo, ChecksOutcome, Content, Event, Observation, Outcome,
-    PlanOutcome, Role, SandboxAction, SandboxCapabilities, SessionId, SourceInfo, Verdict,
+    PlanOutcome, Role, SandboxAction, SandboxCapabilities, SessionId, SourceId, SourceInfo, Verdict,
 };
 use nixxa_controller::scrub::{Found, Scrubber};
 use nixxa_controller::{Command, UserMessage};
@@ -22,6 +22,7 @@ use nixxa_brain::ModelInfo;
 use nixxa_contracts::{AccountInfo, AuthMethod, NetworkAccess, NetworkPolicy, SandboxEvent, Secret};
 
 use crate::accounts_view::{AccountsKey, AccountsView};
+use crate::knowledge_view::{KnowledgeKey, KnowledgeRow, KnowledgeView};
 use crate::network::{self, Mode, NetworkPanel, PanelKey};
 use crate::notify::{Alert, Channels, Finished, Notifications};
 use crate::place::{Place, PlacePicker};
@@ -389,6 +390,13 @@ pub(crate) struct App {
     pub(crate) network: NetworkPanel,
     /// The policy in force and where each rule came from (`ctrl+p`, #5).
     pub(crate) policy: PolicyView,
+    /// The knowledge panel (`ctrl-k`, D-148), when open.
+    pub(crate) knowledge: Option<KnowledgeView>,
+    /// The session's sources as one set: the panel turns sources off here, and the
+    /// controller reads the same set.
+    pub(crate) knowledge_sources: Option<Arc<nixxa_knowledge::Sources>>,
+    /// Where each source lives, for the panel (`ctrl-k`).
+    pub(crate) knowledge_details: std::collections::HashMap<SourceId, String>,
     /// The user's terminal (`ctrl+t`).
     pub(crate) terminal: TerminalPane,
     /// Job ends and wake-ups, each with how many actions came before it (where it goes in the
@@ -468,6 +476,9 @@ impl App {
             profile: None,
             network: NetworkPanel::default(),
             policy: PolicyView::default(),
+            knowledge: None,
+            knowledge_sources: None,
+            knowledge_details: std::collections::HashMap::new(),
             terminal: TerminalPane::default(),
             happenings: Vec::new(),
             notifications: Notifications::new(Channels::default(), Instant::now()),
@@ -824,6 +835,12 @@ impl App {
         self.pending_skill = None;
         self.approved_commands.clear();
         self.skills = None;
+        // The sources (and the panel over them, D-148) are the last session's: the next one
+        // reports its own.
+        self.sources.clear();
+        self.knowledge = None;
+        self.knowledge_sources = None;
+        self.knowledge_details.clear();
         self.auto_again = false;
         self.busy = false;
         self.ended = false;
@@ -1193,6 +1210,9 @@ impl App {
         if self.policy.open {
             return self.policy_key(key);
         }
+        if self.knowledge.is_some() {
+            return self.knowledge_key(key);
+        }
         if self.undo.is_some() {
             return self.undo_key(key);
         }
@@ -1203,6 +1223,11 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
             self.policy.open = true;
             return vec![Effect::ReadPolicy];
+        }
+        // Over an approval prompt too: turning a source off may be the answer.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+            self.open_knowledge();
+            return Vec::new();
         }
         // Over an approval prompt too: allowing a host may be the answer to it.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
@@ -1410,6 +1435,39 @@ impl App {
                 vec![Effect::Resume(id)]
             }
         }
+    }
+
+    /// Opens the knowledge panel (`ctrl-k`, D-148) from the statuses the controller last
+    /// reported, where each source lives, and whether it is on.
+    fn open_knowledge(&mut self) {
+        let rows: Vec<KnowledgeRow> = self
+            .sources
+            .iter()
+            .map(|info| {
+                let enabled = self.knowledge_sources.as_ref().is_none_or(|sources| sources.is_enabled(&info.id));
+                let detail = self.knowledge_details.get(&info.id).cloned().unwrap_or_default();
+                KnowledgeRow { info: info.clone(), enabled, detail }
+            })
+            .collect();
+        self.knowledge = Some(KnowledgeView::new(rows));
+    }
+
+    fn knowledge_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(view) = self.knowledge.as_mut() else { return Vec::new() };
+        match view.key(key) {
+            KnowledgeKey::Close => self.knowledge = None,
+            KnowledgeKey::Toggle(id, enabled) => {
+                if let Some(sources) = &self.knowledge_sources {
+                    sources.set_enabled(&id, enabled);
+                }
+                self.note(format!(
+                    "Knowledge source {id} is {} for this session (its tools leave the agent's next step).",
+                    if enabled { "on" } else { "off" }
+                ));
+            }
+            KnowledgeKey::Nothing => {}
+        }
+        Vec::new()
     }
 
     fn policy_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -2777,6 +2835,7 @@ pub(crate) mod tests {
                 terminal: true,
                 checkpoints: false,
                 lsp: false,
+                services: false,
                 actions: Vec::new(),
             },
         });
@@ -2793,6 +2852,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ctrl_k_opens_the_knowledge_panel_and_space_turns_a_source_off_for_the_session() {
+        let mut app = App::new(false);
+        for (id, status) in
+            [("notes", nixxa_contracts::SourceStatus::Ready), ("vault", nixxa_contracts::SourceStatus::Missing)]
+        {
+            app.apply(Event::SourceStatus { source: SourceInfo { id: SourceId::new(id), name: id.into(), status } });
+        }
+        let sources = Arc::new(nixxa_knowledge::Sources::new(vec![
+            Arc::new(nixxa_knowledge::fake::FakeKnowledge) as Arc<dyn nixxa_contracts::Knowledge>
+        ]));
+        app.knowledge_details.insert(SourceId::new("notes"), "/somewhere".into());
+        app.knowledge_sources = Some(Arc::clone(&sources));
+        assert!(app.handle_key(ctrl('k')).is_empty());
+        assert!(app.knowledge.is_some(), "ctrl-k opens the panel");
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(!sources.is_enabled(&SourceId::new("notes")), "space turned notes off in the shared set");
+        assert!(app.knowledge.as_ref().unwrap().rows[1].enabled, "vault is untouched");
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(sources.is_enabled(&SourceId::new("notes")), "and back on");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.knowledge.is_none(), "esc closes the panel");
+    }
+
+    #[test]
     fn an_applied_policy_is_noted_in_the_session_and_a_refused_one_is_undone() {
         let mut app = App::new(false);
         app.apply(Event::SandboxStatus {
@@ -2804,6 +2887,7 @@ pub(crate) mod tests {
                 terminal: true,
                 checkpoints: false,
                 lsp: false,
+                services: false,
                 actions: Vec::new(),
             },
         });
@@ -3063,6 +3147,7 @@ pub(crate) mod tests {
                 terminal: true,
                 checkpoints: true,
                 lsp: false,
+                services: false,
                 actions: nixxa_contracts::SandboxActionKind::ALL.to_vec(),
             },
         });

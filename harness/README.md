@@ -165,7 +165,7 @@ can be found, logging is off and the conversation says so.
 
 Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` focus · `shift-tab` Ask/Auto ·
 `j` `k` / arrows move · `end` back to newest · `ctrl-t` terminal · `ctrl-s` sessions · `ctrl-n` network ·
-`ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit).
+`ctrl-k` knowledge · `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit).
 
 **Slash commands (D-142, `commands.rs`):** `/ask`, `/plan`, `/auto` set the approval mode,
 `/net` opens the network settings, `/terminal` the terminal pane, `/undo` the undo view,
@@ -262,4 +262,14 @@ kinds. Both places start servers with `LspConfig::default()`; there is no config
 the log (D-130).
 
 Not yet: LOCKED and `m` (Stage 14), "allow all" / edit in the prompt (Stage 14),
-knowledge panel (Stage 11), MCP servers inside the sandbox (Stage 12), tabs and worktrees (Stage 13), accounts screen (Stage 9), the `?` help overlay.
+tabs and worktrees (Stage 13), the `?` help overlay.
+
+**Knowledge panel (`ctrl-k`, D-148, `knowledge_view.rs`):** every source of the session with
+its status, a line saying where it lives (the claude-mem folder, the vault, the skills folders,
+an MCP server's program and whether it runs on the host or in the sandbox, the CodeGraph
+folder, Context7's URL), and `space` to turn the chosen one on or off. The toggle reaches the
+one `Sources` set the controller reads, so a source turned off offers no tools from the next
+step, primes nothing, gets no write-back, and shows dimmed in the status bar. It lasts the
+session; `[knowledge.<id>]` in `config.toml` (`enabled`, and `path` for `mem` and `vault`)
+keeps a choice. `[mcp.<name>] run = "sandbox"` runs a stdio server inside the sandbox
+(D-147), through `Sandbox::start_service`; only HTTP servers stay on the host.

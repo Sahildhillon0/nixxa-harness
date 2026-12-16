@@ -17,11 +17,20 @@
 //! Authorization = "example:default"
 //! ```
 //!
-//! A server runs on the host unless it says `run = "sandbox"`; the sandbox can't start one
-//! yet, and it is never quietly moved to the host (D-143).
+//! A server runs on the host unless it says `run = "sandbox"`, in which case the sandbox
+//! runs it (D-147); it is never quietly moved between the two.
+//!
+//! It may also turn a built-in knowledge source off, or say where it lives (D-148):
+//!
+//! ```toml
+//! [knowledge.vault]
+//! path = "/home/you/notes"
+//! [knowledge.codegraph]
+//! enabled = false
+//! ```
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nixxa_contracts::AccountRef;
 use serde::Deserialize;
@@ -31,7 +40,30 @@ use serde::Deserialize;
 pub(crate) struct Config {
     /// User-added MCP servers, in name order.
     pub(crate) mcp: Vec<McpServer>,
+    /// Per-source knowledge settings, in id order.
+    pub(crate) knowledge: Vec<KnowledgeSource>,
 }
+
+impl Config {
+    /// The setting for a built-in source id, if the file says anything.
+    pub(crate) fn knowledge(&self, id: &str) -> Option<&KnowledgeSource> {
+        self.knowledge.iter().find(|source| source.id == id)
+    }
+}
+
+/// One built-in knowledge source's settings (`[knowledge.<id>]`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct KnowledgeSource {
+    /// The source id: `mem`, `vault`, `codegraph`, `context7` or `skills`.
+    pub(crate) id: String,
+    /// Whether the source is on (the panel can turn it back on for a session).
+    pub(crate) enabled: bool,
+    /// Where it lives, for the sources that live somewhere (`mem`'s data folder, the vault).
+    pub(crate) path: Option<PathBuf>,
+}
+
+/// The built-in source ids the file may name.
+const KNOWN_SOURCES: [&str; 5] = ["mem", "vault", "codegraph", "context7", "skills"];
 
 /// One user-added MCP server.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +116,12 @@ fn parse(text: &str) -> (Config, Vec<String>) {
             Err(why) => problems.push(format!("MCP server `{name}`: {why}")),
         }
     }
+    for (name, source) in raw.knowledge {
+        match source.into_source(&name) {
+            Ok(source) => config.knowledge.push(source),
+            Err(why) => problems.push(format!("knowledge source `{name}`: {why}")),
+        }
+    }
     (config, problems)
 }
 
@@ -91,6 +129,31 @@ fn parse(text: &str) -> (Config, Vec<String>) {
 struct Raw {
     #[serde(default)]
     mcp: BTreeMap<String, RawServer>,
+    #[serde(default)]
+    knowledge: BTreeMap<String, RawKnowledge>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawKnowledge {
+    enabled: Option<bool>,
+    path: Option<String>,
+}
+
+impl RawKnowledge {
+    fn into_source(self, name: &str) -> Result<KnowledgeSource, String> {
+        if !KNOWN_SOURCES.contains(&name) {
+            return Err(format!("`{name}` isn't a source Nixxa knows: {}", KNOWN_SOURCES.join(", ")));
+        }
+        let path = match self.path {
+            Some(path) if path.trim().is_empty() => return Err("its `path` is empty".into()),
+            Some(_path) if !matches!(name, "mem" | "vault") => {
+                return Err("its `path` only applies to mem and vault".into());
+            }
+            Some(path) => Some(PathBuf::from(path)),
+            None => None,
+        };
+        Ok(KnowledgeSource { id: name.to_string(), enabled: self.enabled.unwrap_or(true), path })
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -205,6 +268,38 @@ mod tests {
         for (text, wanted) in cases {
             let (config, problems) = server(text);
             assert!(config.mcp.is_empty(), "{text}: {config:?}");
+            assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+            assert!(problems[0].contains(wanted), "{text}: {problems:?}");
+        }
+    }
+
+    #[test]
+    fn knowledge_sources_are_read_with_their_paths() {
+        let (config, problems) = server(
+            r#"
+            [knowledge.vault]
+            path = "/home/you/notes"
+            [knowledge.codegraph]
+            enabled = false
+            "#,
+        );
+        assert_eq!(problems, Vec::<String>::new());
+        assert!(config.knowledge("vault").unwrap().enabled);
+        assert_eq!(config.knowledge("vault").unwrap().path, Some(PathBuf::from("/home/you/notes")));
+        assert!(!config.knowledge("codegraph").unwrap().enabled);
+        assert_eq!(config.knowledge("mem"), None);
+    }
+
+    #[test]
+    fn a_bad_knowledge_source_is_said_and_left_out() {
+        let cases = [
+            ("[knowledge.nope]\nenabled = false\n", "isn't a source Nixxa knows"),
+            ("[knowledge.vault]\npath = \"\"\n", "its `path` is empty"),
+            ("[knowledge.codegraph]\npath = \"/x\"\n", "only applies to mem and vault"),
+        ];
+        for (text, wanted) in cases {
+            let (config, problems) = server(text);
+            assert!(config.knowledge.is_empty(), "{text}: {config:?}");
             assert_eq!(problems.len(), 1, "{text}: {problems:?}");
             assert!(problems[0].contains(wanted), "{text}: {problems:?}");
         }
