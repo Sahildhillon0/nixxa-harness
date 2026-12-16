@@ -1460,8 +1460,15 @@ impl App {
                 if let Some(sources) = &self.knowledge_sources {
                     sources.set_enabled(&id, enabled);
                 }
+                // The skills listing is part of the instructions, fixed for the session: a
+                // toggle can't take it back (D-148).
+                let listing = if id.as_str() == "skills" && !enabled {
+                    " Its listing stays in the instructions until the next session, but nothing can be loaded."
+                } else {
+                    ""
+                };
                 self.note(format!(
-                    "Knowledge source {id} is {} for this session (its tools leave the agent's next step).",
+                    "Knowledge source {id} is {} for this session (its tools leave the agent's next step).{listing}",
                     if enabled { "on" } else { "off" }
                 ));
             }

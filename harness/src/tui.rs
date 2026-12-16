@@ -369,7 +369,11 @@ async fn session_services(
                     .join(", "),
             );
             let skills = Arc::new(nixxa_knowledge::Skills::discover(folders));
-            instructions = skills.listing();
+            // A skills source the config turns off isn't listed either: a listing without the
+            // `load` tool would only invite calls that can't work (D-148).
+            if config.knowledge("skills").is_none_or(|source| source.enabled) {
+                instructions = skills.listing();
+            }
             app.skills = Some(skills.clone());
             personal.push(skills);
             for server in &config.mcp {
@@ -389,8 +393,10 @@ async fn session_services(
             for note in notes {
                 app.note(note);
             }
-            if !servers.is_empty() {
-                personal.push(Arc::new(nixxa_knowledge::UserMcp::new(servers, workspace.root.clone())));
+            // One set per server, so turning one off in the panel (`ctrl-k`) leaves it unstarted
+            // instead of starting it with its credentials and hiding its tools (D-148).
+            for server in servers {
+                personal.push(Arc::new(nixxa_knowledge::UserMcp::new(vec![server], workspace.root.clone())));
             }
             personal
         }

@@ -140,10 +140,20 @@ pub(crate) async fn mcp_servers(
     let mut notes = Vec::new();
     for server in &config.mcp {
         if server.run == Run::Sandbox {
+            let capabilities = sandbox.capabilities();
             match &server.transport {
-                Kind::Stdio { .. } if !sandbox.capabilities().services => {
+                // Only an isolated sandbox is a sandbox: in This directory the server would
+                // run on the real host with the host's environment, worse than `run = "host"`.
+                Kind::Stdio { .. } if !capabilities.services => {
                     notes.push(format!(
-                        "MCP server `{}` is set to run in the sandbox, but this sandbox can't start a service: it was not started.",
+                        "MCP server `{}` is set to run in the sandbox, but this sandbox can't start a service: it was not started (use run = \"host\" to run it on the host).",
+                        server.name
+                    ));
+                    continue;
+                }
+                Kind::Stdio { .. } if !capabilities.isolated => {
+                    notes.push(format!(
+                        "MCP server `{}` is set to run in the sandbox, but this sandbox isn't isolated (This directory): it was not started, never run on the host instead (use run = \"host\" if you mean that).",
                         server.name
                     ));
                     continue;
@@ -1145,21 +1155,24 @@ pub(crate) mod tests {
         task.await.unwrap();
     }
 
-    /// A sandbox that can't start services, for the refusal below.
-    struct NoServices;
+    /// A sandbox that is isolated or not, starts services or not: for the choices below.
+    struct Stub {
+        isolated: bool,
+        services: bool,
+    }
 
     #[async_trait::async_trait]
-    impl nixxa_contracts::Sandbox for NoServices {
+    impl nixxa_contracts::Sandbox for Stub {
         fn capabilities(&self) -> nixxa_contracts::SandboxCapabilities {
             nixxa_contracts::SandboxCapabilities {
-                backend: "none".into(),
-                isolated: false,
+                backend: "stub".into(),
+                isolated: self.isolated,
                 network: nixxa_contracts::NetworkAccess::Unrestricted,
                 jobs: false,
                 terminal: false,
                 checkpoints: false,
                 lsp: false,
-                services: false,
+                services: self.services,
                 actions: vec![],
             }
         }
@@ -1209,8 +1222,8 @@ pub(crate) mod tests {
             ],
             knowledge: vec![],
         };
-        let place = sandboxed();
-        let (servers, notes) = mcp_servers(&config, &found, &place.sandbox).await;
+        let real: Arc<dyn nixxa_contracts::Sandbox> = Arc::new(Stub { isolated: true, services: true });
+        let (servers, notes) = mcp_servers(&config, &found, &real).await;
         assert_eq!(servers.len(), 2, "{notes:?}");
         assert_eq!(servers[0].name, "github");
         assert!(servers[0].read_only);
@@ -1225,7 +1238,7 @@ pub(crate) mod tests {
         assert_eq!(servers[1].name, "boxed");
         match &servers[1].transport {
             Transport::Sandbox { sandbox, command, env, .. } => {
-                assert!(std::sync::Arc::ptr_eq(sandbox, &place.sandbox), "the session's sandbox");
+                assert!(std::sync::Arc::ptr_eq(sandbox, &real), "the session's sandbox");
                 assert_eq!(command, "npx");
                 assert_eq!(env[0].1.expose(), "gh-key-1234");
             }
@@ -1236,10 +1249,18 @@ pub(crate) mod tests {
 
         // A sandbox that can't start services: the sandboxed server is left out with a note,
         // never run on the host instead.
-        let none: Arc<dyn nixxa_contracts::Sandbox> = Arc::new(NoServices);
+        let none: Arc<dyn nixxa_contracts::Sandbox> = Arc::new(Stub { isolated: true, services: false });
         let (servers, notes) = mcp_servers(&config, &found, &none).await;
         assert_eq!(servers.len(), 1, "{notes:?}");
         assert!(notes.iter().any(|note| note.contains("`boxed`") && note.contains("sandbox")), "{notes:?}");
+
+        // This directory isn't isolated, so a server set to the sandbox is refused too: running
+        // it there would be no sandbox at all, with the host's whole environment.
+        let here: Arc<dyn nixxa_contracts::Sandbox> = Arc::new(Stub { isolated: false, services: true });
+        let (servers, notes) = mcp_servers(&config, &found, &here).await;
+        assert_eq!(servers.len(), 1, "{notes:?}");
+        assert_eq!(servers[0].name, "github");
+        assert!(notes.iter().any(|note| note.contains("`boxed`") && note.contains("isn't isolated")), "{notes:?}");
     }
 
     /// The scripted brain, remembering every context it is given.
