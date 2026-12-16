@@ -1840,11 +1840,13 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                                             .unwrap_or(nixxa_contracts::Timestamp(0));
                                         crate::audit::write(&dir, &record, now).map(|written| {
                                             format!(
-                                                "Exported session {id} ({} audit records, hash-chained) to {} · {} · {}",
+                                                "Exported session {id} ({} audit records, hash-chained) to {} · {} · {}. \
+                                                 The chain's head is {}: keep it apart from the files to show a later edit.",
                                                 written.records,
                                                 written.jsonl.display(),
                                                 written.markdown.display(),
-                                                written.html.display()
+                                                written.html.display(),
+                                                written.head
                                             )
                                         })
                                     })

@@ -548,11 +548,11 @@ mod tests {
 
     #[test]
     fn never_send_deny_tools_and_cost_budgets() {
-        let text = "```nixxa-policy\nnever_send = [\"vault\", \"mcp.github\"]\ndeny_tools = [\"mcp.github.*\"]\n[budgets]\ncost_per_session_usd = 2.50\ncost_per_account_usd = 10\n```\n";
+        let text = "```nixxa-policy\nnever_send = [\"vault\", \"github\"]\ndeny_tools = [\"github.*\"]\n[budgets]\ncost_per_session_usd = 2.50\ncost_per_account_usd = 10\n```\n";
         let parsed = parse_project("AGENTS.md", text).policy;
         assert!(parsed.problems.is_empty(), "{:?}", parsed.problems);
-        assert_eq!(rule_patterns(&parsed.never_send), ["vault", "mcp.github"]);
-        assert_eq!(rule_patterns(&parsed.deny_tools), ["mcp.github.*"]);
+        assert_eq!(rule_patterns(&parsed.never_send), ["vault", "github"]);
+        assert_eq!(rule_patterns(&parsed.deny_tools), ["github.*"]);
         assert_eq!(parsed.budgets.cost_per_session.map(|l| l.value), Some(2_500_000), "dollars to millionths");
         assert_eq!(parsed.budgets.cost_per_account.map(|l| l.value), Some(10_000_000));
         // Layered with the user's: the lowest cost wins, whichever file set it.

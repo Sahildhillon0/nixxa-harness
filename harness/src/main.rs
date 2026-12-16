@@ -89,8 +89,9 @@ fn main() -> ExitCode {
 /// `--export <session>` and `--verify <file>` (Stage 14): the audit, without the TUI.
 async fn audit_command(settings: &Settings) -> Result<(), String> {
     if let Some(file) = &settings.verify {
-        let records = audit::verify_file(file)?;
-        println!("verified: {records} audit records; the chain is intact");
+        let (records, head) = audit::verify_file(file)?;
+        println!("verified: {records} audit records; the chain is intact; its head is {head}");
+        println!("(the chain has no key: compare the head with one you kept apart from the file)");
     }
     if let Some(id) = &settings.export {
         use nixxa_contracts::Store as _;
@@ -113,6 +114,7 @@ async fn audit_command(settings: &Settings) -> Result<(), String> {
             written.markdown.display(),
             written.html.display()
         );
+        println!("the chain's head is {}: keep it apart from the files to show a later edit", written.head);
     }
     Ok(())
 }

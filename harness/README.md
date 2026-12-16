@@ -279,7 +279,8 @@ sandbox.
 **Budgets (Stage 14, D-153):** there are no defaults. What `AGENTS.md`'s `[budgets]` (or your
 `policy.toml`) sets is enforced by the controller, between steps: steps a turn, tokens, minutes
 and cost a session, cost an account. The status bar shows what is left of each (`budget: …`), and
-at the limit the agent stops cleanly with a "stopped:" message.
+at the limit the agent stops cleanly with a "stopped:" message. A resumed session's tokens and cost
+go on from what it had spent (the store's usage for it); only its time counts from the resume.
 
 **Your own tools (D-142 to D-144):** `commands.rs` reads Markdown templates from
 `<config dir>/nixxa/commands` and `.nixxa/commands` (`$ARGUMENTS` becomes what you type after the
@@ -331,4 +332,7 @@ stepped with `j`/`k`, `pgup`/`pgdn`, `home`/`end` and closed with `esc`; it neve
 session. `ctrl-e` there (or `/export` for the open one, or `nixxa --export <session>`) writes
 `<data dir>/nixxa/exports/<session>.{jsonl,md,html}`: the JSONL is hash-chained (each record
 carries the SHA-256 of the line before it, and a seal its count), the other two are for people.
-`nixxa --verify <file>` checks a chain, and an export is only written once its own verifies.
+`nixxa --verify <file>` checks a chain, and an export is only written once its own verifies. The
+chain has no key: it shows an accidental or partial change, and a deliberate edit only against the
+head hash that the export and `--verify` print, kept apart from the files. The export directory is
+0700 and the files 0600 on Unix, as the session store is.

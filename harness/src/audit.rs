@@ -32,6 +32,9 @@ pub(crate) struct Export {
     pub(crate) html: String,
     /// How many audit records the chain holds (the seal's count).
     pub(crate) records: usize,
+    /// The SHA-256 of the seal's line: the head of the chain. The chain is unkeyed, so it only
+    /// shows an edit when this is kept somewhere the file's editor can't change.
+    pub(crate) head: String,
 }
 
 /// The files an export was written to.
@@ -41,6 +44,8 @@ pub(crate) struct Written {
     pub(crate) markdown: PathBuf,
     pub(crate) html: PathBuf,
     pub(crate) records: usize,
+    /// The chain's head hash, to keep apart from the files.
+    pub(crate) head: String,
 }
 
 /// Builds the three forms of `record`'s audit, `exported_at` being now.
@@ -98,10 +103,11 @@ pub(crate) fn build(record: &SessionRecord, exported_at: Timestamp) -> Export {
     }
     let records = chain.records();
     chain.push(json!({ "kind": "seal", "records": records }));
+    let head = chain.prev.clone();
     let jsonl = chain.lines.join("\n") + "\n";
     let markdown = markdown(record, exported_at, &jsonl);
     let html = html("Nixxa audit", markdown_body(record, exported_at, records));
-    Export { jsonl, markdown, html, records }
+    Export { jsonl, markdown, html, records, head }
 }
 
 /// Writes the export of `record` into `dir` (made if needed), returning the files.
@@ -109,7 +115,7 @@ pub(crate) fn write(dir: &Path, record: &SessionRecord, exported_at: Timestamp) 
     let export = build(record, exported_at);
     // Never write a log whose chain doesn't verify (it always should: this is a bug guard).
     verify(&export.jsonl).map_err(|broken| format!("the audit chain doesn't verify: {broken}"))?;
-    std::fs::create_dir_all(dir).map_err(|err| format!("could not create {}: {err}", dir.display()))?;
+    private_dir(dir).map_err(|err| format!("could not create {}: {err}", dir.display()))?;
     let name: String = record
         .info
         .id
@@ -120,17 +126,52 @@ pub(crate) fn write(dir: &Path, record: &SessionRecord, exported_at: Timestamp) 
     let jsonl = dir.join(format!("{name}.jsonl"));
     let markdown = dir.join(format!("{name}.md"));
     let html = dir.join(format!("{name}.html"));
-    std::fs::write(&jsonl, &export.jsonl).map_err(|err| format!("could not write {}: {err}", jsonl.display()))?;
-    std::fs::write(&markdown, &export.markdown)
-        .map_err(|err| format!("could not write {}: {err}", markdown.display()))?;
-    std::fs::write(&html, &export.html).map_err(|err| format!("could not write {}: {err}", html.display()))?;
-    Ok(Written { jsonl, markdown, html, records: export.records })
+    for (path, text) in [(&jsonl, &export.jsonl), (&markdown, &export.markdown), (&html, &export.html)] {
+        private_file(path, text).map_err(|err| format!("could not write {}: {err}", path.display()))?;
+    }
+    Ok(Written { jsonl, markdown, html, records: export.records, head: export.head })
 }
 
-/// Checks an exported JSONL audit file, returning how many records its chain holds.
-pub(crate) fn verify_file(path: &Path) -> Result<usize, String> {
+/// Makes `dir` (and its parents) if needed; on Unix the export directory itself is the owner's
+/// only (0700), as the session store is: an export holds the whole session.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Writes `text` to `path`, readable by the owner only on Unix (0600), also when the file was
+/// already there with wider permissions.
+fn private_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(text.as_bytes())
+}
+
+/// Checks an exported JSONL audit file, returning how many records its chain holds and its
+/// head hash (to compare with one kept apart from the file).
+pub(crate) fn verify_file(path: &Path) -> Result<(usize, String), String> {
     let text = std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    verify(&text).map_err(|broken| format!("{}: {broken}", path.display()))
+    let records = verify(&text).map_err(|broken| format!("{}: {broken}", path.display()))?;
+    Ok((records, head(&text)))
+}
+
+/// A chain's head: the SHA-256 of its last line (the seal).
+pub(crate) fn head(jsonl: &str) -> String {
+    hash(jsonl.lines().rfind(|line| !line.trim().is_empty()).unwrap_or_default())
 }
 
 /// One action as an audit record.
@@ -444,9 +485,12 @@ fn markdown(record: &SessionRecord, exported_at: Timestamp, jsonl: &str) -> Stri
     out.push_str(
         "The JSONL export beside this file is hash-chained: every record carries the SHA-256 of the \
          one before it, and a seal repeats the count. Nixxa checks it when it writes the export; \
-         `nixxa` refuses an export whose chain is broken.\n\n",
+         `nixxa` refuses an export whose chain is broken. The chain has no key: it shows an \
+         accidental or partial change, but whoever can rewrite the JSONL can rebuild the whole \
+         chain (and this file). To show a deliberate edit, keep the head hash below somewhere \
+         else, and compare it with what `nixxa --verify` prints.\n\n",
     );
-    out.push_str(&format!("The chain: `{}`\n", hash(jsonl.lines().last().unwrap_or_default())));
+    out.push_str(&format!("The chain's head: `{}`\n", head(jsonl)));
     out
 }
 
@@ -702,6 +746,23 @@ mod tests {
         let read = std::fs::read_to_string(&written.jsonl).unwrap();
         assert_eq!(verify(&read), Ok(written.records));
         assert!(written.markdown.exists() && written.html.exists());
+        // The head is the seal's hash, in the Markdown too, and what verifying the file gives.
+        assert_eq!(written.head, head(&read));
+        assert_eq!(verify_file(&written.jsonl), Ok((written.records, written.head.clone())));
+        assert!(std::fs::read_to_string(&written.markdown).unwrap().contains(&written.head));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700, "the export directory is the owner's only, as the store is");
+            for path in [&written.jsonl, &written.markdown, &written.html] {
+                assert_eq!(mode(path), 0o600, "{}", path.display());
+            }
+            // A file already there with wider permissions is narrowed when written again.
+            std::fs::set_permissions(&written.html, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write(&dir, &session(), Timestamp(11)).expect("written again");
+            assert_eq!(mode(&written.html), 0o600);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

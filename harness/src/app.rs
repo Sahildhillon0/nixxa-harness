@@ -592,14 +592,20 @@ impl App {
     }
 
     /// `m`: Ask → Plan → Auto → LOCKED → Ask (Stage 14). Unlike shift-tab, it enters and
-    /// leaves LOCKED; it is the mode key when the input isn't where the keys go.
-    pub(crate) fn cycle_mode(&mut self) -> Vec<Effect> {
+    /// leaves LOCKED; it is the mode key when the input isn't where the keys go. In This
+    /// directory, Auto takes a second press within [`CONFIRM_AUTO_WINDOW`], as with shift-tab.
+    pub(crate) fn cycle_mode(&mut self, now: Instant) -> Vec<Effect> {
         let next = match self.mode {
             ApprovalMode::Ask => ApprovalMode::Plan,
             ApprovalMode::Plan => ApprovalMode::Auto,
             ApprovalMode::Auto => ApprovalMode::Locked,
             ApprovalMode::Locked => ApprovalMode::Ask,
         };
+        if next == ApprovalMode::Auto && self.here && !self.confirming_auto(now) {
+            self.confirm_auto_until = Some(now + CONFIRM_AUTO_WINDOW);
+            self.notice = Some("Auto in your real files, without isolation? Press m again to confirm.".into());
+            return Vec::new();
+        }
         self.enter_mode(next);
         vec![Effect::Send(nixxa_controller::Command::Mode(next))]
     }
@@ -625,6 +631,12 @@ impl App {
             }
             ApprovalMode::Locked => {
                 self.notice = Some("LOCKED mode: the agent may only talk and read. m changes mode.".into());
+                // A prompt still open was asked before LOCKED: it is refused now, not left to a y.
+                while let Some(prompt) = self.approvals.pop_front() {
+                    prompt.answer(Verdict::Deny(
+                        "LOCKED mode: only talking and reading are allowed; press m to change mode".into(),
+                    ));
+                }
             }
         }
     }
@@ -1266,7 +1278,10 @@ impl App {
             return self.ctrl_c();
         }
         self.last_ctrl_c = None;
-        if key.code != KeyCode::BackTab {
+        // Another key in between cancels a pending Auto confirmation; the mode keys don't.
+        let mode_key = key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Char('m') && key.modifiers.is_empty() && self.focus != Focus::Input);
+        if !mode_key {
             self.confirm_auto_until = None;
         }
         if let Some(picker) = self.place.as_mut() {
@@ -1346,7 +1361,7 @@ impl App {
         // `m` cycles the mode, LOCKED included (Stage 14), unless the input is where the key
         // would be typed.
         if key.code == KeyCode::Char('m') && key.modifiers.is_empty() && self.focus != Focus::Input {
-            return self.cycle_mode();
+            return self.cycle_mode(Instant::now());
         }
         if self.approval().is_some() {
             if key.code == KeyCode::BackTab {
@@ -3109,6 +3124,59 @@ pub(crate) mod tests {
         app.focus = Focus::Input;
         app.handle_key(key(KeyCode::Char('m')));
         assert_eq!(app.input, "m");
+    }
+
+    #[test]
+    fn m_into_auto_in_this_directory_needs_a_second_press_in_time() {
+        let mut app = App::new(true);
+        app.here = true;
+        app.mode = ApprovalMode::Plan;
+        app.focus = Focus::Activity;
+        assert!(app.handle_key(key(KeyCode::Char('m'))).is_empty(), "the first press only asks");
+        assert_eq!(app.mode, ApprovalMode::Plan);
+        assert!(!app.auto.is_on());
+        assert!(app.notice.as_deref().unwrap().contains("confirm"));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('m'))),
+            vec![Effect::Send(nixxa_controller::Command::Mode(ApprovalMode::Auto))],
+            "confirmed"
+        );
+        assert!(app.auto.is_on());
+
+        // Too late, or another key in between: it asks again.
+        let now = Instant::now();
+        app.mode = ApprovalMode::Plan;
+        app.cycle_mode(now);
+        app.cycle_mode(now + CONFIRM_AUTO_WINDOW + Duration::from_millis(1));
+        assert_eq!(app.mode, ApprovalMode::Plan, "too late");
+        app.confirm_auto_until = None;
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.mode, ApprovalMode::Plan, "the confirmation was cancelled by the other key");
+    }
+
+    #[tokio::test]
+    async fn entering_locked_refuses_a_prompt_still_open() {
+        use crate::ports::{TuiApprovals, UiEvent};
+        use nixxa_contracts::ApprovalPort;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(true);
+        let approvals = std::sync::Arc::new(TuiApprovals::new(tx, app.auto.clone()));
+        app.apply(Event::ActionProposed { turn: turn(), request: request("a1") });
+        let asking = {
+            let approvals = approvals.clone();
+            tokio::spawn(async move { approvals.ask(&request("a1"), "why", nixxa_contracts::Asking::Always).await })
+        };
+        let Some(UiEvent::Approval(prompt)) = rx.recv().await else { panic!("expected a prompt") };
+        app.ask(prompt);
+        app.mode = ApprovalMode::Auto;
+        app.focus = Focus::Conversation;
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.mode, ApprovalMode::Locked);
+        assert!(matches!(asking.await.unwrap(), Verdict::Deny(reason) if reason.contains("LOCKED")));
+        assert!(app.approval().is_none(), "no prompt is left to a y");
     }
 
     #[test]
