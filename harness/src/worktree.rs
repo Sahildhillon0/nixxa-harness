@@ -65,6 +65,8 @@ impl Worktrees {
                 branch = Some(name.to_string());
             } else if line.is_empty() {
                 if let (Some(path), Some(branch)) = (path.take(), branch.take()) {
+                    // Resolved like `dir`, whatever form git printed it in.
+                    let path = real(&path);
                     if path.starts_with(&self.dir) {
                         found.push(Worktree { branch, path });
                     }
@@ -291,6 +293,8 @@ mod tests {
                 &["init", "-q"][..],
                 &["config", "user.name", "Nixxa Test"][..],
                 &["config", "user.email", "nixxa@example.invalid"][..],
+                // Files as written, whatever the machine's git does with line endings.
+                &["config", "core.autocrlf", "false"][..],
             ] {
                 git(repo.path(), args).unwrap();
             }
@@ -314,7 +318,8 @@ mod tests {
     }
 
     fn trees(repo: &Repo) -> Worktrees {
-        Worktrees { repo: repo.path().to_path_buf(), dir: repo.path().with_extension("worktrees") }
+        // Resolved, as `discover` does: a temporary directory can be a short or linked path.
+        Worktrees { repo: repo.path().to_path_buf(), dir: real(&repo.path().with_extension("worktrees")) }
     }
 
     fn git_available() -> bool {
