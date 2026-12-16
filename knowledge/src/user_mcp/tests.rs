@@ -205,6 +205,8 @@ async fn a_key_never_goes_over_plain_http_to_another_machine() {
 /// the service is given (program, credentials) is recorded for the test to see.
 struct StubSandbox {
     seen: Arc<Mutex<Vec<(String, String)>>>,
+    /// Whether the stand-in server dies on `tools/call` (sending `Closed`) instead of answering.
+    crash_on_call: bool,
 }
 
 struct StubService {
@@ -282,6 +284,7 @@ impl Sandbox for StubSandbox {
         let (input_tx, mut input) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ServiceEvent>();
         let program_events = events_tx.clone();
+        let crash_on_call = self.crash_on_call;
         tokio::spawn(async move {
             let mut buffered = String::new();
             while let Some(chunk) = input.recv().await {
@@ -291,6 +294,12 @@ impl Sandbox for StubSandbox {
                     let Ok(message) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
                     let Some(id) = message.get("id").cloned() else { continue };
                     let method = message.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
+                    if crash_on_call && method == "tools/call" {
+                        let _ = program_events.send(ServiceEvent::Closed {
+                            reason: "the service exited with code 1 (boom: out of memory)".into(),
+                        });
+                        return;
+                    }
                     let result = match method {
                         "initialize" => serde_json::json!({
                             "protocolVersion": "2025-06-18", "capabilities": {},
@@ -325,7 +334,7 @@ impl Sandbox for StubSandbox {
 #[tokio::test]
 async fn a_sandboxed_server_is_started_in_the_sandbox_with_its_credentials() {
     let started = Arc::new(Mutex::new(Vec::new()));
-    let sandbox: Arc<dyn Sandbox> = Arc::new(StubSandbox { seen: Arc::clone(&started) });
+    let sandbox: Arc<dyn Sandbox> = Arc::new(StubSandbox { seen: Arc::clone(&started), crash_on_call: false });
     let config = ServerConfig {
         name: "boxed".into(),
         transport: Transport::Sandbox {
@@ -351,6 +360,29 @@ async fn a_sandboxed_server_is_started_in_the_sandbox_with_its_credentials() {
         [("stand-in".to_string(), "TOKEN=sekret-1234".to_string())],
         "the sandbox got the program and its credential, and nothing else"
     );
+}
+
+#[tokio::test]
+async fn a_server_that_dies_mid_request_fails_the_call_at_once_with_its_reason() {
+    let sandbox: Arc<dyn Sandbox> =
+        Arc::new(StubSandbox { seen: Arc::new(Mutex::new(Vec::new())), crash_on_call: true });
+    let config = ServerConfig {
+        name: "crashy".into(),
+        transport: Transport::Sandbox { sandbox, command: "stand-in".into(), args: vec![], env: vec![] },
+        read_only: false,
+    };
+    let mcp = UserMcp::new(vec![config], PathBuf::from("/nowhere"));
+    assert_eq!(mcp.tools().await.len(), 1, "the handshake and tool list worked");
+    let started = std::time::Instant::now();
+    let err = mcp
+        .call(ActionId::new("a"), &SourceId::new("crashy"), "echo", serde_json::json!({ "text": "hi" }))
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "a dead server must fail the call at once, not after the request timeout"
+    );
+    assert!(err.to_string().contains("boom"), "the reason carries the server's last words: {err}");
 }
 
 #[test]

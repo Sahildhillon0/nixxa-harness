@@ -356,6 +356,10 @@ fn over_service(open: OpenService) -> Stdio {
                 }
             }
         }
+        // Ends the reader's stream (the split halves share the stream, so dropping this one
+        // isn't enough): a request in flight fails at once with the closed reason, instead of
+        // waiting for its timeout.
+        let _ = service_write.shutdown().await;
     });
     tokio::spawn(async move {
         let mut buf = [0u8; 8192];
