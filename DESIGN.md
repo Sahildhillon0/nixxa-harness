@@ -464,6 +464,10 @@ New decisions get the next ID. A reversed decision is struck through, not delete
 
 ## 6. Open questions
 
+- **Budgets (Stage 14), decided ahead by the user (2026-12-16): no default budgets.** Only what
+  is configured (`AGENTS.md`'s `[budgets]` or `policy.toml`) limits a run; the controller's
+  built-in step cap (`DEFAULT_MAX_STEPS`, 8 a turn) stays the loop's guard until Stage 14
+  reworks it, since removing it now would let a turn run unbounded.
 - Which LLM provider ships first in Stage 3? (Leaning Anthropic via API key.)
 - ~~Which providers, if any, permit third-party subscription sign-in at the time Stage 9 starts?~~
   Resolved by D-091 to D-097: none that Nixxa can build now (OpenAI's needs an approved client).
