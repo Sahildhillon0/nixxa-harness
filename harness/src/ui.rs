@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::app::{Activity, ActivityState, App, Focus, Happening, Speaker};
+use crate::app::{Activity, ActivityState, App, Completing, Focus, Happening, Speaker};
 use crate::network::{self, Mode};
 use crate::policy_view::Tone;
 use crate::safe;
@@ -27,6 +27,8 @@ use nixxa_sandbox::network::PRESETS;
 const WIDE: u16 = 100;
 /// Width of the speaker label column in the conversation.
 const LABEL: usize = 6;
+/// The column the suggestion popup keeps for a command or file name.
+const NAME_COLUMN: usize = 24;
 
 /// Colour with meaning, or no colour at all (`NO_COLOR`).
 #[derive(Clone, Copy)]
@@ -100,6 +102,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     draw_input(frame, app, theme, input);
+    draw_hints(frame, app, theme, body);
     frame.render_widget(Paragraph::new(hint_line(app, theme, hints.width)), hints);
     // An approval prompt never covers the terminal the user is in: over the conversation when
     // there is one beside it, else only in the hint bar.
@@ -590,10 +593,11 @@ fn secret_lines(secrets: &[Found], send_anyway: &[String]) -> Vec<String> {
     lines
 }
 
-fn draw_input(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
+fn draw_input(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     let block = pane("Message", app.focus == Focus::Input, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let ghost = app.ghost();
     let warnings = secret_lines(&app.input_secrets(), &app.send_anyway);
     let room = usize::from(inner.height).saturating_sub(warnings.len());
     let rows: Vec<&str> = app.input.split('\n').collect();
@@ -604,6 +608,12 @@ fn draw_input(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
         .skip(visible)
         .map(|(i, row)| Line::raw(format!("{}{}", if i == 0 { "> " } else { "  " }, safe::line(row))))
         .collect();
+    // The rest of the chosen suggestion, after the cursor, as grey text.
+    if let Some(ghost) = ghost {
+        if let Some(last) = lines.last_mut() {
+            last.spans.push(Span::styled(ghost, theme.dim()));
+        }
+    }
     lines.extend(warnings.into_iter().map(|warning| Line::styled(warning, theme.pending())));
     frame.render_widget(Paragraph::new(lines), inner);
     if app.focus == Focus::Input && inner.area() > 0 {
@@ -613,6 +623,47 @@ fn draw_input(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
         let y = inner.y.saturating_add(u16::try_from((rows.len() - visible).saturating_sub(1)).unwrap_or(0));
         frame.set_cursor_position((x, y));
     }
+}
+
+/// The suggestion popup above the input: the commands or files matching the token being typed,
+/// the chosen one highlighted. It covers the bottom of `area` (the conversation).
+fn draw_hints(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
+    let Some(completion) = app.popup() else { return };
+    let rows = u16::try_from(completion.hints.len().min(8)).unwrap_or(8);
+    let height = rows + 2;
+    if area.height < height {
+        return;
+    }
+    let popup = Rect { x: area.x, y: area.bottom() - height, width: area.width.min(80), height };
+    let selected = app.selected_hint().min(completion.hints.len().saturating_sub(1));
+    let room = usize::from(popup.width).saturating_sub(2 + 1 + NAME_COLUMN);
+    let lines: Vec<Line> = completion
+        .hints
+        .iter()
+        .take(8)
+        .enumerate()
+        .map(|(i, hint)| {
+            let style = if i == selected { theme.accent().add_modifier(Modifier::BOLD) } else { Style::new() };
+            Line::from(vec![
+                Span::styled(format!(" {:<NAME_COLUMN$}", cut(&hint.text, NAME_COLUMN)), style),
+                Span::styled(cut(&hint.description, room), theme.dim()),
+            ])
+        })
+        .collect();
+    let title = match completion.kind {
+        Completing::Slash => "Commands",
+        Completing::Mention => "Files",
+    };
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(pane(title, true, theme)), popup);
+}
+
+/// `text` cut to `cap` characters.
+fn cut(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+    text.chars().take(cap).collect()
 }
 
 fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
@@ -716,6 +767,11 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
     } else if app.focus == Focus::Terminal {
         "i type · ↑/↓ pgup/pgdn scroll · s share with the agent · ctrl-t details · tab focus · ctrl+] twice sends ctrl+]"
             .to_string()
+    } else if let Some(completion) = app.popup() {
+        match completion.kind {
+            Completing::Slash => "↑/↓ choose · tab complete · enter run · esc close".to_string(),
+            Completing::Mention => "↑/↓ choose · tab or enter insert · esc close".to_string(),
+        }
     } else {
         let key = if app.setup_available { " · ctrl-a accounts" } else { "" };
         format!(
@@ -1982,6 +2038,34 @@ pub(crate) mod tests {
         assert!(shown.contains("alt+1… send one as it is"), "the hint: {shown}");
         app.send_anyway = app.input_secrets().into_iter().map(|f| f.placeholder).collect();
         assert!(screen(&mut app, 140, 20).contains("⚠ a aws-access-key goes as it is (you chose; alt+1 undoes)"));
+    }
+
+    #[test]
+    fn the_command_popup_and_the_ghost_text_are_drawn() {
+        let mut app = started();
+        for c in "/pl".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let shown = screen(&mut app, 120, 24);
+        assert!(shown.contains("Commands"), "{shown}");
+        assert!(shown.contains("/plan") && shown.contains("Only read"), "the list: {shown}");
+        assert!(shown.contains("> /plan"), "the ghost completes it in the input: {shown}");
+    }
+
+    #[test]
+    fn the_file_popup_lists_matching_files() {
+        let dir = std::env::temp_dir().join(format!("nixxa-ui-mentions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("main.rs"), "").unwrap();
+        let mut app = started();
+        app.mentions_from(Some(dir.clone()));
+        for c in "see @src/ma".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let shown = screen(&mut app, 120, 24);
+        assert!(shown.contains("Files") && shown.contains("@src/main.rs"), "{shown}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
