@@ -62,6 +62,12 @@ pub(crate) enum UiEvent {
     /// The sandbox applied an accepted policy's protected paths (restarting to mount them), or
     /// why not.
     Protected { result: Result<nixxa_contracts::Protection, String>, restarted: bool },
+    /// The worktrees of this repository, or why they can't be listed (Stage 13).
+    WorktreesListed(Result<Vec<crate::worktree_view::WorktreeRow>, String>),
+    /// A worktree's whole diff, or why it can't be read.
+    WorktreeDiff { path: std::path::PathBuf, result: Result<String, String> },
+    /// A worktree was merged or removed, or why it wasn't.
+    WorktreeChanged(Result<String, String>),
 }
 
 /// Which session the UI shows. Each controller's sink is tied to the generation it was made in;

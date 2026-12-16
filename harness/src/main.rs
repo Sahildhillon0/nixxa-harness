@@ -27,6 +27,7 @@ mod ports;
 mod profile_view;
 mod providers;
 mod safe;
+mod serve;
 mod sessions;
 mod settings;
 mod setup;
@@ -34,8 +35,11 @@ mod terminal;
 mod tui;
 mod ui;
 mod undo;
+mod wire;
 mod wiring;
 mod workplace;
+mod worktree;
+mod worktree_view;
 
 use std::process::ExitCode;
 

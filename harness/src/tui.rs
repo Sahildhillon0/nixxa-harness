@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event as TermEvent, EventStream,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event as TermEvent,
+    EventStream, KeyCode, KeyEvent, KeyModifiers,
 };
 use futures::StreamExt;
 use nixxa_contracts::Credentials;
@@ -66,6 +67,212 @@ struct TermLink {
     number: u64,
     ops: mpsc::UnboundedSender<TermOp>,
     task: JoinHandle<()>,
+}
+
+/// A tab's stable id: messages from its session find it after tabs move.
+type TabId = u64;
+
+/// One tab: everything a session has of its own, as if it were the only one. Each has its own
+/// [`App`] (so its own overlays, mode and input), its own workplace (so its own sandbox), its own
+/// terminal, and its own way into the controller.
+struct Tab {
+    id: TabId,
+    app: App,
+    /// The directory this tab works in: the launch directory, or a worktree of it (Stage 13).
+    workspace: WorkspaceInfo,
+    /// The running session, if one has started.
+    session: Option<Session>,
+    /// Where this tab works: its own sandbox, once the place is chosen.
+    workplace: Option<Workplace>,
+    /// A brain and account ready to go, waiting for the place answer.
+    waiting: Option<(Arc<dyn Brain>, AccountRef)>,
+    /// `--continue`: the first session of this tab to start is the latest one here.
+    continue_latest: bool,
+    /// The user's terminal (`ctrl+t`) of this tab.
+    shell: Option<TermLink>,
+    /// The last terminal number given in this tab.
+    opened: u64,
+    /// The controller's way into this tab's UI, and its Auto switch.
+    link: UiLink,
+    /// This tab's end of the terminal messages' channel (a forwarder tags them with the tab).
+    term_tx: mpsc::Sender<TermMsg>,
+}
+
+/// The open tabs; the active one is drawn and takes the keys.
+struct Tabs {
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: TabId,
+}
+
+impl Tabs {
+    fn new(first: Tab) -> Self {
+        Self { tabs: vec![first], active: 0, next_id: 2 }
+    }
+
+    fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    fn active(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    fn active_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    fn active_id(&self) -> TabId {
+        self.tabs[self.active].id
+    }
+
+    /// The tab with this id, if it is still open.
+    fn find(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
+        self.tabs.iter_mut()
+    }
+
+    /// A new tab, made active; returns its id.
+    fn add(&mut self, tab: Tab) -> TabId {
+        let id = tab.id;
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        id
+    }
+
+    fn new_id(&mut self) -> TabId {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Closes the active tab; its neighbour becomes active. The last tab is never closed here
+    /// (the loop quits instead).
+    fn close_active(&mut self) -> Option<Tab> {
+        if self.tabs.len() <= 1 {
+            return None;
+        }
+        let removed = self.tabs.remove(self.active);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        Some(removed)
+    }
+
+    /// Shows tab `number` (from 1), if there is one.
+    fn switch(&mut self, number: usize) {
+        if number < self.tabs.len() {
+            self.active = number;
+        }
+    }
+
+    fn next(&mut self) {
+        self.active = (self.active + 1) % self.tabs.len();
+    }
+
+    fn previous(&mut self) {
+        self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+    }
+
+    /// Ends a closed tab's session and terminal (its session is written back).
+    fn finish(closed: Tab) {
+        if let Some(link) = closed.shell {
+            link.task.abort();
+        }
+        if let Some(session) = closed.session {
+            end_session(session, write_back_entry(&closed.app, &closed.workspace));
+        }
+    }
+}
+
+/// A key that belongs to the tabs, not the active one's app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabKey {
+    /// Show tab `n` (from 0).
+    Switch(usize),
+    Next,
+    Previous,
+    New,
+    Close,
+}
+
+/// The tabs' keys: `ctrl+1`…`ctrl+9` switch, `ctrl+pgup/pgdn` move, `ctrl+g` opens a tab and
+/// `ctrl+w` closes one. Not while typing in the terminal, where every key is the shell's.
+fn tab_key(key: KeyEvent) -> Option<TabKey> {
+    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(c @ '1'..='9') => c.to_digit(10).map(|n| TabKey::Switch(n as usize - 1)),
+        KeyCode::PageUp => Some(TabKey::Previous),
+        KeyCode::PageDown => Some(TabKey::Next),
+        KeyCode::Char('g') => Some(TabKey::New),
+        KeyCode::Char('w') => Some(TabKey::Close),
+        _ => None,
+    }
+}
+
+/// A tab's title for the tab bar: its first request, else its session, else "new".
+fn tab_title(tab: &Tab) -> String {
+    tab.app.tab_title()
+}
+
+/// A new tab, with its own app state, channels and terminal. Its messages go to `ui` and
+/// `term` tagged with its id, through a forwarder each, so the loop hears every tab.
+#[allow(clippy::too_many_arguments)]
+fn new_tab(
+    id: TabId,
+    color: bool,
+    workspace: &WorkspaceInfo,
+    commands: &crate::commands::Commands,
+    blocked: &[(Place, String)],
+    notify: crate::notify::Channels,
+    ui: &mpsc::UnboundedSender<(TabId, UiEvent)>,
+    term: &mpsc::Sender<(TabId, TermMsg)>,
+) -> Tab {
+    let mut app = App::new(color);
+    app.directory = workspace.root.display().to_string();
+    app.root = workspace.root.clone();
+    app.commands = commands.clone();
+    app.notifications.channels = notify;
+    app.ask_place(blocked.to_vec());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let merged = ui.clone();
+    tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if merged.send((id, event)).is_err() {
+                break;
+            }
+        }
+    });
+    let (term_tx, mut term_rx) = mpsc::channel(TERMINAL_BACKLOG);
+    let merged = term.clone();
+    tokio::spawn(async move {
+        // Awaited, not dropped: a slow UI must make the shell wait (the sandbox's window),
+        // not pile output up in memory.
+        while let Some(message) = term_rx.recv().await {
+            if merged.send((id, message)).await.is_err() {
+                break;
+            }
+        }
+    });
+    let link = UiLink::new(tx, app.auto.clone());
+    Tab {
+        id,
+        app,
+        workspace: workspace.clone(),
+        session: None,
+        workplace: None,
+        waiting: None,
+        continue_latest: false,
+        shell: None,
+        opened: 0,
+        link,
+        term_tx,
+    }
 }
 
 /// What starting a session needs that doesn't change in the loop.
@@ -611,7 +818,7 @@ fn place_note(workplace: &Workplace, workspace: &WorkspaceInfo) -> String {
         Place::Here => format!(
             "Working in {root}, without isolation: the agent can read, edit and run commands on your real files there. {modes}"
         ),
-        Place::SandboxHere => format!(
+        Place::SandboxHere | Place::Worktree => format!(
             "Working on {root} inside the sandbox: changes to it are real, but nothing else on this machine is reachable. {modes}"
         ),
         Place::SandboxCopy => {
@@ -648,43 +855,157 @@ async fn prepare(place: Place, workspace: WorkspaceInfo) -> Result<(Workplace, w
     Ok((chosen, read))
 }
 
-/// Runs the TUI until the user quits.
+/// Runs the TUI: attached to the background service when one is running (or asked for), else
+/// as the terminal in this process, exactly as before the service existed (Stage 13, D-151).
 pub(crate) async fn run(settings: Settings) -> io::Result<()> {
+    if settings.serve {
+        return crate::serve::run_service(settings).await;
+    }
+    if settings.stop {
+        return crate::serve::stop().await;
+    }
+    if settings.attach || crate::serve::is_running().await {
+        return crate::serve::attach(&settings).await;
+    }
+    run_engine(settings, Frontend::local()).await
+}
+
+/// The run loop's two ends: this process's terminal, or the background service's virtual
+/// screen with an attached client's input (Stage 13, D-151).
+pub(crate) struct Frontend {
+    display: Display,
+    input: Input,
+    /// Set in the service: the way to leave an attached client while the engine goes on.
+    service: Option<Arc<crate::serve::ServiceState>>,
+}
+
+enum Display {
+    Local(ratatui::Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>),
+    // Made only by the Unix service until Stage 16.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Service(ratatui::Terminal<crate::serve::ServiceScreen>),
+}
+
+enum Input {
+    Local(EventStream),
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Service {
+        events: mpsc::UnboundedReceiver<TermEvent>,
+        stop: mpsc::UnboundedReceiver<()>,
+    },
+}
+
+impl Frontend {
+    /// The terminal in this process: the TUI as it was before the service existed.
+    fn local() -> Self {
+        // `init` enters raw mode and the alternate screen and restores them on panic.
+        let terminal = ratatui::init();
+        // Focus reporting tells whether the user is looking (D-069); terminals without it never
+        // say they lost focus, and then only the idle time counts.
+        let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
+        Self { display: Display::Local(terminal), input: Input::Local(EventStream::new()), service: None }
+    }
+
+    /// The service's engine: a virtual screen sent to the client, and the client's input.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn service(side: crate::serve::Side) -> io::Result<Self> {
+        Ok(Self {
+            display: Display::Service(ratatui::Terminal::new(side.screen)?),
+            input: Input::Service { events: side.events, stop: side.stop },
+            service: Some(side.state),
+        })
+    }
+
+    fn draw(&mut self, app: &mut App, titles: &[String], active: usize) -> io::Result<()> {
+        match &mut self.display {
+            Display::Local(terminal) => draw_on(terminal, app, titles, active),
+            Display::Service(terminal) => draw_on(terminal, app, titles, active),
+        }
+    }
+
+    /// The attached client's terminal changed size: the service's screen follows it.
+    fn resize(&mut self, columns: u16, rows: u16) {
+        if let Some(service) = &self.service {
+            service.resize(columns, rows);
+        }
+    }
+
+    /// Whether this engine has a client that can be detached.
+    fn can_detach(&self) -> bool {
+        self.service.is_some()
+    }
+
+    /// Leaves the attached client, keeping the service and its sessions. Whether there was one.
+    fn detach(&self) -> bool {
+        match &self.service {
+            Some(service) => {
+                service.detach();
+                true
+            }
+            None => false,
+        }
+    }
+
+    async fn next_event(&mut self) -> Option<io::Result<TermEvent>> {
+        match &mut self.input {
+            Input::Local(stream) => stream.next().await,
+            // The events' sender is held by the service itself: this waits, never ends, until
+            // a stop request ends the engine.
+            Input::Service { events, stop } => tokio::select! {
+                event = events.recv() => event.map(Ok),
+                _ = stop.recv() => None,
+            },
+        }
+    }
+
+    fn restore(&mut self) {
+        if matches!(self.display, Display::Local(_)) {
+            let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
+            ratatui::restore();
+        }
+    }
+}
+
+fn draw_on<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+    app: &mut App,
+    titles: &[String],
+    active: usize,
+) -> io::Result<()> {
+    terminal.draw(|frame| ui::draw_with_tabs(frame, app, titles, active)).map(|_| ())
+}
+
+/// Runs the engine until it quits (or, in the service, until it is stopped).
+pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io::Result<()> {
     let workspace = wiring::workspace(&std::env::current_dir()?);
     let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let (config, config_problems) = crate::config::read(crate::paths::config_file().as_deref());
-    let mut app = App::new(color);
-    for problem in &config_problems {
-        app.note(format!("Config: {problem}"));
-    }
     let project_commands = workspace.root.join(".nixxa").join("commands");
-    app.commands = crate::commands::Commands::read(crate::paths::commands_dir().as_deref(), Some(&project_commands));
-    app.notifications.channels = settings.notify;
-    // Asked on every launch; no session starts until it is answered.
-    app.directory = workspace.root.display().to_string();
-    app.root = workspace.root.clone();
+    let commands = crate::commands::Commands::read(crate::paths::commands_dir().as_deref(), Some(&project_commands));
     workplace::remove_old_scratch();
     workplace::remove_old_checkpoints();
+    // Asked on every launch; no session starts until it is answered.
     let mut blocked = workplace::blocked(&workspace.root, settings.fake);
-    app.ask_place(blocked.clone());
-    let mut workplace: Option<Workplace> = None;
-    // A brain and account ready to go, waiting for the answer.
-    let mut waiting: Option<(Arc<dyn Brain>, AccountRef)> = None;
+    // The worktrees agents work in, kept under the data directory (Stage 13, D-150).
+    let worktrees = crate::worktree::Worktrees::discover(&workspace.root);
+    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(TabId, UiEvent)>();
+    let (term_tx, mut term_rx) = mpsc::channel::<(TabId, TermMsg)>(TERMINAL_BACKLOG);
+    let mut tabs = Tabs::new(new_tab(1, color, &workspace, &commands, &blocked, settings.notify, &ui_tx, &term_tx));
+    for problem in &config_problems {
+        tabs.active_mut().app.note(format!("Config: {problem}"));
+    }
+    tabs.active_mut().continue_latest = settings.resume_latest;
     let log_filter = std::env::var("NIXXA_LOG").ok();
     match logging::init(paths::log_dir(), log_filter.as_deref()) {
         Ok(dir) => tracing::info!(version = env!("CARGO_PKG_VERSION"), logs = %dir.display(), "nixxa starting"),
-        Err(why) => app.note(format!("logging is off: {why}")),
+        Err(why) => tabs.active_mut().app.note(format!("logging is off: {why}")),
     }
 
     let (store, history_off) = wiring::store(settings.fake, paths::db_path()).await;
     if let Some(note) = history_off {
-        app.note(note);
+        tabs.active_mut().app.note(note);
     }
-    let mut continue_latest = settings.resume_latest;
 
-    let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
-    let link = UiLink::new(ui_tx.clone(), app.auto.clone());
-    let mut session: Option<Session> = None;
     let mut models: Option<Arc<Models>> = None;
     // The running OpenRouter sign-in, and the key it produced until a model is chosen.
     let mut sign_in: Option<JoinHandle<()>> = None;
@@ -693,35 +1014,42 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
     let mut anthropic_sign_in: Option<anthropic::Pending> = None;
     if settings.fake {
         tracing::info!(brain = "scripted", "using the fake brain");
-        waiting = Some(wiring::scripted());
+        tabs.active_mut().waiting = Some(wiring::scripted());
     } else {
         match Models::new(&settings) {
             Ok(found) => {
                 let found = Arc::new(found);
-                app.setup_available = true;
+                tabs.active_mut().app.setup_available = true;
                 match found.storage().await {
                     // Accounts kept in the encrypted file on a day without a keychain are never
                     // dropped silently when it works again: the user moves them in or keeps the file.
                     StorageStatus::Ready => match paths::accounts_file().filter(|file| file.exists()) {
-                        Some(file) => app.setup = Some(Setup::vault_found(&file.display().to_string())),
-                        None => waiting = choose_start(&found, &mut app).await,
+                        Some(file) => {
+                            tabs.active_mut().app.setup = Some(Setup::vault_found(&file.display().to_string()));
+                        }
+                        None => {
+                            let started = choose_start(&found, &mut tabs.active_mut().app).await;
+                            tabs.active_mut().waiting = started;
+                        }
                     },
                     StorageStatus::Locked(problem) => {
                         tracing::warn!("the OS keychain refused access");
-                        app.note(format!(
+                        tabs.active_mut().app.note(format!(
                             "The OS keychain is locked or refused access: {problem}. Unlock your keyring (or allow \
                              Nixxa to use it) and start again; until then your accounts can't be read or saved."
                         ));
-                        waiting = choose_start(&found, &mut app).await;
+                        let started = choose_start(&found, &mut tabs.active_mut().app).await;
+                        tabs.active_mut().waiting = started;
                     }
                     StorageStatus::Unreadable(problem) => {
                         tracing::warn!("the account registry is unreadable");
                         let fallback =
                             if settings.env_keys.is_empty() { "" } else { " Keys from the environment still work." };
-                        app.note(format!(
+                        tabs.active_mut().app.note(format!(
                             "The stored accounts can't be read: {problem}. Accounts can't be saved.{fallback}"
                         ));
-                        waiting = choose_start(&found, &mut app).await;
+                        let started = choose_start(&found, &mut tabs.active_mut().app).await;
+                        tabs.active_mut().waiting = started;
                     }
                     // No keychain: offer the encrypted file, or ask for its passphrase (D-090);
                     // the session starts once it is open, or the user goes on without it.
@@ -729,116 +1057,187 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         tracing::warn!("the OS keychain is unavailable");
                         match paths::accounts_file() {
                             Some(file) => {
-                                app.setup = Some(Setup::vault(&problem, &file.display().to_string(), file.exists()))
+                                tabs.active_mut().app.setup =
+                                    Some(Setup::vault(&problem, &file.display().to_string(), file.exists()));
                             }
                             None => {
-                                app.note(format!("The OS keychain can't be used: {problem}. Accounts can't be saved."));
-                                waiting = choose_start(&found, &mut app).await;
+                                tabs.active_mut().app.note(format!(
+                                    "The OS keychain can't be used: {problem}. Accounts can't be saved."
+                                ));
+                                let started = choose_start(&found, &mut tabs.active_mut().app).await;
+                                tabs.active_mut().waiting = started;
                             }
                         }
                     }
                 }
                 models = Some(found);
             }
-            Err(err) => app.note(err),
+            Err(err) => tabs.active_mut().app.note(err),
         }
     }
 
-    // The user's terminal (`ctrl+t`), and its messages.
-    let (term_tx, mut term_rx) = mpsc::channel::<TermMsg>(TERMINAL_BACKLOG);
-    let mut shell: Option<TermLink> = None;
-    let mut opened = 0u64;
-
-    // `init` enters raw mode and the alternate screen and restores them on panic.
-    let mut terminal = ratatui::init();
-    // Focus reporting tells whether the user is looking (D-069); terminals without it never say
-    // they lost focus, and then only the idle time counts.
-    let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
     let mut notifier = crate::notify::SystemNotifier;
-    let mut keys = EventStream::new();
     let result = loop {
-        if let Err(err) = terminal.draw(|frame| ui::draw(frame, &mut app)) {
+        let titles: Vec<String> = tabs.tabs.iter().map(tab_title).collect();
+        let active = tabs.active;
+        if let Err(err) = frontend.draw(&mut tabs.active_mut().app, &titles, active) {
             break Err(err);
         }
         // The terminal pane's size follows the layout; its shell is told of every change.
-        if let (Some(size), Some(link)) = (app.terminal.take_resize(), &shell) {
+        let resize = tabs.active_mut().app.terminal.take_resize();
+        if let (Some(size), Some(link)) = (resize, tabs.active().shell.as_ref()) {
             let _ = link.ops.send(TermOp::Resize(size));
         }
-        let effects = tokio::select! {
-            input = keys.next() => match input {
-                Some(Ok(TermEvent::Key(key))) => app.handle_key(key),
-                Some(Ok(TermEvent::Paste(text))) => app.paste(&text),
+        let effects: Vec<(TabId, Effect)> = tokio::select! {
+            input = frontend.next_event() => match input {
+                Some(Ok(TermEvent::Key(key))) => {
+                    // In the terminal, every key is the shell's (ctrl+c and ctrl+t too).
+                    let typing = tabs.active().app.typing_in_terminal();
+                    // ctrl-q leaves the attached client; the service and its sessions go on (D-151).
+                    let detaching = !typing && frontend.can_detach() && crate::serve::is_detach_key(key);
+                    match (detaching, tab_key(key).filter(|_| !typing)) {
+                        (true, _) => {
+                            frontend.detach();
+                            Vec::new()
+                        }
+                        (false, Some(TabKey::Switch(number))) => {
+                            tabs.switch(number);
+                            Vec::new()
+                        }
+                        (false, Some(TabKey::Next)) => {
+                            tabs.next();
+                            Vec::new()
+                        }
+                        (false, Some(TabKey::Previous)) => {
+                            tabs.previous();
+                            Vec::new()
+                        }
+                        (false, Some(TabKey::New)) => {
+                            let id = tabs.new_id();
+                            tabs.add(new_tab(id, color, &workspace, &commands, &blocked, settings.notify, &ui_tx, &term_tx));
+                            if settings.fake {
+                                tabs.active_mut().waiting = Some(wiring::scripted());
+                            } else if let Some(found) = &models {
+                                let started = choose_start(found, &mut tabs.active_mut().app).await;
+                                tabs.active_mut().waiting = started;
+                            }
+                            Vec::new()
+                        }
+                        (false, Some(TabKey::Close)) => {
+                            if !tabs.active_mut().app.may_close_tab(std::time::Instant::now()) {
+                                Vec::new()
+                            } else if tabs.len() == 1 {
+                                // The last tab: closing it quits.
+                                vec![(tabs.active_id(), Effect::Quit)]
+                            } else {
+                                if let Some(closed) = tabs.close_active() {
+                                    Tabs::finish(closed);
+                                }
+                                Vec::new()
+                            }
+                        }
+                        (false, None) => {
+                            let id = tabs.active_id();
+                            tabs.active_mut()
+                                .app
+                                .handle_key(key)
+                                .into_iter()
+                                .map(|effect| (id, effect))
+                                .collect()
+                        }
+                    }
+                }
+                Some(Ok(TermEvent::Paste(text))) => {
+                    let id = tabs.active_id();
+                    tabs.active_mut().app.paste(&text).into_iter().map(|effect| (id, effect)).collect()
+                }
                 Some(Ok(TermEvent::FocusGained)) => {
-                    app.focus_changed(true);
+                    for tab in tabs.iter_mut() {
+                        tab.app.focus_changed(true);
+                    }
                     Vec::new()
                 }
                 Some(Ok(TermEvent::FocusLost)) => {
-                    app.focus_changed(false);
+                    for tab in tabs.iter_mut() {
+                        tab.app.focus_changed(false);
+                    }
+                    Vec::new()
+                }
+                Some(Ok(TermEvent::Resize(columns, rows))) => {
+                    frontend.resize(columns, rows);
                     Vec::new()
                 }
                 Some(Ok(_)) => Vec::new(),
                 Some(Err(err)) => break Err(err),
                 None => break Ok(()),
             },
-            Some(message) = term_rx.recv() => {
-                let mut messages = vec![message];
-                while let Ok(message) = term_rx.try_recv() {
-                    messages.push(message);
-                }
-                let current = shell.as_ref().map(|link| link.number);
+            Some((id, message)) = term_rx.recv() => {
                 let mut produced = Vec::new();
-                for message in messages {
+                if let Some(tab) = tabs.find(id) {
+                    let current = tab.shell.as_ref().map(|link| link.number);
                     match message {
-                        TermMsg::Opened(n, result) if Some(n) == current => {
+                        TermMsg::Opened(number, result) if Some(number) == current => {
                             if result.is_err() {
-                                shell = None;
+                                tab.shell = None;
                             }
-                            produced.extend(app.terminal_opened(result));
+                            produced.extend(tab.app.terminal_opened(result).into_iter().map(|effect| (id, effect)));
                         }
-                        TermMsg::Output(n, bytes) if Some(n) == current => app.terminal_output(&bytes),
-                        TermMsg::Closed(n, reason) if Some(n) == current => {
-                            shell = None;
-                            produced.extend(app.terminal_closed(reason));
+                        TermMsg::Output(number, bytes) if Some(number) == current => {
+                            tab.app.terminal_output(&bytes);
+                        }
+                        TermMsg::Closed(number, reason) if Some(number) == current => {
+                            tab.shell = None;
+                            produced.extend(tab.app.terminal_closed(reason).into_iter().map(|effect| (id, effect)));
                         }
                         _ => {}
                     }
                 }
                 produced
             }
-            Some(event) = ui_rx.recv() => {
-                let mut events = vec![event];
+            Some((id, event)) = ui_rx.recv() => {
+                let mut events = vec![(id, event)];
                 // Take whatever else arrived, so a burst of deltas costs one redraw.
                 while let Ok(event) = ui_rx.try_recv() {
                     events.push(event);
                 }
                 let mut produced = Vec::new();
-                for event in events {
+                for (id, event) in events {
+                    let Some(tab) = tabs.find(id) else { continue };
                     match &event {
                         UiEvent::VaultOpened(Err(why)) => {
-                            if let Some(setup) = app.setup.as_mut() {
+                            if let Some(setup) = tab.app.setup.as_mut() {
                                 setup.failed(why);
                             }
                             continue;
                         }
                         UiEvent::VaultOpened(Ok(note)) => {
-                            app.setup = None;
-                            app.note(note.clone());
+                            tab.app.setup = None;
+                            tab.app.note(note.clone());
                             if let Some(found) = models.clone() {
-                                let fixed = Fixed { workspace: &workspace, store: &store, link: &link, config: &config };
-                                settle(&found, &mut app, workplace.as_ref(), &mut waiting, &mut session, &mut continue_latest, &fixed).await;
+                                let fixed = Fixed { workspace: &tab.workspace, store: &store, link: &tab.link, config: &config };
+                                settle(
+                                    &found,
+                                    &mut tab.app,
+                                    tab.workplace.as_ref(),
+                                    &mut tab.waiting,
+                                    &mut tab.session,
+                                    &mut tab.continue_latest,
+                                    &fixed,
+                                )
+                                .await;
                             }
                             continue;
                         }
                         UiEvent::SignInStarted(Ok(url)) => {
                             let opened = browser::open(url);
-                            if let Some(setup) = app.setup.as_mut() {
+                            if let Some(setup) = tab.app.setup.as_mut() {
                                 setup.sign_in_started(url.clone(), opened);
                             }
                             continue;
                         }
                         UiEvent::SignInStarted(Err(why)) | UiEvent::SignedIn(Err(why)) => {
                             tracing::warn!("OpenRouter sign-in failed");
-                            if let Some(setup) = app.setup.as_mut() {
+                            if let Some(setup) = tab.app.setup.as_mut() {
                                 setup.failed(why);
                             }
                             continue;
@@ -846,11 +1245,11 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         UiEvent::SignedIn(Ok(key)) => {
                             tracing::info!("OpenRouter sign-in finished");
                             signed_in_key = Some(key.clone());
-                            if let Some(setup) = app.setup.as_mut() {
+                            if let Some(setup) = tab.app.setup.as_mut() {
                                 setup.signed_in();
                             }
                             if let Some(found) = models.clone() {
-                                let (ui_tx, key) = (ui_tx.clone(), key.clone());
+                                let (ui_tx, key) = (tab.link.tx.clone(), key.clone());
                                 tokio::spawn(async move {
                                     let result = found.list_openrouter_models(&key).await;
                                     let _ = ui_tx.send(UiEvent::ModelsListed(result));
@@ -861,7 +1260,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         UiEvent::AnthropicSignedIn(Err(why)) => {
                             sign_in = None;
                             tracing::warn!("Anthropic sign-in failed");
-                            if let Some(setup) = app.setup.as_mut() {
+                            if let Some(setup) = tab.app.setup.as_mut() {
                                 setup.failed(why);
                             }
                             continue;
@@ -869,11 +1268,11 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         UiEvent::AnthropicSignedIn(Ok(credential)) => {
                             sign_in = None;
                             tracing::info!("Anthropic sign-in finished");
-                            if let Some(setup) = app.setup.as_mut() {
+                            if let Some(setup) = tab.app.setup.as_mut() {
                                 setup.signed_in();
                             }
                             if let Some(found) = models.clone() {
-                                let (ui_tx, credential) = (ui_tx.clone(), credential.clone());
+                                let (ui_tx, credential) = (tab.link.tx.clone(), credential.clone());
                                 tokio::spawn(async move {
                                     let result = found.save_anthropic_sign_in(credential).await;
                                     let _ = ui_tx.send(UiEvent::AccountSaved(result));
@@ -886,14 +1285,19 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         }
                         // The user switched accounts (D-104): the open session thinks with the new
                         // one from its next turn, the conversation going on.
-                        UiEvent::Switched(Ok(switch)) => match session.as_mut() {
+                        UiEvent::Switched(Ok(switch)) => match tab.session.as_mut() {
                             Some(running) => {
                                 running.account = switch.account.clone();
                                 running.brain = switch.brain.clone();
                                 drop(running.commands.send(Command::Switch(switch.clone())).await);
                             }
                             None => {
-                                produced.extend(app.accounts_changed(Err("No session is open to switch.".into())));
+                                produced.extend(
+                                    tab.app
+                                        .accounts_changed(Err("No session is open to switch.".into()))
+                                        .into_iter()
+                                        .map(|effect| (id, effect)),
+                                );
                                 continue;
                             }
                         },
@@ -903,39 +1307,61 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         (UiEvent::AccountSaved(Ok(info)), Some(found)) => Some((info.account.clone(), found.clone())),
                         _ => None,
                     };
-                    produced.extend(receive(&mut app, event));
+                    produced.extend(receive(&mut tab.app, event).into_iter().map(|effect| (id, effect)));
                     if let Some((account, found)) = saved {
                         // The new key is a secret Nixxa holds from now on.
-                        if let Some(scrubber) = app.scrubber.clone() {
-                            learn_secrets(Some(&found), &scrubber, &mut app).await;
+                        if let Some(scrubber) = tab.app.scrubber.clone() {
+                            learn_secrets(Some(&found), &scrubber, &mut tab.app).await;
                         }
                         // A key rotation for the account in use needs nothing: the brain reads the
                         // key on every request. Anything else starts a session with the new brain.
-                        let rotation = session.as_ref().is_some_and(|s| s.account == account && account.provider.as_str() == wiring::ANTHROPIC);
+                        let rotation = tab.session.as_ref().is_some_and(|s| {
+                            s.account == account && account.provider.as_str() == wiring::ANTHROPIC
+                        });
                         if !rotation {
                             match found.brain_for(&account).await {
                                 // An open session switches to it and goes on (D-104).
-                                Ok(brain) => match session.as_mut() {
+                                Ok(brain) => match tab.session.as_mut() {
                                     Some(running) => {
                                         running.account = account.clone();
                                         running.brain = brain.clone();
                                         let switch = nixxa_controller::Switch { account: account.clone(), brain };
                                         drop(running.commands.send(Command::Switch(switch)).await);
-                                        app.note(format!("Now using {account}; the conversation goes on."));
+                                        tab.app.note(format!("Now using {account}; the conversation goes on."));
                                     }
-                                    None => match &workplace {
+                                    None => match &tab.workplace {
                                         Some(place) => {
-                                            let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                            if let Some(services) =
-                                                session_services(models.as_deref(), &workspace, &config, &mut app, &place.sandbox).await
+                                            let resume = continue_target(
+                                                &mut tab.continue_latest,
+                                                &*store,
+                                                &tab.workspace,
+                                                &mut tab.app,
+                                            )
+                                            .await;
+                                            if let Some(services) = session_services(
+                                                models.as_deref(),
+                                                &tab.workspace,
+                                                &config,
+                                                &mut tab.app,
+                                                &place.sandbox,
+                                            )
+                                            .await
                                             {
-                                                session = Some(start_session((brain, account), workspace.clone(), place, store.clone(), &link, resume, services));
+                                                tab.session = Some(start_session(
+                                                    (brain, account),
+                                                    tab.workspace.clone(),
+                                                    place,
+                                                    store.clone(),
+                                                    &tab.link,
+                                                    resume,
+                                                    services,
+                                                ));
                                             }
                                         }
-                                        None => waiting = Some((brain, account)),
+                                        None => tab.waiting = Some((brain, account)),
                                     },
                                 },
-                                Err(why) => app.note(why),
+                                Err(why) => tab.app.note(why),
                             }
                         }
                     }
@@ -943,19 +1369,40 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                 produced
             }
         };
-        crate::notify::deliver(app.take_alerts(), &mut notifier);
+        for tab in tabs.iter_mut() {
+            crate::notify::deliver(tab.app.take_alerts(), &mut notifier);
+        }
         let mut quit = false;
+        // Titles as they were: a redraw inside an effect may show a stale bar, never a borrow.
+        let titles: Vec<String> = tabs.tabs.iter().map(tab_title).collect();
+        let active = tabs.active;
+        // Each tab's checks, for the worktree review: the worktree a tab works in, with how
+        // its checks last went.
+        let checks: std::collections::HashMap<std::path::PathBuf, String> = tabs
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                tab.app.checks_status.as_ref().map(|(text, _)| (tab.workspace.root.clone(), text.clone()))
+            })
+            .collect();
         // A handler may queue more (confirming the checks sends them to the session).
-        let mut effects: std::collections::VecDeque<Effect> = effects.into();
-        while let Some(effect) = effects.pop_front() {
+        let mut effects: std::collections::VecDeque<(TabId, Effect)> = effects.into();
+        while let Some((id, effect)) = effects.pop_front() {
+            if matches!(effect, Effect::Quit) {
+                quit = true;
+                continue;
+            }
+            let Some(tab) = tabs.find(id) else { continue };
+            let ui_tx = tab.link.tx.clone();
             match effect {
+                Effect::Quit => unreachable!("quit is handled above"),
                 // No session yet (setup), or it already ended: nothing to send to.
                 Effect::Send(command) => {
                     // The checks in force go to the sessions started later too.
-                    if let (Command::Checks(checks), Some(place)) = (&command, &workplace) {
+                    if let (Command::Checks(checks), Some(place)) = (&command, &tab.workplace) {
                         place.set_checks(checks.clone());
                     }
-                    if let Some(session) = &session {
+                    if let Some(session) = &tab.session {
                         drop(session.commands.send(command).await);
                     }
                 }
@@ -980,8 +1427,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                     }
                 }
                 Effect::SkipVault | Effect::KeepKeychain => {
-                    app.setup = None;
-                    app.note(if effect_is_keep(&effect) {
+                    tab.app.setup = None;
+                    tab.app.note(if effect_is_keep(&effect) {
                         match paths::accounts_file() {
                             Some(file) => format!(
                                 "Using the keychain. The accounts in {} aren't used; it is left as it is.",
@@ -995,14 +1442,15 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         format!("Going on without a keychain: accounts can't be saved this session.{fallback}")
                     });
                     if let Some(found) = models.clone() {
-                        let fixed = Fixed { workspace: &workspace, store: &store, link: &link, config: &config };
+                        let fixed =
+                            Fixed { workspace: &tab.workspace, store: &store, link: &tab.link, config: &config };
                         settle(
                             &found,
-                            &mut app,
-                            workplace.as_ref(),
-                            &mut waiting,
-                            &mut session,
-                            &mut continue_latest,
+                            &mut tab.app,
+                            tab.workplace.as_ref(),
+                            &mut tab.waiting,
+                            &mut tab.session,
+                            &mut tab.continue_latest,
                             &fixed,
                         )
                         .await;
@@ -1132,7 +1580,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         }));
                     }
                     None => {
-                        if let Some(setup) = app.setup.as_mut() {
+                        if let Some(setup) = tab.app.setup.as_mut() {
                             setup.failed("The sign-in expired; start it again.");
                         }
                     }
@@ -1155,82 +1603,119 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             let _ = ui_tx.send(UiEvent::AccountSaved(result));
                         });
                     }
-                    _ => app.account_saved(&Err("The sign-in expired; sign in again.".into())),
+                    _ => tab.app.account_saved(&Err("The sign-in expired; sign in again.".into())),
                 },
                 Effect::ChoosePlace(choice) => {
                     let demo = settings.fake && choice == Place::Sandbox;
+                    // A worktree comes first: the sandbox then works in it, on its own branch.
+                    let mut working = tab.workspace.clone();
+                    if choice == Place::Worktree {
+                        let made = match worktrees.as_ref() {
+                            Some(trees) => trees.create().map_err(|why| format!("A worktree can't be made: {why}")),
+                            None => Err("A worktree needs a git repository and a data directory.".into()),
+                        };
+                        match made {
+                            Ok(worktree) => {
+                                tab.app.note(format!(
+                                    "On a new branch {} in {}: review and merge it with ctrl-r.",
+                                    worktree.branch,
+                                    worktree.path.display()
+                                ));
+                                working = WorkspaceInfo { name: working.name.clone(), root: worktree.path };
+                            }
+                            Err(why) => {
+                                tab.app.note(why);
+                                continue;
+                            }
+                        }
+                    }
                     if choice.sandboxed() && !demo {
-                        app.note(if choice == Place::SandboxCopy {
+                        tab.app.note(if choice == Place::SandboxCopy {
                             "Copying this directory and starting the sandbox…"
                         } else {
                             "Starting the sandbox…"
                         });
-                        let _ = terminal.draw(|frame| ui::draw(frame, &mut app));
+                        let _ = frontend.draw(&mut tab.app, &titles, active);
                     }
                     let ready = if demo {
                         let fake = Workplace::fake();
-                        let read = fake.apply_policy(&workspace, policy::user_file()).await;
+                        let read = fake.apply_policy(&working, policy::user_file()).await;
                         Ok((fake, read))
+                    } else if choice == Place::Worktree {
+                        // The worktree is the workspace now, worked on in the sandbox.
+                        prepare(Place::SandboxHere, working.clone()).await
                     } else {
-                        prepare(choice, workspace.clone()).await
+                        prepare(choice, working.clone()).await
                     };
                     match ready {
                         Ok((chosen, (sources, protection))) => {
                             tracing::info!(place = ?chosen.place, "workplace chosen");
-                            app.here = chosen.place == Place::Here;
+                            tab.workspace = working;
+                            tab.app.root = tab.workspace.root.clone();
+                            tab.app.directory = tab.workspace.root.display().to_string();
+                            tab.app.here = chosen.place == Place::Here;
                             // @ mentions are the files the agent can see; the empty sandbox has none
                             // of the user's.
-                            app.mentions_from(match chosen.place {
+                            tab.app.mentions_from(match chosen.place {
                                 Place::Sandbox => None,
                                 Place::SandboxCopy => chosen.copy.clone(),
-                                Place::Here | Place::SandboxHere => Some(workspace.root.clone()),
+                                Place::Here | Place::SandboxHere => Some(tab.workspace.root.clone()),
+                                // Never a workplace: a worktree becomes one of the sandboxed places.
+                                Place::Worktree => Some(tab.workspace.root.clone()),
                             });
-                            app.note(place_note(&chosen, &workspace));
-                            app.policy_in_force(sources, protection);
+                            tab.app.note(place_note(&chosen, &tab.workspace));
+                            tab.app.policy_in_force(sources, protection);
                             // Confirmed checks go to the first session; others wait for the user.
-                            let (found, confirmed) = find_checks(&chosen, &workspace);
+                            let (found, confirmed) = find_checks(&chosen, &tab.workspace);
                             chosen.set_checks(match (&found, confirmed) {
                                 (Some(checks), true) => checks.commands.clone(),
                                 _ => Vec::new(),
                             });
-                            let _ = app.checks_found(found, confirmed);
+                            let _ = tab.app.checks_found(found, confirmed);
                             if let Some(why) = &chosen.undo_off {
-                                app.note(format!("Undo is off for this run: {why}."));
+                                tab.app.note(format!("Undo is off for this run: {why}."));
                             }
-                            if let Some((brain, account)) = waiting.take() {
-                                let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                if let Some(services) =
-                                    session_services(models.as_deref(), &workspace, &config, &mut app, &chosen.sandbox)
-                                        .await
+                            if let Some((brain, account)) = tab.waiting.take() {
+                                let resume =
+                                    continue_target(&mut tab.continue_latest, &*store, &tab.workspace, &mut tab.app)
+                                        .await;
+                                if let Some(services) = session_services(
+                                    models.as_deref(),
+                                    &tab.workspace,
+                                    &config,
+                                    &mut tab.app,
+                                    &chosen.sandbox,
+                                )
+                                .await
                                 {
-                                    session = Some(start_session(
+                                    tab.session = Some(start_session(
                                         (brain, account),
-                                        workspace.clone(),
+                                        tab.workspace.clone(),
                                         &chosen,
                                         store.clone(),
-                                        &link,
+                                        &tab.link,
                                         resume,
                                         services,
                                     ));
                                 }
                             }
                             watch_sandbox(&chosen, &ui_tx);
-                            workplace = Some(chosen);
+                            tab.workplace = Some(chosen);
                         }
                         Err(why) => {
                             // Never fall back to something less isolated (D-008): ask again, with
                             // this place shown as unavailable and why.
                             tracing::warn!(place = ?choice, "the chosen place can't be used");
-                            app.note(format!("{why}. Choose again."));
+                            tab.app.note(format!("{why}. Choose again."));
                             blocked.retain(|(place, _)| *place != choice);
                             blocked.push((choice, why));
-                            app.ask_place(blocked.clone());
+                            tab.app.ask_place(blocked.clone());
                         }
                     }
                 }
                 Effect::ListAccounts => {
                     if let Some(found) = models.clone() {
-                        let (store, ui_tx, here) = (store.clone(), ui_tx.clone(), app.root.clone());
+                        let (store, ui_tx, here) = (store.clone(), ui_tx.clone(), tab.app.root.clone());
                         tokio::spawn(async move {
                             let result = found.overview(&*store, &here).await;
                             let _ = ui_tx.send(UiEvent::AccountsListed(result));
@@ -1265,7 +1750,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                 }
                 Effect::PinAccount(account) => {
                     if let Some(found) = models.clone() {
-                        let (ui_tx, here) = (ui_tx.clone(), app.root.clone());
+                        let (ui_tx, here) = (ui_tx.clone(), tab.app.root.clone());
                         tokio::spawn(async move {
                             let done = match &account {
                                 Some(account) => {
@@ -1333,37 +1818,46 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                 }
                 Effect::Resume(id) => {
                     // The running session is saved as it goes: ending it loses nothing.
-                    let ready =
-                        session.as_ref().map(|s| (s.brain.clone(), s.account.clone())).or_else(|| waiting.clone());
-                    match (ready, &workplace) {
+                    let ready = tab
+                        .session
+                        .as_ref()
+                        .map(|s| (s.brain.clone(), s.account.clone()))
+                        .or_else(|| tab.waiting.clone());
+                    match (ready, &tab.workplace) {
                         (Some((brain, account)), Some(place)) => {
                             tracing::info!("resuming a stored session");
-                            link.generation.advance();
-                            if let Some(old) = session.take() {
-                                end_session(old, write_back_entry(&app, &workspace));
+                            tab.link.generation.advance();
+                            if let Some(old) = tab.session.take() {
+                                end_session(old, write_back_entry(&tab.app, &tab.workspace));
                             }
-                            waiting = None;
-                            continue_latest = false;
-                            app.start_over();
-                            app.note(place_note(place, &workspace));
-                            if let Some(services) =
-                                session_services(models.as_deref(), &workspace, &config, &mut app, &place.sandbox).await
+                            tab.waiting = None;
+                            tab.continue_latest = false;
+                            tab.app.start_over();
+                            tab.app.note(place_note(place, &tab.workspace));
+                            if let Some(services) = session_services(
+                                models.as_deref(),
+                                &tab.workspace,
+                                &config,
+                                &mut tab.app,
+                                &place.sandbox,
+                            )
+                            .await
                             {
-                                session = Some(start_session(
+                                tab.session = Some(start_session(
                                     (brain, account),
-                                    workspace.clone(),
+                                    tab.workspace.clone(),
                                     place,
                                     store.clone(),
-                                    &link,
+                                    &tab.link,
                                     Some(id),
                                     services,
                                 ));
                             }
                         }
-                        _ => app.note("Set up a model first (ctrl-a); then the session can be resumed."),
+                        _ => tab.app.note("Set up a model first (ctrl-a); then the session can be resumed."),
                     }
                 }
-                Effect::SetNetwork(policy) => match &workplace {
+                Effect::SetNetwork(policy) => match &tab.workplace {
                     Some(place) => {
                         let (sandbox, ui_tx) = (place.sandbox.clone(), ui_tx.clone());
                         tokio::spawn(async move {
@@ -1372,9 +1866,9 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             let _ = ui_tx.send(UiEvent::NetworkSet(result));
                         });
                     }
-                    None => produced_now(&mut app, UiEvent::NetworkSet(Err("choose where to work first".into()))),
+                    None => produced_now(&mut tab.app, UiEvent::NetworkSet(Err("choose where to work first".into()))),
                 },
-                Effect::UndoDiff(checkpoint) => match &workplace {
+                Effect::UndoDiff(checkpoint) => match &tab.workplace {
                     Some(place) => {
                         let (sandbox, ui_tx) = (place.sandbox.clone(), ui_tx.clone());
                         tokio::spawn(async move {
@@ -1383,44 +1877,51 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         });
                     }
                     None => produced_now(
-                        &mut app,
+                        &mut tab.app,
                         UiEvent::UndoDiff { checkpoint, result: Err("choose where to work first".into()) },
                     ),
                 },
-                Effect::OpenTerminal(size) => match &workplace {
+                Effect::OpenTerminal(size) => match &tab.workplace {
                     Some(place) => {
-                        if let Some(old) = shell.take() {
+                        if let Some(old) = tab.shell.take() {
                             old.task.abort();
                         }
-                        opened += 1;
+                        tab.opened += 1;
                         let (ops, rx) = mpsc::unbounded_channel();
-                        let task = tokio::spawn(run_terminal(place.sandbox.clone(), size, opened, term_tx.clone(), rx));
-                        shell = Some(TermLink { number: opened, ops, task });
+                        let task = tokio::spawn(run_terminal(
+                            place.sandbox.clone(),
+                            size,
+                            tab.opened,
+                            tab.term_tx.clone(),
+                            rx,
+                        ));
+                        tab.shell = Some(TermLink { number: tab.opened, ops, task });
                     }
                     None => {
-                        let _ = app.terminal_opened(Err("choose where to work first".into()));
+                        let _ = tab.app.terminal_opened(Err("choose where to work first".into()));
                     }
                 },
                 Effect::TerminalInput(bytes) => {
-                    if let Some(link) = &shell {
+                    if let Some(link) = &tab.shell {
                         let _ = link.ops.send(TermOp::Write(bytes));
                     }
                 }
                 Effect::ReadPolicy => {
-                    if let Some(place) = &workplace {
-                        read_policy(place, &workspace, &ui_tx);
+                    if let Some(place) = &tab.workplace {
+                        read_policy(place, &tab.workspace, &ui_tx);
                     }
                 }
                 Effect::ConfirmChecks => {
-                    if let Some((checks, false)) = &app.checks {
-                        let result = crate::checks::Confirmed::user().add(&workspace.root, checks);
-                        effects.extend(app.checks_confirmed(result));
+                    if let Some((checks, false)) = &tab.app.checks {
+                        let result = crate::checks::Confirmed::user().add(&tab.workspace.root, checks);
+                        let more = tab.app.checks_confirmed(result).into_iter().map(|effect| (id, effect));
+                        effects.extend(more);
                     }
                 }
                 Effect::AcceptPolicy { pending, remount } => {
-                    if let Some(place) = &workplace {
+                    if let Some(place) = &tab.workplace {
                         place.set_policy(pending.policy.clone());
-                        if let Some(running) = &session {
+                        if let Some(running) = &tab.session {
                             let _ = running.commands.send(Command::Policy(Box::new(pending.policy.clone()))).await;
                         }
                         let protect: Vec<String> = pending.policy.protect.iter().map(|r| r.pattern.clone()).collect();
@@ -1432,52 +1933,103 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                                 let _ = ui_tx.send(UiEvent::Protected { result, restarted });
                             });
                         } else {
-                            app.note("The new policy is in force.");
+                            tab.app.note("The new policy is in force.");
                         }
                         // Its checks may differ: found again, and confirmed again if so.
-                        read_policy(place, &workspace, &ui_tx);
+                        read_policy(place, &tab.workspace, &ui_tx);
                     }
                 }
                 Effect::Index(source) => {
-                    if let Some(running) = &session {
+                    if let Some(running) = &tab.session {
                         let _ = running.commands.send(Command::Index(source)).await;
                     }
                 }
-                Effect::Quit => quit = true,
+                Effect::ListWorktrees => {
+                    let (ui_tx, trees, checks) = (ui_tx.clone(), worktrees.clone(), checks.clone());
+                    tokio::spawn(async move {
+                        let result = tokio::task::spawn_blocking(move || match trees {
+                            Some(trees) => Ok(trees
+                                .list()
+                                .into_iter()
+                                .map(|worktree| {
+                                    let stat = trees.stat(&worktree);
+                                    let checks = checks.get(&worktree.path).cloned();
+                                    crate::worktree_view::WorktreeRow { worktree, stat, checks }
+                                })
+                                .collect()),
+                            None => Err("worktrees need a git repository and a data directory".to_string()),
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("listing the worktrees failed".to_string()));
+                        let _ = ui_tx.send(UiEvent::WorktreesListed(result));
+                    });
+                }
+                Effect::WorktreeDiff(worktree) => {
+                    let (ui_tx, trees) = (ui_tx.clone(), worktrees.clone());
+                    tokio::spawn(async move {
+                        let path = worktree.path.clone();
+                        let result = tokio::task::spawn_blocking(move || match trees {
+                            Some(trees) => Ok(trees.diff(&worktree)),
+                            None => Err("no repository to read a diff from".to_string()),
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("reading the diff failed".to_string()));
+                        let _ = ui_tx.send(UiEvent::WorktreeDiff { path, result });
+                    });
+                }
+                Effect::MergeWorktree(worktree) => {
+                    worktree_action(worktree, false, worktrees.clone(), ui_tx.clone());
+                }
+                Effect::RemoveWorktree(worktree) => {
+                    worktree_action(worktree, true, worktrees.clone(), ui_tx.clone());
+                }
             }
         }
         if quit {
+            // In the service, quitting the TUI only leaves it: the sessions go on, and the
+            // next client re-attaches (Stage 13, D-151).
+            if frontend.detach() {
+                continue;
+            }
             break Ok(());
         }
     };
 
     // The terminal ends with Nixxa.
-    if let Some(link) = shell.take() {
-        link.task.abort();
-        let _ = link.task.await;
+    for tab in tabs.iter_mut() {
+        if let Some(link) = tab.shell.take() {
+            link.task.abort();
+            let _ = link.task.await;
+        }
+        // Stops showing events from every sink made so far.
+        tab.link.generation.advance();
     }
-    let mut personal = Vec::new();
-    if let Some(session) = session {
-        personal = session.personal.clone();
-        let _ = session.commands.send(Command::Shutdown).await;
-        if tokio::time::timeout(SHUTDOWN_GRACE, session.task).await.is_err() {
-            tracing::warn!("the controller did not end the session in time");
+    let mut ended = Vec::new();
+    for tab in tabs.iter_mut() {
+        if let Some(session) = tab.session.take() {
+            let entry = write_back_entry(&tab.app, &tab.workspace);
+            let _ = session.commands.send(Command::Shutdown).await;
+            ended.push((session.personal, session.sources, session.task, entry));
         }
     }
-    // Log what the controller said while shutting down (session ended).
-    while let Ok(event) = ui_rx.try_recv() {
+    for (_, _, task, _) in ended.iter_mut() {
+        if tokio::time::timeout(SHUTDOWN_GRACE, task).await.is_err() {
+            tracing::warn!("a controller did not end its session in time");
+        }
+    }
+    // Log what the controllers said while shutting down (session ended).
+    while let Ok((_, event)) = ui_rx.try_recv() {
         if let UiEvent::Controller(event) = event {
             logging::event(&event);
         }
     }
-    let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
-    ratatui::restore();
-    if !personal.is_empty() {
-        if let Some(sources) = &app.knowledge_sources {
-            leave(write_back_entry(&app, &workspace), &personal, sources).await;
+    frontend.restore();
+    for (personal, sources, _, entry) in ended {
+        if !personal.is_empty() {
+            leave(entry, &personal, &sources).await;
         }
     }
-    if let Some(copy) = workplace.as_ref().and_then(|w| w.copy.as_ref()) {
+    for copy in tabs.tabs.iter().filter_map(|tab| tab.workplace.as_ref().and_then(|place| place.copy.as_ref())) {
         println!("nixxa: the copy the agent worked on is at {}", copy.display());
     }
     match &result {
@@ -1504,6 +2056,25 @@ fn read_policy(workplace: &Workplace, workspace: &WorkspaceInfo, ui_tx: &mpsc::U
         let sources = policy::Sources::read(root.as_deref(), policy::user_file().as_deref());
         let checks = find_checks(&place, &workspace);
         let _ = ui_tx.send(UiEvent::PolicyRead { sources, checks });
+    });
+}
+
+/// Merges or removes a worktree on a blocking thread, then tells the tab.
+fn worktree_action(
+    worktree: crate::worktree::Worktree,
+    remove: bool,
+    trees: Option<crate::worktree::Worktrees>,
+    ui_tx: mpsc::UnboundedSender<UiEvent>,
+) {
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || match trees {
+            Some(trees) if remove => trees.remove(&worktree),
+            Some(trees) => trees.merge(&worktree),
+            None => Err("no repository".to_string()),
+        })
+        .await
+        .unwrap_or_else(|_| Err("the worktree action failed".to_string()));
+        let _ = ui_tx.send(UiEvent::WorktreeChanged(result));
     });
 }
 
@@ -1559,6 +2130,9 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
             return app.checks_found(found, confirmed);
         }
         UiEvent::Protected { result, restarted } => app.protected(result, restarted),
+        UiEvent::WorktreesListed(result) => app.worktrees_listed(result),
+        UiEvent::WorktreeDiff { path, result } => app.worktree_diff(&path, result),
+        UiEvent::WorktreeChanged(result) => return app.worktree_changed(result),
         // Handled in the loop, which holds the sign-in state.
         UiEvent::SignInStarted(_) | UiEvent::SignedIn(_) | UiEvent::AnthropicSignedIn(_) => {}
     }
@@ -1571,6 +2145,62 @@ mod tests {
     use nixxa_contracts::{Credential, Credentials, Secret};
 
     use super::*;
+
+    /// Tabs, made the way the loop makes them (forwarders and all).
+    async fn three_tabs() -> Tabs {
+        let workspace = workspace();
+        let commands = crate::commands::Commands::default();
+        let blocked = Vec::new();
+        let (ui, _ui_rx) = mpsc::unbounded_channel();
+        let (term, _term_rx) = mpsc::channel(4);
+        let make = |id, ui: &_, term: &_| {
+            new_tab(id, false, &workspace, &commands, &blocked, crate::notify::Channels::Off, ui, term)
+        };
+        let mut tabs = Tabs::new(make(1, &ui, &term));
+        for id in [2, 3] {
+            tabs.add(make(id, &ui, &term));
+        }
+        tabs
+    }
+
+    #[tokio::test]
+    async fn tabs_switch_wrap_and_close_to_a_neighbour() {
+        let mut tabs = three_tabs().await;
+        assert_eq!((tabs.len(), tabs.active_id()), (3, 3), "a new tab is active");
+        tabs.switch(0);
+        assert_eq!(tabs.active_id(), 1);
+        tabs.previous();
+        assert_eq!(tabs.active_id(), 3, "previous wraps to the last");
+        tabs.next();
+        assert_eq!(tabs.active_id(), 1, "next wraps to the first");
+        tabs.switch(9);
+        assert_eq!(tabs.active_id(), 1, "a tab that isn't there changes nothing");
+        // Closing the active tab leaves its neighbour active.
+        tabs.switch(1);
+        let closed = tabs.close_active().expect("closed");
+        assert_eq!(closed.id, 2);
+        assert_eq!((tabs.len(), tabs.active_id()), (2, 3));
+        assert!(tabs.find(2).is_none(), "the closed tab is gone");
+        assert!(tabs.find(3).is_some());
+        // The last tab is never closed here: the loop quits instead.
+        let _ = tabs.close_active();
+        assert!(tabs.close_active().is_none());
+        assert_eq!(tabs.len(), 1);
+    }
+
+    #[test]
+    fn tab_keys_are_ctrl_numbers_pages_and_g_and_w() {
+        let ctrl = |code| KeyEvent::new(code, KeyModifiers::CONTROL);
+        assert_eq!(tab_key(ctrl(KeyCode::Char('1'))), Some(TabKey::Switch(0)));
+        assert_eq!(tab_key(ctrl(KeyCode::Char('9'))), Some(TabKey::Switch(8)));
+        assert_eq!(tab_key(ctrl(KeyCode::PageUp)), Some(TabKey::Previous));
+        assert_eq!(tab_key(ctrl(KeyCode::PageDown)), Some(TabKey::Next));
+        assert_eq!(tab_key(ctrl(KeyCode::Char('g'))), Some(TabKey::New));
+        assert_eq!(tab_key(ctrl(KeyCode::Char('w'))), Some(TabKey::Close));
+        // Without ctrl (or for another key) it is the app's.
+        assert_eq!(tab_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)), None);
+        assert_eq!(tab_key(ctrl(KeyCode::Char('x'))), None);
+    }
 
     /// A directory pinned to an account starts with it, whatever the default (D-105); a pin to
     /// an account that is gone is said, and the default is used.

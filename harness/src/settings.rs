@@ -5,15 +5,22 @@ use nixxa_brain::Effort;
 use nixxa_contracts::Secret;
 
 pub(crate) const USAGE: &str = "\
-Usage: nixxa [--continue] [--fake]
+Usage: nixxa [--continue] [--fake] [--attach | --serve | --stop]
 
   --continue   Resume the latest conversation started in this directory (a new one if there
                is none).
                ctrl-s lists every session.
   --fake       Use the scripted Stage 2 brain: no API key, no network. Nothing is saved to
                your history.
+  --attach     Attach to the background service (starting it if it isn't running).
+  --serve      Run the background service in this terminal: it hosts the sessions and
+               outlives the TUI (nixxa --stop ends it).
+  --stop       End the background service and its sessions.
   -h, --help   Show this help.
   -V, --version
+
+  Run inside a TUI attached to the service: ctrl-q detaches (the sessions keep running),
+  ctrl-c twice quits the TUI too (the service keeps running), nixxa --stop ends it.
 
 Environment:
   ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, MISTRAL_API_KEY, GROQ_API_KEY
@@ -34,6 +41,11 @@ pub(crate) struct Settings {
     pub(crate) fake: bool,
     /// Resume the latest session for the current directory (`--continue`).
     pub(crate) resume_latest: bool,
+    /// Attach to the background service (`--attach`), or start the service (`--serve`), or end
+    /// it (`--stop`) (Stage 13, D-151).
+    pub(crate) attach: bool,
+    pub(crate) serve: bool,
+    pub(crate) stop: bool,
     /// Model override.
     pub(crate) model: Option<String>,
     /// Effort override.
@@ -74,6 +86,9 @@ pub(crate) fn parse(
         match arg.as_str() {
             "--fake" => settings.fake = true,
             "--continue" | "-c" => settings.resume_latest = true,
+            "--attach" => settings.attach = true,
+            "--serve" => settings.serve = true,
+            "--stop" => settings.stop = true,
             "-h" | "--help" => return Ok(Parsed::Help),
             "-V" | "--version" => return Ok(Parsed::Version),
             other => return Err(format!("unknown argument `{other}`\n\n{USAGE}")),
@@ -166,6 +181,19 @@ mod tests {
         let both = run(&["-c", "--fake"], &[]).unwrap();
         assert!(both.resume_latest && both.fake);
         assert!(USAGE.contains("--continue"), "--help lists it");
+    }
+
+    #[test]
+    fn the_service_flags_are_read() {
+        let attach = run(&["--attach"], &[]).unwrap();
+        assert!(attach.attach && !attach.serve && !attach.stop);
+        let serve = run(&["--serve", "--fake"], &[]).unwrap();
+        assert!(serve.serve && serve.fake && !serve.attach);
+        assert!(run(&["--stop"], &[]).unwrap().stop);
+        assert!(!run(&[], &[]).unwrap().attach, "a plain launch attaches only to a running service");
+        for flag in ["--attach", "--serve", "--stop"] {
+            assert!(USAGE.contains(flag), "--help lists {flag}");
+        }
     }
 
     #[test]

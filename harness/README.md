@@ -148,6 +148,8 @@ its fake (scripted brain, fake sandbox, in-memory store, fake knowledge).
 | `src/terminal.rs` | The terminal pane (`ctrl+t`): the VT100 emulator, safe cells, key encoding, scrollback, sharing (D-067) |
 | `src/copy.rs` | Scratch folders and the copy for "Work on a copy" (Linux) |
 | `src/safe.rs` | Makes untrusted text safe to draw (control, C1 and bidi characters made visible) and scrubs each frame |
+| `src/serve.rs` | The background service and its client (`--serve`, `--attach`, `--stop`, `ctrl-q`): the virtual screen, the socket, one client at a time (D-151) |
+| `src/wire.rs` | The service↔client wire: whole frames as rows of styled cells, and input events, as serde enums over newline-delimited JSON (D-151) |
 | `src/logging.rs` | `tracing` to daily files, metadata only |
 | `src/paths.rs` | Per-OS data directory (Linux XDG, macOS Application Support, Windows `%LOCALAPPDATA%`) |
 
@@ -165,7 +167,39 @@ can be found, logging is off and the conversation says so.
 
 Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` focus · `shift-tab` Ask/Auto ·
 `j` `k` / arrows move · `end` back to newest · `ctrl-t` terminal · `ctrl-s` sessions · `ctrl-n` network ·
-`ctrl-k` knowledge · `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit).
+`ctrl-k` knowledge · `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit) ·
+`ctrl-g` new tab · `ctrl-w` close tab · `ctrl-1`…`ctrl-9` show a tab · `ctrl-pgup`/`ctrl-pgdn` move ·
+`ctrl-r` worktrees · `ctrl-q` detach from the service.
+
+**Tabs (Stage 13, D-149):** each tab is a whole Nixxa of its own: its own conversation,
+input, overlays, approval mode and queue, its own workplace and sandbox, its own `ctrl+t`
+terminal and session, with the store, accounts, config and notifier shared between them.
+`ctrl+g` asks where the new one works and starts it like a first launch; `ctrl+w` closes
+one (its session is ended and written back), and closing the last quits. The bar above the
+status line appears only with two or more tabs, each titled by its first request. Events
+from every tab are tagged with its id and still applied while it isn't shown, so a
+background tab keeps its conversation, approvals and notifications up to date.
+
+**Worktrees (Stage 13, D-150, `worktree.rs`, `worktree_view.rs`):** the place question's
+fourth choice checks the agent out a fresh git worktree on a `nixxa/work-N` branch under
+`<data dir>/nixxa/worktrees/<repo>` and works there in the sandbox, so two agents never write
+one directory. `ctrl-r` reviews them: each branch's diffstat since it branched, the checks of
+the tab working there, `d` for the whole diff, `m` to merge (the worktree's changes committed
+there first, then merged into your checked-out branch; a conflict is aborted and reported),
+`x` to remove it and its branch. You are asked before either.
+
+**Background sessions (Stage 13, D-151, `serve.rs`, `wire.rs`):** `nixxa --serve` runs the whole
+engine headless in this terminal (it never takes the terminal), listening on
+`<data dir>/nixxa/serve.sock` (a 0700 directory, the socket 0600: the same user only, no network
+listener). `nixxa --attach` opens the TUI as a client of it, starting the service first
+(detached, in its own process group) when nothing is listening; a plain `nixxa` joins a running
+service too, and runs locally as before when none is. The service draws into a virtual ratatui
+backend and sends whole frames; the client draws them and forwards keys, paste, focus and
+resizes. `ctrl-q` detaches (outside the `ctrl+t` terminal, where every key is the shell's), and
+so does quitting (ctrl-c twice, closing the last tab): the service and its sessions keep
+running, and the next attach shows the same screen and conversation. One client at a time; a
+second is refused with a message. `nixxa --stop` ends the service, which writes its sessions
+back as a normal quit does. Unix sockets only until Stage 16.
 
 **Slash commands (D-142, `commands.rs`):** `/ask`, `/plan`, `/auto` set the approval mode,
 `/net` opens the network settings, `/terminal` the terminal pane, `/undo` the undo view,
@@ -262,7 +296,7 @@ kinds. Both places start servers with `LspConfig::default()`; there is no config
 the log (D-130).
 
 Not yet: LOCKED and `m` (Stage 14), "allow all" / edit in the prompt (Stage 14),
-tabs and worktrees (Stage 13), the `?` help overlay.
+the `?` help overlay.
 
 **Knowledge panel (`ctrl-k`, D-148, `knowledge_view.rs`):** every source of the session with
 its status, a line saying where it lives (the claude-mem folder, the vault, the skills folders,

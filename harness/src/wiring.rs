@@ -1104,6 +1104,9 @@ pub(crate) mod tests {
                 | UiEvent::ProfileSaved(_)
                 | UiEvent::AccountsChanged(_)
                 | UiEvent::Switched(_)
+                | UiEvent::WorktreesListed(_)
+                | UiEvent::WorktreeDiff { .. }
+                | UiEvent::WorktreeChanged(_)
                 | UiEvent::PlanApproval(_) => panic!("no setup or session list in this test"),
             }
         }

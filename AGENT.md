@@ -31,6 +31,19 @@ knowledge MCP client and CodeGraph; D, Context7.
 - PR D, Context7 (merged, PR #44): asked only a library's name, id, topic and language, and its key an
   account's (D-135).
 
+**Stage 13, parallel and background agents: done.**
+- Done (D-149): tabs (`ctrl+g` new, `ctrl+w` close, `ctrl+1`…`ctrl+9`, `ctrl+pgup`/`ctrl+pgdn`),
+  each a whole Nixxa with its own app, workplace and sandbox, terminal and controller, sharing
+  the store, accounts, config and notifier.
+- Done (D-150): "Sandbox in a new worktree" as the place (a git worktree on a `nixxa/work-N`
+  branch under the data directory, sandboxed, its root the tab's workspace), and the `ctrl-r`
+  review (diffstat, checks, the whole diff, merge with commit-then-merge and conflict abort,
+  remove).
+- Done (D-151): background sessions (#9): `nixxa --serve` hosts the engine on a Unix socket
+  (`<data dir>/nixxa/serve.sock`, 0700 directory, 0600 socket) with a virtual screen;
+  `nixxa --attach` is a TUI client (starting the service if needed), plain `nixxa` joins a
+  running one, `ctrl-q` detaches, and `nixxa --stop` ends it.
+
 **Stage 12, extensibility (MCP servers, skills, slash commands): done**, and with it Stage 11
 (the knowledge panel was its last piece).
 - D-142 to D-146: slash commands (built-ins and user/project Markdown templates, `$ARGUMENTS`,

@@ -51,6 +51,17 @@ pub(crate) fn pins_file() -> Option<PathBuf> {
     data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("pins.json"))
 }
 
+/// Where agents' git worktrees live (Stage 13, D-150): `<data dir>/nixxa/worktrees`.
+pub(crate) fn worktrees_dir() -> Option<PathBuf> {
+    data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("worktrees"))
+}
+
+/// The background service's socket (Stage 13, D-151): `<data dir>/nixxa/serve.sock`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn serve_socket() -> Option<PathBuf> {
+    data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("serve.sock"))
+}
+
 /// The user's own policy (#5, D-079): `<config dir>/nixxa/policy.toml`.
 pub(crate) fn policy_path() -> Option<PathBuf> {
     config_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("policy.toml"))

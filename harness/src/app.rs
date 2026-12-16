@@ -32,6 +32,8 @@ use crate::sessions::{ListKey, SessionList};
 use crate::setup::Setup;
 use crate::terminal::{self, PaneKey, TerminalPane};
 use crate::undo::{Checkpoints, UndoView, ViewKey};
+use crate::worktree::Worktree;
+use crate::worktree_view::{WorktreeKey, WorktreeRow, WorktreeView};
 
 use nixxa_contracts::TerminalSize;
 
@@ -314,6 +316,14 @@ pub(crate) enum Effect {
     },
     /// Have this source index the workspace, through the controller (`/index`).
     Index(nixxa_contracts::SourceId),
+    /// List Nixxa's worktrees of this repository, with each one's changes (the review, D-150).
+    ListWorktrees,
+    /// Read the whole diff of a worktree.
+    WorktreeDiff(Worktree),
+    /// Merge a worktree's branch into the checked-out one.
+    MergeWorktree(Worktree),
+    /// Remove a worktree and its branch.
+    RemoveWorktree(Worktree),
 }
 
 /// Everything the TUI shows.
@@ -369,6 +379,8 @@ pub(crate) struct App {
     last_ctrl_c: Option<Instant>,
     /// An `/auto` in This directory waiting for a second one.
     auto_again: bool,
+    /// A busy tab's `ctrl-w` waiting for a second press.
+    confirm_close_until: Option<Instant>,
     /// The setup screen, when open.
     pub(crate) setup: Option<Setup>,
     /// Whether the setup form can be opened (not with `--fake`).
@@ -392,6 +404,8 @@ pub(crate) struct App {
     pub(crate) policy: PolicyView,
     /// The knowledge panel (`ctrl-k`, D-148), when open.
     pub(crate) knowledge: Option<KnowledgeView>,
+    /// The worktree review (`ctrl-r`, Stage 13, D-150), when open.
+    pub(crate) worktrees: Option<WorktreeView>,
     /// The session's sources as one set: the panel turns sources off here, and the
     /// controller reads the same set.
     pub(crate) knowledge_sources: Option<Arc<nixxa_knowledge::Sources>>,
@@ -466,6 +480,7 @@ impl App {
             ended: false,
             last_ctrl_c: None,
             auto_again: false,
+            confirm_close_until: None,
             setup: None,
             setup_available: false,
             place: None,
@@ -477,6 +492,7 @@ impl App {
             network: NetworkPanel::default(),
             policy: PolicyView::default(),
             knowledge: None,
+            worktrees: None,
             knowledge_sources: None,
             knowledge_details: std::collections::HashMap::new(),
             terminal: TerminalPane::default(),
@@ -521,6 +537,20 @@ impl App {
     /// can't be picked.
     pub(crate) fn ask_place(&mut self, blocked: Vec<(Place, String)>) {
         self.place = Some(PlacePicker::new(blocked));
+    }
+
+    /// Whether `ctrl-w` may close this tab now: a busy tab needs a second press within
+    /// [`CONFIRM_AUTO_WINDOW`], since its turn is interrupted and its sandbox goes.
+    pub(crate) fn may_close_tab(&mut self, now: Instant) -> bool {
+        if !self.busy {
+            return true;
+        }
+        if self.confirm_close_until.is_some_and(|until| now < until) {
+            return true;
+        }
+        self.confirm_close_until = Some(now + CONFIRM_AUTO_WINDOW);
+        self.notice = Some("This tab is busy: press ctrl-w again to close it (its turn is interrupted).".into());
+        false
     }
 
     /// Whether a second shift-tab now would switch to Auto in This directory.
@@ -841,6 +871,7 @@ impl App {
         self.knowledge = None;
         self.knowledge_sources = None;
         self.knowledge_details.clear();
+        self.worktrees = None;
         self.auto_again = false;
         self.busy = false;
         self.ended = false;
@@ -849,6 +880,31 @@ impl App {
     /// Adds a note from the harness itself to the conversation.
     pub(crate) fn note(&mut self, text: impl Into<String>) {
         self.conversation.push(Entry { speaker: Speaker::System, text: text.into() });
+    }
+
+    /// A short name for this tab in the tab bar: its first request, else its session, else
+    /// "new". Safe to draw as it is.
+    pub(crate) fn tab_title(&self) -> String {
+        let first = self
+            .conversation
+            .iter()
+            .find(|entry| entry.speaker == Speaker::User)
+            .map(|entry| entry.text.lines().next().unwrap_or("").trim())
+            .filter(|line| !line.is_empty());
+        match first {
+            Some(line) => {
+                let line = if line.chars().count() > 40 {
+                    format!("{}…", line.chars().take(40).collect::<String>())
+                } else {
+                    line.to_string()
+                };
+                crate::safe::line(&line)
+            }
+            None => match &self.session {
+                Some(id) => crate::safe::line(id.as_str()),
+                None => "new".into(),
+            },
+        }
     }
 
     /// Queues an approval prompt.
@@ -1213,6 +1269,9 @@ impl App {
         if self.knowledge.is_some() {
             return self.knowledge_key(key);
         }
+        if self.worktrees.is_some() {
+            return self.worktrees_key(key);
+        }
         if self.undo.is_some() {
             return self.undo_key(key);
         }
@@ -1228,6 +1287,11 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
             self.open_knowledge();
             return Vec::new();
+        }
+        // Over an approval prompt too: what an agent did in its worktree may be the answer.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
+            self.worktrees = Some(WorktreeView::default());
+            return vec![Effect::ListWorktrees];
         }
         // Over an approval prompt too: allowing a host may be the answer to it.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
@@ -1450,6 +1514,42 @@ impl App {
             })
             .collect();
         self.knowledge = Some(KnowledgeView::new(rows));
+    }
+
+    fn worktrees_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(view) = self.worktrees.as_mut() else { return Vec::new() };
+        match view.key(key) {
+            WorktreeKey::Nothing => Vec::new(),
+            WorktreeKey::Close => {
+                self.worktrees = None;
+                Vec::new()
+            }
+            WorktreeKey::ReadDiff(worktree) => vec![Effect::WorktreeDiff(worktree)],
+            WorktreeKey::Merge(worktree) => vec![Effect::MergeWorktree(worktree)],
+            WorktreeKey::Remove(worktree) => vec![Effect::RemoveWorktree(worktree)],
+        }
+    }
+
+    /// The worktrees arrived for the review, or why not.
+    pub(crate) fn worktrees_listed(&mut self, result: Result<Vec<WorktreeRow>, String>) {
+        if let Some(view) = self.worktrees.as_mut() {
+            view.loaded(result);
+        }
+    }
+
+    /// A worktree's diff arrived, or why not.
+    pub(crate) fn worktree_diff(&mut self, path: &Path, result: Result<String, String>) {
+        if let Some(view) = self.worktrees.as_mut() {
+            view.diff_loaded(path, result);
+        }
+    }
+
+    /// A worktree was merged or removed, or why not: the list is read again after one that was.
+    pub(crate) fn worktree_changed(&mut self, result: Result<String, String>) -> Vec<Effect> {
+        let Some(view) = self.worktrees.as_mut() else { return Vec::new() };
+        let worked = result.is_ok();
+        view.changed(result);
+        if worked { vec![Effect::ListWorktrees] } else { Vec::new() }
     }
 
     fn knowledge_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -2400,7 +2500,9 @@ pub(crate) mod tests {
         app.ask_place(vec![(Place::Here, "refused: your home directory".into())]);
         assert!(app.handle_key(key(KeyCode::Char('2'))).is_empty(), "a blocked place can't be picked");
         assert!(app.place.is_some());
-        assert!(app.handle_key(key(KeyCode::Char('4'))).is_empty());
+        assert_eq!(app.handle_key(key(KeyCode::Char('4'))), vec![Effect::ChoosePlace(Place::Worktree)]);
+        app.ask_place(Vec::new());
+        assert!(app.handle_key(key(KeyCode::Char('5'))).is_empty(), "there is no fifth place");
         assert_eq!(app.handle_key(ctrl_c()), Vec::new(), "ctrl-c still works: the first warns");
         assert_eq!(app.handle_key(ctrl_c()), vec![Effect::Quit]);
     }
@@ -2856,6 +2958,36 @@ pub(crate) mod tests {
         assert!(!app.network.open);
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.input, "x");
+    }
+
+    #[test]
+    fn closing_a_busy_tab_needs_a_second_press() {
+        let mut app = App::new(false);
+        let now = Instant::now();
+        assert!(app.may_close_tab(now), "an idle tab closes at once");
+        app.busy = true;
+        assert!(!app.may_close_tab(now), "a busy tab asks first");
+        assert!(app.notice.as_deref().unwrap_or("").contains("ctrl-w again"), "{:?}", app.notice);
+        assert!(app.may_close_tab(now + Duration::from_secs(1)), "a second press within the window closes");
+        assert!(
+            !app.may_close_tab(now + CONFIRM_AUTO_WINDOW + Duration::from_secs(1)),
+            "after the window it asks again"
+        );
+    }
+
+    #[test]
+    fn a_tabs_title_is_its_first_request_then_its_session() {
+        let mut app = App::new(false);
+        assert_eq!(app.tab_title(), "new");
+        app.session = Some(SessionId::new("s1"));
+        assert_eq!(app.tab_title(), "s1");
+        app.conversation.push(Entry { speaker: Speaker::User, text: "fix the parser\nand the lexer".into() });
+        assert_eq!(app.tab_title(), "fix the parser");
+        let long = "x".repeat(60);
+        app.conversation.push(Entry { speaker: Speaker::User, text: long });
+        assert_eq!(app.tab_title(), "fix the parser", "the first request names it");
+        app.conversation.remove(0);
+        assert_eq!(app.tab_title().chars().count(), 41, "cut to 40 and an ellipsis");
     }
 
     #[test]

@@ -26,13 +26,17 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "net", "signal", "io-util"] }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 # The terminal pane's emulator: the shell's output becomes a grid of cells (D-066).
 vt100 = "0.15"
 zeroize = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# The background service's lock (`flock`): released by the kernel when the service dies.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
 nixxa-contracts = { workspace = true, features = ["conformance"] }

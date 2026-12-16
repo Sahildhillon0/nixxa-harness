@@ -140,7 +140,7 @@ impl Workplace {
         match self.place {
             _ if self.fake => None,
             Place::Sandbox => None,
-            Place::Here | Place::SandboxHere => Some(workspace.root.clone()),
+            Place::Here | Place::SandboxHere | Place::Worktree => Some(workspace.root.clone()),
             Place::SandboxCopy => self.copy.clone(),
         }
     }
@@ -198,7 +198,8 @@ impl Workplace {
         match self.place {
             Place::Sandbox => EMPTY_INSTRUCTIONS,
             Place::Here => HERE_INSTRUCTIONS,
-            Place::SandboxHere => MOUNT_INSTRUCTIONS,
+            // A worktree becomes SandboxHere when it is set up; this is for completeness.
+            Place::SandboxHere | Place::Worktree => MOUNT_INSTRUCTIONS,
             Place::SandboxCopy => COPY_INSTRUCTIONS,
         }
     }
@@ -318,7 +319,8 @@ pub(crate) fn sandboxed_with(
         copy::new_dir(scratch, kind).map_err(|err| format!("can't create a scratch folder: {err}"))
     };
     let (dir, copy) = match place {
-        Place::SandboxHere => (workspace.root.clone(), None),
+        // A worktree is made before this and becomes SandboxHere; as itself it mounts its root.
+        Place::SandboxHere | Place::Worktree => (workspace.root.clone(), None),
         Place::Sandbox => (new_scratch()?, None),
         Place::SandboxCopy => {
             let dir = new_scratch()?;
@@ -418,6 +420,22 @@ pub(crate) fn blocked(root: &Path, fake: bool) -> Vec<(Place, String)> {
             if !blocked.iter().any(|(p, _)| *p == place) {
                 blocked.push((place, why.clone()));
             }
+        }
+    }
+    // A worktree needs a repository (to branch from), a place to keep it, and a real run:
+    // the demo must not make branches in the user's repository.
+    let worktree_why = if fake {
+        Some("the demo changes nothing on your machine".to_string())
+    } else if crate::worktree::repository(root).is_none() {
+        Some("not a git repository, so there is nothing to branch".to_string())
+    } else if crate::paths::worktrees_dir().is_none() {
+        Some("no data directory to keep the worktree in".to_string())
+    } else {
+        None
+    };
+    if let Some(why) = worktree_why {
+        if !blocked.iter().any(|(p, _)| *p == Place::Worktree) {
+            blocked.push((Place::Worktree, why));
         }
     }
     blocked

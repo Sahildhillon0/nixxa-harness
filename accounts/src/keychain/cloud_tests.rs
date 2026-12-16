@@ -19,11 +19,13 @@ struct Source {
     asked: AtomicUsize,
     life: Option<u64>,
     fail: Option<&'static str>,
+    /// How long each session takes to come.
+    takes: Duration,
 }
 
 impl Source {
     fn new(life: Option<u64>) -> Arc<Self> {
-        Arc::new(Self { asked: AtomicUsize::new(0), life, fail: None })
+        Arc::new(Self { asked: AtomicUsize::new(0), life, fail: None, takes: Duration::from_millis(20) })
     }
 }
 
@@ -36,7 +38,7 @@ impl CloudSource for Source {
     async fn session(&self, profile: &str) -> Result<CloudSession, String> {
         let n = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         // Slow, so callers that come together all wait on the one asking.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(self.takes).await;
         if let Some(why) = self.fail {
             return Err(why.into());
         }
@@ -122,7 +124,12 @@ async fn a_session_about_to_expire_is_asked_for_again_and_one_without_an_expiry_
 #[tokio::test]
 async fn a_tool_that_fails_or_a_cloud_with_no_source_names_the_account() {
     let store = Arc::new(MemoryStore::default());
-    let failing = Arc::new(Source { asked: AtomicUsize::new(0), life: None, fail: Some("run `gcloud auth login`") });
+    let failing = Arc::new(Source {
+        asked: AtomicUsize::new(0),
+        life: None,
+        fail: Some("run `gcloud auth login`"),
+        takes: Duration::from_millis(20),
+    });
     let credentials = keychain(&store, &failing);
     credentials.add(vertex("work"), Credential::CloudProfile { profile: "prod".into() }).await.unwrap();
     match credentials.get(&vertex("work")).await {
@@ -191,7 +198,15 @@ async fn the_listener_hears_a_new_session_before_it_is_handed_out() {
 
 #[tokio::test]
 async fn a_session_fetched_for_a_profile_the_account_no_longer_has_is_never_kept() {
-    let (store, source) = (Arc::new(MemoryStore::default()), Source::new(Some(3_600_000)));
+    // A slow source, and the switch made once the fetch has started: no race with the timer
+    // (Windows' timers tick every ~15 ms, so a 5 ms head start against a 20 ms fetch wasn't one).
+    let source = Arc::new(Source {
+        asked: AtomicUsize::new(0),
+        life: Some(3_600_000),
+        fail: None,
+        takes: Duration::from_millis(500),
+    });
+    let store = Arc::new(MemoryStore::default());
     let credentials = Arc::new(keychain(&store, &source));
     credentials.add(vertex("work"), Credential::CloudProfile { profile: "prod".into() }).await.unwrap();
     // The fetch for `prod` is under way when the account is pointed at `dev`.
@@ -199,7 +214,9 @@ async fn a_session_fetched_for_a_profile_the_account_no_longer_has_is_never_kept
         let credentials = credentials.clone();
         tokio::spawn(async move { credentials.get(&vertex("work")).await })
     };
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    while source.asked.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
     credentials.add(vertex("work"), Credential::CloudProfile { profile: "dev".into() }).await.unwrap();
     let got = token(&fetching.await.unwrap().unwrap());
     assert!(got.starts_with("ya29.dev-"), "the new profile's session, not the old one's: {got}");
