@@ -22,6 +22,9 @@ pub(crate) enum Place {
     SandboxHere,
     /// A copy of the current directory, in the sandbox; the real directory never changes.
     SandboxCopy,
+    /// A new git worktree of this repository, on its own branch, in the sandbox (Stage 13): the
+    /// agent's changes are merged back from the review.
+    Worktree,
 }
 
 impl Place {
@@ -41,10 +44,15 @@ pub(crate) enum Row {
 }
 
 /// The first question.
-pub(crate) const FIRST: [(Row, &str, &str); 3] = [
+pub(crate) const FIRST: [(Row, &str, &str); 4] = [
     (Row::Pick(Place::Sandbox), "Sandbox (empty)", "isolated, on an empty folder; your files aren't visible"),
     (Row::Pick(Place::Here), "This directory", "your real files, with no isolation"),
     (Row::WithThisDirectory, "Sandbox with this directory", "isolated; next, choose your files or a copy"),
+    (
+        Row::Pick(Place::Worktree),
+        "Sandbox in a new worktree",
+        "isolated, on a new git branch; merge it back from the review (ctrl-r)",
+    ),
 ];
 
 /// The second question, after "Sandbox with this directory".
@@ -168,7 +176,8 @@ mod tests {
         assert_eq!(pick(&['2']), Some(Effect::ChoosePlace(Place::Here)));
         assert_eq!(pick(&['3', '1']), Some(Effect::ChoosePlace(Place::SandboxHere)));
         assert_eq!(pick(&['3', '2']), Some(Effect::ChoosePlace(Place::SandboxCopy)));
-        assert_eq!(pick(&['4']), None);
+        assert_eq!(pick(&['4']), Some(Effect::ChoosePlace(Place::Worktree)));
+        assert_eq!(pick(&['5']), None);
     }
 
     #[test]

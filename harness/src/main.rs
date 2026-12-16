@@ -36,6 +36,8 @@ mod ui;
 mod undo;
 mod wiring;
 mod workplace;
+mod worktree;
+mod worktree_view;
 
 use std::process::ExitCode;
 

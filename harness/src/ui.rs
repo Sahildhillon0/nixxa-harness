@@ -58,18 +58,32 @@ impl Theme {
 }
 
 /// Draws the whole screen.
+#[cfg(test)]
 pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
+    draw_with_tabs(frame, app, &[], 0);
+}
+
+/// Draws the app, with the tabs above it when there is more than one (Stage 13): each tab's
+/// title, the active one highlighted.
+pub(crate) fn draw_with_tabs(frame: &mut Frame, app: &mut App, titles: &[String], active: usize) {
     let theme = Theme { color: app.color };
     let secrets = app.input_secrets();
     let input_lines = u16::try_from(app.input.split('\n').count()).unwrap_or(u16::MAX).clamp(1, 4)
         + u16::try_from(secret_lines(&secrets, &app.send_anyway).len()).unwrap_or(0);
+    let area = if titles.len() > 1 {
+        let [bar, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(frame.area());
+        frame.render_widget(Paragraph::new(tab_line(titles, active, theme)), bar);
+        rest
+    } else {
+        frame.area()
+    };
     let [status, body, input, hints] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(input_lines + 2),
         Constraint::Length(1),
     ])
-    .areas(frame.area());
+    .areas(area);
 
     frame.render_widget(Paragraph::new(status_line(app, theme)), status);
 
@@ -126,9 +140,21 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     draw_network(frame, app, theme, body);
     draw_policy(frame, app, theme, body);
     draw_knowledge(frame, app, theme, body);
+    draw_worktrees(frame, app, theme, body);
     draw_undo(frame, app, theme, body);
     draw_place(frame, app, theme, body);
     safe::scrub(frame.buffer_mut());
+}
+
+/// The tabs' bar: each tab's number and title, the active one highlighted.
+fn tab_line(titles: &[String], active: usize, theme: Theme) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (index, title) in titles.iter().enumerate() {
+        let style = if index == active { theme.accent().add_modifier(Modifier::REVERSED) } else { theme.dim() };
+        spans.push(Span::styled(safe::line(&format!(" {} {} ", index + 1, title)), style));
+        spans.push(Span::raw(" "));
+    }
+    Line::from(spans)
 }
 
 fn pane(title: &str, focused: bool, theme: Theme) -> Block<'static> {
@@ -778,7 +804,7 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
     } else {
         let key = if app.setup_available { " · ctrl-a accounts" } else { "" };
         format!(
-            "enter send · tab focus · shift-tab ask/plan/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · ctrl-k knowledge · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
+            "enter send · tab focus · shift-tab ask/plan/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · ctrl-k knowledge · ctrl-r worktrees · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
         )
     };
     let mode = match app.mode {
@@ -1829,6 +1855,23 @@ fn draw_knowledge(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
 }
 
+/// The worktree review (`ctrl-r`, D-150), over the panes. Every string goes through
+/// `safe::line`.
+fn draw_worktrees(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
+    let Some(view) = &app.worktrees else { return };
+    let width = over.width.min(110);
+    let inner = usize::from(width.saturating_sub(2));
+    let lines: Vec<Line> = view
+        .lines()
+        .into_iter()
+        .map(|(tone, text)| Line::styled(truncate(&safe::line(&text), inner), tone_style(tone, theme)))
+        .collect();
+    let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height: over.height };
+    let block = Block::bordered().title(" Worktrees ").border_style(theme.accent());
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+}
+
 /// The plan view (D-087), over the panes: the summary, then each step (a patch as its diff, a
 /// command as its text), with what the user removed or edited. Everything in it is the agent's:
 /// every string goes through `safe::line`.
@@ -2205,6 +2248,28 @@ pub(crate) mod tests {
             assert!(status.contains(part), "missing {part:?} in {status:?}");
         }
         assert!(screen.contains("mode: ask"));
+    }
+
+    #[test]
+    fn the_tab_bar_names_each_tab_and_only_shows_with_two() {
+        let line = tab_line(&["first".into(), "second".into()], 1, Theme { color: false });
+        let text: String = line.spans.iter().map(|span| span.content.to_string()).collect();
+        assert!(text.contains("1 first") && text.contains("2 second"), "{text}");
+        // One tab: the layout is as before (the status line is the first row). Two: the bar
+        // takes the first row and the status moves below it.
+        let mut app = App::new(false);
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal.draw(|frame| draw_with_tabs(frame, &mut app, &["only".into()], 0)).unwrap();
+        let one = row(&terminal, 0);
+        assert!(one.contains("nixxa"), "{one}");
+        terminal.draw(|frame| draw_with_tabs(frame, &mut app, &["one".into(), "two".into()], 0)).unwrap();
+        assert!(row(&terminal, 0).contains("1 one"), "{}", row(&terminal, 0));
+        assert!(row(&terminal, 1).contains("nixxa"), "{}", row(&terminal, 1));
+    }
+
+    fn row(terminal: &Terminal<TestBackend>, y: u16) -> String {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.width).map(|x| buffer[(x, y)].symbol().to_string()).collect()
     }
 
     #[test]

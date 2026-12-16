@@ -165,7 +165,26 @@ can be found, logging is off and the conversation says so.
 
 Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` focus · `shift-tab` Ask/Auto ·
 `j` `k` / arrows move · `end` back to newest · `ctrl-t` terminal · `ctrl-s` sessions · `ctrl-n` network ·
-`ctrl-k` knowledge · `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit).
+`ctrl-k` knowledge · `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit) ·
+`ctrl-g` new tab · `ctrl-w` close tab · `ctrl-1`…`ctrl-9` show a tab · `ctrl-pgup`/`ctrl-pgdn` move ·
+`ctrl-r` worktrees.
+
+**Tabs (Stage 13, D-149):** each tab is a whole Nixxa of its own: its own conversation,
+input, overlays, approval mode and queue, its own workplace and sandbox, its own `ctrl+t`
+terminal and session, with the store, accounts, config and notifier shared between them.
+`ctrl+g` asks where the new one works and starts it like a first launch; `ctrl+w` closes
+one (its session is ended and written back), and closing the last quits. The bar above the
+status line appears only with two or more tabs, each titled by its first request. Events
+from every tab are tagged with its id and still applied while it isn't shown, so a
+background tab keeps its conversation, approvals and notifications up to date.
+
+**Worktrees (Stage 13, D-150, `worktree.rs`, `worktree_view.rs`):** the place question's
+fourth choice checks the agent out a fresh git worktree on a `nixxa/work-N` branch under
+`<data dir>/nixxa/worktrees/<repo>` and works there in the sandbox, so two agents never write
+one directory. `ctrl-r` reviews them: each branch's diffstat since it branched, the checks of
+the tab working there, `d` for the whole diff, `m` to merge (the worktree's changes committed
+there first, then merged into your checked-out branch; a conflict is aborted and reported),
+`x` to remove it and its branch. You are asked before either.
 
 **Slash commands (D-142, `commands.rs`):** `/ask`, `/plan`, `/auto` set the approval mode,
 `/net` opens the network settings, `/terminal` the terminal pane, `/undo` the undo view,

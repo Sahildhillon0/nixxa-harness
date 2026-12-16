@@ -987,14 +987,15 @@ their stage.
     `<config dir>/nixxa/commands` and `.nixxa/commands`.
 
 ### #6 Parallel agents (controller + harness)
-- **Tabs:** the harness hosts several sessions as tabs. Each has its own controller, sandbox,
-  place and history; budgets and notifications are shared.
-- **Worktrees:** for parallel work on one repo, the harness creates a git worktree per agent
-  (`<data dir>/nixxa/worktrees/<repo>/<branch>`, from the current `HEAD`). Each agent works in
-  its own worktree, mounted in its own sandbox.
-- **Merge review:** when they're done, a review screen shows each branch's diff and test
-  result. The user picks what to merge, and the harness merges or cherry-picks on the host.
-  Conflicts go to the user, or to an agent the user points at them.
+- **Tabs:** *(done, D-149)* the harness hosts several sessions as tabs. Each has its own
+  controller, sandbox, place and history; budgets and notifications are shared.
+- **Worktrees:** *(done, D-150)* for parallel work on one repo, the harness creates a git
+  worktree per agent (`<data dir>/nixxa/worktrees/<repo>/<branch>`, from the current `HEAD`).
+  Each agent works in its own worktree, mounted in its own sandbox.
+- **Merge review:** *(done for merge and remove, D-150)* when they're done, a review screen
+  shows each branch's diff and test result. The user picks what to merge, and the harness
+  merges or cherry-picks on the host. Conflicts go to the user, or to an agent the user points
+  at them (not yet: a conflict is aborted and reported).
 - **Different tasks:** parallel sessions on different tasks work the same way. Two agents never
   write to the same directory at once: a directory has one writer, and others get a worktree or
   read-only access.
@@ -1318,11 +1319,12 @@ Every stage ends with something that runs and a checklist that must be true befo
   - a user command expands its template;
   - a project skill asks before its first use.
 
-### Stage 13 — Parallel and background agents
-- **Tabs:** several sessions at once.
+### Stage 13 — Parallel and background agents *(in progress)*
+- **Tabs:** several sessions at once. *(Done, D-149.)*
 - **Worktrees:** one per agent, each in its own sandbox, with the merge review screen (#6).
+  *(Done, D-150: the review merges or removes; conflicts are aborted and reported.)*
 - **Background sessions:** the long-running `nixxa` service, a detachable TUI, and
-  notifications (#9).
+  notifications (#9). *(Next.)*
 - **Exit:**
   - two agents work on two branches of one repo at once, each in its own sandbox;
   - the user reviews both diffs and merges one;

@@ -186,7 +186,7 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 10 | Code intelligence | **LSP diagnostics**, a **repo map**, **CodeGraph** + **Context7** | done |
 | 11 | Knowledge — personal | MCP client, **Obsidian vault** + **claude-mem**, cross-OS discovery, session write-back | done |
 | 12 | Extensibility | User-added **MCP servers** (host or sandbox), **skills**, **slash commands**, the **`ctrl-k` knowledge panel** and per-source config | done |
-| 13 | Parallel & background agents | Tabs, **git worktrees** each in its own sandbox with a merge review, background sessions | planned |
+| 13 | Parallel & background agents | Tabs, **git worktrees** each in its own sandbox with a merge review, background sessions | **in progress** (tabs, worktrees and the merge review done; background sessions next) |
 | 14 | Policy, replay & audit | LOCKED mode, per-source rules, budgets, **session replay**, **audit export** | planned |
 | 15 | Editor & CI | **Agent Client Protocol** for editors, **GitHub Action / CI mode** | planned |
 | 16 | Every OS | Sandbox backends for macOS and Windows | planned |
