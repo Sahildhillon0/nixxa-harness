@@ -6,6 +6,7 @@
 
 mod accounts_view;
 mod app;
+mod audit;
 mod browser;
 mod checks;
 mod cloud;
@@ -26,6 +27,7 @@ mod policy_view;
 mod ports;
 mod profile_view;
 mod providers;
+mod replay;
 mod safe;
 mod serve;
 mod sessions;
@@ -43,7 +45,7 @@ mod worktree_view;
 
 use std::process::ExitCode;
 
-use settings::Parsed;
+use settings::{Parsed, Settings};
 
 fn main() -> ExitCode {
     // Before the TUI takes the terminal, printing is fine.
@@ -69,11 +71,48 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(tui::run(settings)) {
+    // The audit commands work without the TUI: export a session, or check an export's chain.
+    let outcome: Result<(), String> = if settings.export.is_some() || settings.verify.is_some() {
+        runtime.block_on(audit_command(&settings))
+    } else {
+        runtime.block_on(tui::run(settings)).map_err(|err| err.to_string())
+    };
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("nixxa: {err}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// `--export <session>` and `--verify <file>` (Stage 14): the audit, without the TUI.
+async fn audit_command(settings: &Settings) -> Result<(), String> {
+    if let Some(file) = &settings.verify {
+        let records = audit::verify_file(file)?;
+        println!("verified: {records} audit records; the chain is intact");
+    }
+    if let Some(id) = &settings.export {
+        use nixxa_contracts::Store as _;
+        let db = paths::db_path().ok_or("no data directory: nowhere to read the history from")?;
+        let store = nixxa_db::SqliteStore::open(db).await.map_err(|err| err.to_string())?;
+        let record = store
+            .load_session(&nixxa_contracts::SessionId::new(id))
+            .await
+            .map_err(|err| format!("session {id}: {err}"))?;
+        let dir = paths::exports_dir().ok_or("no data directory: nowhere to write the export")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| nixxa_contracts::Timestamp(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)))
+            .unwrap_or(nixxa_contracts::Timestamp(0));
+        let written = audit::write(&dir, &record, now)?;
+        println!(
+            "exported {} audit records to {} · {} · {}",
+            written.records,
+            written.jsonl.display(),
+            written.markdown.display(),
+            written.html.display()
+        );
+    }
+    Ok(())
 }

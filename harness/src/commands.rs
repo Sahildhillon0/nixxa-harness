@@ -16,15 +16,16 @@ pub(crate) struct Builtin {
     pub(crate) description: &'static str,
 }
 
-/// The built-in commands, in the order they are suggested. `/agents`, `/replay` and `/export`
-/// come with their stages.
-pub(crate) const BUILTINS: [Builtin; 9] = [
+/// The built-in commands, in the order they are suggested. `/agents` comes with its stage.
+pub(crate) const BUILTINS: [Builtin; 11] = [
     Builtin { name: "ask", description: "Ask before every action (the default)." },
     Builtin { name: "plan", description: "Only read, then propose one plan to approve." },
     Builtin { name: "auto", description: "Run actions without asking." },
     Builtin { name: "net", description: "Network settings: off, allow hosts, or open." },
     Builtin { name: "terminal", description: "Open or leave the terminal pane." },
     Builtin { name: "undo", description: "Go back to an earlier checkpoint." },
+    Builtin { name: "replay", description: "Replay a stored session, read-only." },
+    Builtin { name: "export", description: "Export this session's audit (JSONL, Markdown, HTML)." },
     Builtin { name: "index", description: "Index this workspace with CodeGraph." },
     Builtin { name: "skills", description: "List skills; approve a project's with /skills approve <name>." },
     Builtin { name: "help", description: "List the commands." },

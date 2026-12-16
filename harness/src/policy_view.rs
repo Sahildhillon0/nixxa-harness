@@ -150,11 +150,13 @@ impl PolicyView {
         if self.policy.is_broken() {
             out.push((Tone::Bad, "  While a policy file can't be read, every action asks, even in Auto.".into()));
         }
-        let lists: [(&str, &[Rule]); 6] = [
+        let lists: [(&str, &[Rule]); 8] = [
             ("Protected (never changed)", &self.policy.protect),
             ("Asks before reading", &self.policy.ask_read),
             ("Commands refused (advisory: a command can be disguised)", &self.policy.deny_commands),
             ("Commands that ask", &self.policy.ask_commands),
+            ("Never sent to the model (tools not offered, calls refused)", &self.policy.never_send),
+            ("Tools refused (source.tool)", &self.policy.deny_tools),
             ("Checks", &self.policy.checks),
             ("Network the project asks for (ctrl+n, r to allow)", &self.policy.network),
         ];
@@ -171,19 +173,21 @@ impl PolicyView {
         let budgets = &self.policy.budgets;
         let limits: Vec<String> = [
             budgets.steps_per_turn.map(|l| format!("{} steps a turn ({})", l.value, origin(l.origin, l.line))),
-            budgets
-                .tokens_per_session
-                .map(|l| format!("{} tokens a session, from Stage 14 ({})", l.value, origin(l.origin, l.line))),
+            budgets.tokens_per_session.map(|l| format!("{} tokens a session ({})", l.value, origin(l.origin, l.line))),
             budgets
                 .minutes_per_session
-                .map(|l| format!("{} minutes a session, from Stage 14 ({})", l.value, origin(l.origin, l.line))),
+                .map(|l| format!("{} minutes a session ({})", l.value, origin(l.origin, l.line))),
+            budgets.cost_per_session.map(|l| format!("${} a session ({})", dollars(l.value), origin(l.origin, l.line))),
+            budgets
+                .cost_per_account
+                .map(|l| format!("${} an account, all its sessions ({})", dollars(l.value), origin(l.origin, l.line))),
         ]
         .into_iter()
         .flatten()
         .collect();
         if !limits.is_empty() {
             out.push((Tone::Plain, String::new()));
-            out.push((Tone::Heading, "Budgets (the lowest wins)".into()));
+            out.push((Tone::Heading, "Budgets (the lowest wins; none unless set here)".into()));
             out.extend(limits.into_iter().map(|l| (Tone::Plain, format!("  {l}"))));
         }
         if !self.policy.protect.is_empty() {
@@ -245,20 +249,32 @@ fn origin(origin: RuleOrigin, line: u32) -> String {
     }
 }
 
+/// Millionths of a US dollar as dollars to the cent.
+fn dollars(micro_usd: u64) -> String {
+    format!("{}.{:02}", micro_usd / 1_000_000, micro_usd / 10_000 % 100)
+}
+
 fn rule_count(policy: &ProjectPolicy) -> usize {
-    policy.protect.len() + policy.ask_read.len() + policy.deny_commands.len() + policy.ask_commands.len()
+    policy.protect.len()
+        + policy.ask_read.len()
+        + policy.deny_commands.len()
+        + policy.ask_commands.len()
+        + policy.never_send.len()
+        + policy.deny_tools.len()
 }
 
 /// What would change, one line each, for the user.
 fn describe(old: &ProjectPolicy, new: &ProjectPolicy) -> Vec<String> {
     let mut lines = Vec::new();
-    let lists: [(&str, &[Rule], &[Rule]); 6] = [
+    let lists: [(&str, &[Rule], &[Rule]); 8] = [
         ("protect", &old.protect, &new.protect),
         ("ask_read", &old.ask_read, &new.ask_read),
         ("deny_commands", &old.deny_commands, &new.deny_commands),
         ("ask_commands", &old.ask_commands, &new.ask_commands),
         ("checks", &old.checks, &new.checks),
         ("network (a request)", &old.network, &new.network),
+        ("never_send", &old.never_send, &new.never_send),
+        ("deny_tools", &old.deny_tools, &new.deny_tools),
     ];
     for (what, before, after) in lists {
         let has = |rules: &[Rule], pattern: &str| rules.iter().any(|r| r.pattern == pattern);
@@ -332,6 +348,20 @@ mod tests {
         assert_eq!(broken.status().map(|(_, t)| t), Some(Tone::Bad));
         assert!(broken.lines().iter().any(|(_, l)| l.contains("every action asks")));
         assert_eq!(PolicyView::default().status(), None);
+    }
+
+    #[test]
+    fn the_view_lists_never_send_and_refused_tools() {
+        let view = in_force("```nixxa-policy\nnever_send = [\"vault\"]\ndeny_tools = [\"github.*\"]\n```\n");
+        let lines: Vec<String> = view.lines().into_iter().map(|(_, l)| l).collect();
+        assert!(
+            lines.iter().any(|l| l.contains("Never sent to the model")) && lines.iter().any(|l| l.contains("vault")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Tools refused")) && lines.iter().any(|l| l.contains("github.*")),
+            "{lines:#?}"
+        );
     }
 
     #[test]

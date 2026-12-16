@@ -56,6 +56,11 @@ pub(crate) fn worktrees_dir() -> Option<PathBuf> {
     data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("worktrees"))
 }
 
+/// Where audit exports are written (#4, Stage 14): `<data dir>/nixxa/exports`.
+pub(crate) fn exports_dir() -> Option<PathBuf> {
+    data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("exports"))
+}
+
 /// The background service's socket (Stage 13, D-151): `<data dir>/nixxa/serve.sock`.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn serve_socket() -> Option<PathBuf> {

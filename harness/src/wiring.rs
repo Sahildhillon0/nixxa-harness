@@ -1097,6 +1097,8 @@ pub(crate) mod tests {
                 | UiEvent::SignedIn(_)
                 | UiEvent::AnthropicSignedIn(_)
                 | UiEvent::SessionsListed(_)
+                | UiEvent::Replayed(_)
+                | UiEvent::Exported(_)
                 | UiEvent::UndoDiff { .. }
                 | UiEvent::SessionsFound { .. }
                 | UiEvent::AccountsListed(_)

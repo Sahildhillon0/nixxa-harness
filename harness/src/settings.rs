@@ -6,6 +6,7 @@ use nixxa_contracts::Secret;
 
 pub(crate) const USAGE: &str = "\
 Usage: nixxa [--continue] [--fake] [--attach | --serve | --stop]
+       nixxa --export <session> [--verify <file>]
 
   --continue   Resume the latest conversation started in this directory (a new one if there
                is none).
@@ -16,6 +17,12 @@ Usage: nixxa [--continue] [--fake] [--attach | --serve | --stop]
   --serve      Run the background service in this terminal: it hosts the sessions and
                outlives the TUI (nixxa --stop ends it).
   --stop       End the background service and its sessions.
+  --export <session>
+               Write a stored session's audit export (hash-chained JSONL, Markdown and HTML)
+               to the exports directory, and say where. ctrl-e in the session list does the
+               same, /export for the open session.
+  --verify <file>
+               Check an exported JSONL audit log's hash chain (a removed or edited line shows).
   -h, --help   Show this help.
   -V, --version
 
@@ -46,6 +53,10 @@ pub(crate) struct Settings {
     pub(crate) attach: bool,
     pub(crate) serve: bool,
     pub(crate) stop: bool,
+    /// A stored session to export the audit of, without the TUI (Stage 14).
+    pub(crate) export: Option<String>,
+    /// An exported JSONL audit file to check the chain of (Stage 14).
+    pub(crate) verify: Option<std::path::PathBuf>,
     /// Model override.
     pub(crate) model: Option<String>,
     /// Effort override.
@@ -82,13 +93,22 @@ pub(crate) fn parse(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Parsed, String> {
     let mut settings = Settings::default();
-    for arg in args {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fake" => settings.fake = true,
             "--continue" | "-c" => settings.resume_latest = true,
             "--attach" => settings.attach = true,
             "--serve" => settings.serve = true,
             "--stop" => settings.stop = true,
+            "--export" => match args.next() {
+                Some(session) => settings.export = Some(session),
+                None => return Err(format!("--export needs a session id\n\n{USAGE}")),
+            },
+            "--verify" => match args.next() {
+                Some(file) => settings.verify = Some(file.into()),
+                None => return Err(format!("--verify needs a file\n\n{USAGE}")),
+            },
             "-h" | "--help" => return Ok(Parsed::Help),
             "-V" | "--version" => return Ok(Parsed::Version),
             other => return Err(format!("unknown argument `{other}`\n\n{USAGE}")),
@@ -181,6 +201,16 @@ mod tests {
         let both = run(&["-c", "--fake"], &[]).unwrap();
         assert!(both.resume_latest && both.fake);
         assert!(USAGE.contains("--continue"), "--help lists it");
+    }
+
+    #[test]
+    fn the_audit_flags_take_a_value() {
+        let settings = run(&["--export", "s1", "--verify", "audit.jsonl"], &[]).unwrap();
+        assert_eq!(settings.export.as_deref(), Some("s1"));
+        assert_eq!(settings.verify.as_deref(), Some(std::path::Path::new("audit.jsonl")));
+        assert!(parse(["--export".to_string()], &env(&[])).unwrap_err().contains("needs a session"));
+        assert!(parse(["--verify".to_string()], &env(&[])).unwrap_err().contains("needs a file"));
+        assert!(USAGE.contains("--export") && USAGE.contains("--verify"), "--help lists both");
     }
 
     #[test]
