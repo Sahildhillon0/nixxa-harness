@@ -13,7 +13,7 @@ use nixxa_contracts::{
     AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalPort, Asking, Brain, BrainError, BrainEvent,
     BrainInfo, BrainStream, CheckpointId, Context, Diagnostic, EntryState, Event, EventSink, FileChange, Intent, JobId,
     Knowledge, KnowledgeAction, KnowledgeEntry, KnowledgeError, Message, NetworkAccess, NewSession, Observation,
-    Outcome, Plan, PlanStep, PlanVerdict, Position, Primer, ProviderId, Range, Sandbox, SandboxAction,
+    Outcome, Plan, PlanStep, PlanVerdict, Position, Primer, PrimerSection, ProviderId, Range, Sandbox, SandboxAction,
     SandboxActionKind, SandboxCapabilities, SandboxError, SandboxEvent, SearchHit, SessionId, SessionInfo,
     SessionRecord, Severity, SourceId, SourceInfo, SourceStatus, Store, StoreError, Timestamp, ToolSpec, Usage,
     Verdict, WorkspaceDiff, WorkspaceInfo,
@@ -27,13 +27,14 @@ use tokio::time::{Duration, sleep};
 // Brain
 // ---------------------------------------------------------------------------------------------
 
-/// Replays one list of intents per step (then `Done`), with `tokens` of usage each, and keeps
-/// every context.
+/// Replays one list of intents per step (then `Done`), with `tokens` of usage each (and `cost`
+/// per step, if given), and keeps every context.
 #[derive(Default)]
 pub struct ScriptedBrain {
     pub steps: Mutex<VecDeque<Vec<Intent>>>,
     pub contexts: Mutex<Vec<Context>>,
     pub tokens: u64,
+    pub cost: Option<u64>,
 }
 
 impl ScriptedBrain {
@@ -59,7 +60,7 @@ impl Brain for ScriptedBrain {
             self.steps.lock().unwrap().pop_front().unwrap_or_else(|| vec![Intent::Done { summary: "done".into() }]);
         let mut events: Vec<Result<BrainEvent, BrainError>> =
             intents.into_iter().map(|intent| Ok(BrainEvent::Intent { intent })).collect();
-        let usage = Usage { input_tokens: self.tokens, output_tokens: 0, cost_micro_usd: None };
+        let usage = Usage { input_tokens: self.tokens, output_tokens: 0, cost_micro_usd: self.cost };
         events.push(Ok(BrainEvent::Usage { usage }));
         Ok(Box::pin(futures::stream::iter(events)))
     }
@@ -535,7 +536,13 @@ impl Knowledge for Notes {
     }
 
     async fn primer(&self, _workspace: &WorkspaceInfo) -> Result<Primer, KnowledgeError> {
-        Ok(Primer::default())
+        Ok(Primer {
+            sections: vec![PrimerSection {
+                source: SourceId::new("notes"),
+                title: "Recent notes".into(),
+                body: "the note".into(),
+            }],
+        })
     }
 
     async fn call(
@@ -674,6 +681,8 @@ pub struct Setup {
     pub sandbox: Arc<FakeSandbox>,
     pub approvals: Approvals,
     pub tokens: u64,
+    /// What the provider says each step cost, if anything.
+    pub cost: Option<u64>,
     pub configure: Box<dyn FnOnce(&mut ControllerConfig)>,
     pub mode: Option<nixxa_contracts::ApprovalMode>,
 }
@@ -685,6 +694,7 @@ impl Default for Setup {
             sandbox: FakeSandbox::new(),
             approvals: Approvals::default(),
             tokens: 0,
+            cost: None,
             configure: Box::new(|_| {}),
             mode: None,
         }
@@ -697,6 +707,7 @@ impl Rig {
             steps: Mutex::new(setup.steps.into()),
             contexts: Mutex::default(),
             tokens: setup.tokens,
+            cost: setup.cost,
         });
         let notes = Arc::new(Notes { calls: Mutex::default() });
         let approvals = Arc::new(setup.approvals);

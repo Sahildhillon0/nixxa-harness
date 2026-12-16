@@ -32,8 +32,37 @@ fn decide(request: &ActionRequest, policy: &ProjectPolicy, root: &Path) -> (Verd
     let action = match &request.action {
         // Nothing to run: refused with the reason, which goes back to the model as the call's result.
         Action::Unavailable { why, .. } => return (Verdict::Deny(why.clone()), Asking::ByMode),
-        // The user's own sources, chosen to need no approval (D-132).
-        Action::Knowledge { .. } => return (Verdict::Allow, Asking::ByMode),
+        // The user's own sources, chosen to need no approval (D-132), unless a project rule
+        // refuses the source or the tool: a refusal, never an ask.
+        Action::Knowledge { action } => {
+            let (source, tool) = match action {
+                KnowledgeAction::Call { source, tool, .. } => (source, Some(tool.as_str())),
+                KnowledgeAction::Record { source, .. } => (source, None),
+            };
+            if let Some(rule) = policy.never_sending(source) {
+                return (
+                    Verdict::Deny(format!(
+                        "refused by the project policy: {source} is set to never be sent to the model ({}), so its \
+                         tools aren't offered and calls to it are refused",
+                        project::rule(rule)
+                    )),
+                    Asking::ByMode,
+                );
+            }
+            if let Some(tool) = tool {
+                if let Some(rule) = policy.denying_tool(source, tool) {
+                    return (
+                        Verdict::Deny(format!(
+                            "refused by the project policy: `{tool}` on {source} matches {}, which is refused in this \
+                             session",
+                            project::rule(rule)
+                        )),
+                        Asking::ByMode,
+                    );
+                }
+            }
+            return (Verdict::Allow, Asking::ByMode);
+        }
         Action::Sandbox { action } => action,
     };
     match action {

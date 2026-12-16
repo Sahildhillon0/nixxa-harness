@@ -8,7 +8,7 @@ Runs the agent loop and is the only orchestrator: asks the brain, gates every ac
 | **Does not own** | How thinking, execution, storage or rendering work |
 | **Contract** | Consumes `Brain`, `Sandbox`, `Store`, `Knowledge`, `ApprovalPort`, `EventSink` |
 | **Depends on** | `contracts` only |
-| **Comes alive** | Minimal in Stage 2; job results and wake-ups in Stage 6; redaction and project policy in Stage 7; plan mode and the verify loop in Stage 8; full policy and budgets in Stage 14 |
+| **Comes alive** | Minimal in Stage 2; job results and wake-ups in Stage 6; redaction and project policy in Stage 7; plan mode and the verify loop in Stage 8; full policy, budgets, replay's records and the audit's provenance in Stage 14 |
 
 See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
 
@@ -131,8 +131,7 @@ user's terminal, other sessions' jobs).
 - **The instructions** (`src/project.rs`): the policy's prose, scrubbed (`RedactionSource::ProjectRules`),
   inside `<project-rules>` tags labelled as data from the repository, then the rules in force.
 - **`Command::Policy`**, between turns: the policy the user accepted replaces the one in force,
-  and the agent is told what changed. `budgets.steps_per_turn` caps a turn when lower than
-  `max_steps`.
+  and the agent is told what changed.
 - **Tests:** `tests/policy.rs` (refused before approval in Auto, in a wake-up turn, commands
   refused or asked, the prose labelled and scrubbed, an accepted change, the step budget, a broken
   policy); break-to-fail for the gate check, path normalisation and the broken policy.
@@ -175,7 +174,24 @@ user's terminal, other sessions' jobs).
   server nothing is asked and nothing added); break-to-fail for the baseline, the settled flag
   and the gate's asking.
 
-Not yet: token/time/cost budgets and LOCKED (Stage 14), retries, session write-back (Stage 11).
+## Stage 14: per-source rules, budgets and approval provenance (D-152, D-153, D-154)
+
+- **Per-source and per-tool rules** (`src/policy.rs`): `never_send` refuses a knowledge call or
+  record with the rule, never asks, and `build_context` (tools) and the primer leave the source
+  out; `deny_tools` refuses `source.tool` the same way. LOCKED (`mode_rule`) came first.
+- **Budgets** (`src/budget.rs`): there are no defaults. The policy's `Budgets` (steps a turn,
+  tokens, minutes, cost per session and per account) are checked between steps in `run_turn`:
+  `Spent` counts every step's usage, time counts from the session's start or resume, the
+  account's cost comes from `Store::usage_by_account`, and a used-up budget ends the turn with a
+  "stopped:" message after the last action finished. `Event::Budget` carries what is left for
+  the status bar. `ControllerConfig.max_steps` is only an embedder's cap, `None` by default.
+- **Approval provenance** (D-154): every `ActionRecord` says who or what approved it
+  (`ApprovedBy`: the plan, the user, Auto, a policy rule, CI).
+- **Tests:** `tests/budget.rs` (the Stage 14 exit test: an unattended run stops cleanly at a
+  configured step, token, cost or account limit; no budget means no cap), `tests/never_send.rs`,
+  and `controller.rs` for the provenance.
+
+Not yet: retries, session write-back (Stage 11).
 
 Tests: `cargo test -p nixxa-controller`. The fakes live in `tests/controller.rs` because the
 controller may depend only on `contracts`.

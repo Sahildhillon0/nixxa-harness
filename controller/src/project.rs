@@ -95,8 +95,30 @@ pub(crate) fn instructions(policy: &ProjectPolicy, prose: &[(String, String, Str
             list(&policy.network)
         ));
     }
+    if !policy.never_send.is_empty() {
+        rules.push(format!(
+            "- These sources are never sent to you: their tools are not offered, their context is not sent, and \
+             calling them is refused: {}",
+            list(&policy.never_send)
+        ));
+    }
+    if !policy.deny_tools.is_empty() {
+        rules.push(format!("- Tools refused: {}", list(&policy.deny_tools)));
+    }
     if let Some(steps) = policy.budgets.steps_per_turn {
         rules.push(format!("- At most {} steps in a turn.", steps.value));
+    }
+    if let Some(tokens) = policy.budgets.tokens_per_session {
+        rules.push(format!("- At most {} tokens in this session.", tokens.value));
+    }
+    if let Some(minutes) = policy.budgets.minutes_per_session {
+        rules.push(format!("- At most {} minutes in this session.", minutes.value));
+    }
+    if let Some(cost) = policy.budgets.cost_per_session {
+        rules.push(format!("- At most ${} in this session.", dollars(cost.value)));
+    }
+    if let Some(cost) = policy.budgets.cost_per_account {
+        rules.push(format!("- At most ${} for this account in all.", dollars(cost.value)));
     }
     for problem in &policy.problems {
         rules.push(format!(
@@ -120,16 +142,23 @@ fn contained(text: &str) -> String {
     text.replace("</project-rules", "&lt;/project-rules").replace("<project-rules", "&lt;project-rules")
 }
 
+/// Millionths of a US dollar as dollars, for instructions.
+pub(crate) fn dollars(micro_usd: u64) -> String {
+    format!("{}.{:02}", micro_usd / 1_000_000, micro_usd / 10_000 % 100)
+}
+
 /// What changed between two policies, one line each, for the agent's note.
 pub(crate) fn changes(old: &ProjectPolicy, new: &ProjectPolicy) -> Vec<String> {
     let mut lines = Vec::new();
-    let lists: [(&str, &[Rule], &[Rule]); 6] = [
+    let lists: [(&str, &[Rule], &[Rule]); 8] = [
         ("protected", &old.protect, &new.protect),
         ("asks before reading", &old.ask_read, &new.ask_read),
         ("commands refused", &old.deny_commands, &new.deny_commands),
         ("commands that ask", &old.ask_commands, &new.ask_commands),
         ("checks", &old.checks, &new.checks),
         ("network requested", &old.network, &new.network),
+        ("never sent", &old.never_send, &new.never_send),
+        ("tools refused", &old.deny_tools, &new.deny_tools),
     ];
     for (what, before, after) in lists {
         let patterns = |rules: &[Rule]| rules.iter().map(|r| r.pattern.clone()).collect::<Vec<_>>();

@@ -7,18 +7,22 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nixxa_contracts::{
-    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalMode, ApprovalPort, Brain, BrainError,
-    BrainEvent, BrainInfo, BrainStream, Content, Context, Event, EventSink, Intent, Knowledge, KnowledgeAction,
-    KnowledgeEntry, KnowledgeError, Message, NetRequest, NetResult, NetworkAccess, NetworkPolicy, NewSession,
-    Observation, Outcome, Primer, PrimerSection, ProviderId, Role, Sandbox, SandboxAction, SandboxActionKind,
-    SandboxCapabilities, SandboxError, SearchHit, SessionId, SessionInfo, SessionRecord, SourceId, SourceInfo,
-    SourceStatus, Store, StoreError, Timestamp, ToolSpec, TurnId, Usage, Verdict, WorkspaceInfo,
+    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalMode, ApprovalPort, ApprovedBy, Brain,
+    BrainError, BrainEvent, BrainInfo, BrainStream, Content, Context, Event, EventSink, Intent, Knowledge,
+    KnowledgeAction, KnowledgeEntry, KnowledgeError, Message, NetRequest, NetResult, NetworkAccess, NetworkPolicy,
+    NewSession, Observation, Outcome, Primer, PrimerSection, ProviderId, Role, Sandbox, SandboxAction,
+    SandboxActionKind, SandboxCapabilities, SandboxError, SearchHit, SessionId, SessionInfo, SessionRecord, SourceId,
+    SourceInfo, SourceStatus, Store, StoreError, Timestamp, ToolSpec, TurnId, Usage, Verdict, WorkspaceInfo,
 };
 use nixxa_controller::scrub::Scrubber;
-use nixxa_controller::{Command, Controller, ControllerConfig, DEFAULT_MAX_STEPS};
+use nixxa_controller::{Command, Controller, ControllerConfig};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep};
+
+/// The step budget the loop tests give a turn, as `AGENTS.md`'s `[budgets]` would: the
+/// controller has none of its own (Stage 14).
+const MAX_STEPS: u32 = 8;
 
 // ---------------------------------------------------------------------------------------------
 // Fakes
@@ -576,7 +580,7 @@ impl Rig {
         store: Arc<MemoryStore>,
         id: &str,
     ) -> Self {
-        Self::launch(brain, approvals, Arc::new(EchoSandbox), DEFAULT_MAX_STEPS, store, Some(SessionId::new(id))).await
+        Self::launch(brain, approvals, Arc::new(EchoSandbox), MAX_STEPS, store, Some(SessionId::new(id))).await
     }
 
     async fn launch(
@@ -600,7 +604,7 @@ impl Rig {
             brain,
             approvals,
             Arc::new(EchoSandbox),
-            DEFAULT_MAX_STEPS,
+            MAX_STEPS,
             Arc::new(MemoryStore::default()),
             None,
             knowledge,
@@ -624,7 +628,7 @@ impl Rig {
             "Reply briefly.",
             Arc::new(Scrubber::with_key([7; 32])),
         );
-        config.max_steps = max_steps;
+        config.max_steps = Some(max_steps);
         config.clock = || Timestamp(0);
         let mut controller =
             Controller::new(brain.clone(), sandbox, store.clone(), knowledge, approvals.clone(), sink.clone(), config);
@@ -745,7 +749,7 @@ async fn happy_path_asks_runs_and_finishes() {
             Ok(BrainEvent::Usage { usage: Usage::default() }),
         ]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     let events = rig.turn("hello").await;
 
     assert_eq!(
@@ -810,7 +814,7 @@ async fn reasoning_is_recorded_in_order_but_never_shown() {
         step(vec![Ok(reasoning()), intent(Intent::Act { request: exec_request("act-1", "echo hi") })]),
         step(vec![intent(Intent::Done { summary: "ok".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     let events = rig.turn("hello").await;
 
     assert!(
@@ -844,7 +848,7 @@ async fn knowledge_actions_route_to_knowledge() {
         step(vec![intent(Intent::Act { request: exec_request("x-1", "echo found") })]),
         step(vec![intent(Intent::Done { summary: "done".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     let events = rig.turn("find it").await;
 
     let finished: Vec<_> = events
@@ -878,7 +882,7 @@ async fn a_knowledge_write_needs_no_approval() {
         step(vec![intent(Intent::Done { summary: "done".into() })]),
     ]);
     let approvals = ScriptedApprovals::answering(vec![Verdict::Deny("no".into())]);
-    let rig = Rig::start(brain, approvals.clone(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, approvals.clone(), Arc::new(EchoSandbox), MAX_STEPS).await;
     let events = rig.turn("note it").await;
 
     assert!(events.iter().any(|e| matches!(
@@ -895,7 +899,7 @@ async fn plan_mode_still_refuses_a_knowledge_write() {
         step(vec![intent(Intent::Act { request: record_request("w-1") })]),
         step(vec![intent(Intent::Done { summary: "done".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.tx.send(Command::Mode(ApprovalMode::Plan)).await.unwrap();
     let events = rig.turn("note it").await;
 
@@ -914,7 +918,7 @@ async fn locked_mode_denies_a_command_and_a_knowledge_write_without_asking() {
         step(vec![intent(Intent::Done { summary: "done".into() })]),
     ]);
     let approvals = ScriptedApprovals::allowing();
-    let rig = Rig::start(brain, approvals.clone(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, approvals.clone(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.tx.send(Command::Mode(ApprovalMode::Locked)).await.unwrap();
     let events = rig.turn("do things").await;
 
@@ -957,6 +961,43 @@ async fn a_knowledge_tool_that_may_change_things_asks_in_ask_mode_only() {
 }
 
 #[tokio::test]
+async fn the_record_says_who_or_what_approved_each_action() {
+    let acting = || {
+        ScriptedBrain::new(vec![
+            step(vec![intent(Intent::Act { request: exec_request("a1", "echo hi") })]),
+            step(vec![intent(Intent::Done { summary: "done".into() })]),
+        ])
+    };
+    // The user answered the prompt.
+    let rig = Rig::start(acting(), ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
+    rig.turn("hello").await;
+    assert_eq!(rig.store.record("s1").actions[0].approved_by, Some(ApprovedBy::User));
+    // Auto approved it without asking.
+    let rig = Rig::start(acting(), ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
+    rig.tx.send(Command::Mode(ApprovalMode::Auto)).await.unwrap();
+    rig.turn("hello").await;
+    assert_eq!(rig.store.record("s1").actions[0].approved_by, Some(ApprovedBy::Auto));
+    // A knowledge call the policy allows without asking.
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(knowledge("k-1", "search"))]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let rig = Rig::start_with_knowledge(brain, ScriptedApprovals::allowing(), Arc::new(FakeKnowledge)).await;
+    rig.turn("use the notes").await;
+    assert!(matches!(rig.store.record("s1").actions[0].approved_by, Some(ApprovedBy::Policy(_))));
+    // A refusal has none.
+    let rig = Rig::start(
+        acting(),
+        ScriptedApprovals::answering(vec![Verdict::Deny("no".into())]),
+        Arc::new(EchoSandbox),
+        MAX_STEPS,
+    )
+    .await;
+    rig.turn("hello").await;
+    assert_eq!(rig.store.record("s1").actions[0].approved_by, None);
+}
+
+#[tokio::test]
 async fn denied_action_is_observed_and_the_turn_continues() {
     let brain = ScriptedBrain::new(vec![
         step(vec![intent(Intent::Act { request: exec_request("act-1", "echo hi") })]),
@@ -966,7 +1007,7 @@ async fn denied_action_is_observed_and_the_turn_continues() {
         brain,
         ScriptedApprovals::answering(vec![Verdict::Deny("no".into())]),
         Arc::new(EchoSandbox),
-        DEFAULT_MAX_STEPS,
+        MAX_STEPS,
     )
     .await;
     let events = rig.turn("hello").await;
@@ -990,7 +1031,7 @@ async fn an_ask_from_the_approval_port_counts_as_a_denial() {
         brain,
         ScriptedApprovals::answering(vec![Verdict::Ask("unsure".into())]),
         Arc::new(EchoSandbox),
-        DEFAULT_MAX_STEPS,
+        MAX_STEPS,
     )
     .await;
     let events = rig.turn("hello").await;
@@ -1002,7 +1043,7 @@ async fn an_ask_from_the_approval_port_counts_as_a_denial() {
 #[tokio::test]
 async fn brain_error_ends_the_turn() {
     let brain = ScriptedBrain::new(vec![step(vec![Err(BrainError::Provider("boom".into()))])]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     let events = rig.turn("hello").await;
 
     // The stream broke before the provider said what the step used: unknown, never free (D-103).
@@ -1022,7 +1063,7 @@ async fn brain_error_ends_the_turn() {
 #[tokio::test]
 async fn a_step_without_an_intent_ends_the_turn() {
     let brain = ScriptedBrain::new(vec![step(vec![Ok(BrainEvent::TextDelta { text: "hm".into() })])]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     let events = rig.turn("hello").await;
 
     assert_eq!(
@@ -1040,7 +1081,7 @@ async fn sandbox_failure_ends_the_turn() {
         ]),
         step(vec![intent(Intent::Done { summary: "never".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(FailingSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(FailingSandbox), MAX_STEPS).await;
     let events = rig.turn("hello").await;
 
     assert_eq!(
@@ -1084,7 +1125,7 @@ async fn the_conversation_carries_across_turns() {
         step(vec![intent(Intent::Say { text: "hi there".into() }), intent(Intent::Done { summary: "greeted".into() })]),
         step(vec![intent(Intent::Done { summary: "still here".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.turn("hello").await;
     let second = rig.turn("again").await;
 
@@ -1103,7 +1144,7 @@ async fn the_done_summary_is_stored_but_never_sent_back_to_the_brain() {
         step(vec![intent(Intent::Say { text: "Hello!".into() }), intent(Intent::Done { summary: "done".into() })]),
         step(vec![intent(Intent::Done { summary: "done".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.turn("hi").await;
     rig.turn("again").await;
 
@@ -1154,7 +1195,7 @@ async fn parallel_actions_are_recorded_together_before_their_results() {
         ]),
         step(vec![intent(Intent::Done { summary: "done".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.turn("go").await;
 
     assert_eq!(
@@ -1177,7 +1218,7 @@ async fn an_interrupt_during_the_first_approval_still_closes_the_second_call() {
         intent(Intent::Act { request: exec_request("a1", "echo one") }),
         intent(Intent::Act { request: exec_request("a2", "echo two") }),
     ])]);
-    let rig = Rig::start(brain, ScriptedApprovals::hanging(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::hanging(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.say("go").await;
     rig.sink.wait(1, |e| matches!(e, Event::ApprovalNeeded { .. })).await;
     rig.tx.send(Command::Interrupt).await.unwrap();
@@ -1203,7 +1244,7 @@ async fn a_failed_first_call_closes_the_calls_after_it() {
         intent(Intent::Act { request: exec_request("a1", "echo one") }),
         intent(Intent::Act { request: exec_request("a2", "echo two") }),
     ])]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(FailingSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(FailingSandbox), MAX_STEPS).await;
     rig.turn("go").await;
 
     let record = rig.store.record("s1");
@@ -1222,7 +1263,7 @@ async fn messages_sent_during_a_turn_are_queued() {
         step(vec![intent(Intent::Done { summary: "first".into() })]),
         step(vec![intent(Intent::Done { summary: "second".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.say("one").await;
     rig.say("two").await;
     rig.sink.wait(2, turn_done).await;
@@ -1251,7 +1292,7 @@ async fn interrupt_cancels_a_streaming_turn_and_the_next_turn_still_runs() {
         Step { events: vec![Ok(BrainEvent::TextDelta { text: "Hold on.".into() })], hang: true },
         step(vec![intent(Intent::Done { summary: "back".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.say("hello").await;
     rig.sink.wait(1, |e| matches!(e, Event::TextDelta { .. })).await;
     rig.tx.send(Command::Interrupt).await.unwrap();
@@ -1286,7 +1327,7 @@ async fn a_switch_thinks_with_the_new_account_from_the_next_turn_and_the_agent_h
         "gemini-3.8-flash",
         vec![step(vec![intent(Intent::Done { summary: "b".into() }), Ok(BrainEvent::Usage { usage: used })])],
     );
-    let rig = Rig::start(first, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(first, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.turn("one").await;
     let work = AccountRef::new("gemini", "work");
     let switch = nixxa_controller::Switch { account: work.clone(), brain: second.clone() };
@@ -1311,7 +1352,7 @@ async fn a_switch_thinks_with_the_new_account_from_the_next_turn_and_the_agent_h
 #[tokio::test]
 async fn interrupt_while_awaiting_approval_records_a_denial() {
     let brain = ScriptedBrain::new(vec![step(vec![intent(Intent::Act { request: exec_request("act-1", "echo hi") })])]);
-    let rig = Rig::start(brain, ScriptedApprovals::hanging(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::hanging(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.say("hello").await;
     rig.sink.wait(1, |e| matches!(e, Event::ApprovalNeeded { .. })).await;
     rig.tx.send(Command::Interrupt).await.unwrap();
@@ -1328,7 +1369,7 @@ async fn interrupt_while_awaiting_approval_records_a_denial() {
 #[tokio::test]
 async fn shutdown_cancels_the_turn_and_ends_the_session() {
     let brain = ScriptedBrain::new(vec![Step { events: Vec::new(), hang: true }]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.say("hello").await;
     rig.sink.wait(1, |e| matches!(e, Event::TurnStarted { .. })).await;
     rig.tx.send(Command::Shutdown).await.unwrap();
@@ -1355,7 +1396,7 @@ async fn done_is_recorded_but_not_announced() {
         intent(Intent::Say { text: "All set.".into() }),
         intent(Intent::Done { summary: "internal summary".into() }),
     ])]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     let events = rig.turn("hello").await;
 
     let shown: Vec<_> = events
@@ -1375,7 +1416,7 @@ async fn interrupt_while_running_an_action_records_a_failure_and_the_next_turn_r
         step(vec![intent(Intent::Act { request: exec_request("act-1", "sleep 100") })]),
         step(vec![intent(Intent::Done { summary: "next".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(HangingSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(HangingSandbox), MAX_STEPS).await;
     rig.say("hello").await;
     rig.sink.wait(1, |e| matches!(e, Event::ActionStarted { .. })).await;
     rig.tx.send(Command::Interrupt).await.unwrap();
@@ -1404,7 +1445,7 @@ async fn interrupt_during_a_slow_store_write_keeps_the_action_whole() {
         brain,
         ScriptedApprovals::allowing(),
         Arc::new(EchoSandbox),
-        DEFAULT_MAX_STEPS,
+        MAX_STEPS,
         MemoryStore::slow_actions(Duration::from_millis(300)),
     )
     .await;
@@ -1619,7 +1660,7 @@ async fn the_agent_is_told_the_network_policy_and_sees_what_was_blocked() {
         step(vec![intent(Intent::Act { request: exec_request("act-1", "curl https://example.com") })]),
         step(vec![intent(Intent::Done { summary: "blocked".into() })]),
     ]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(AllowlistSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(AllowlistSandbox), MAX_STEPS).await;
     rig.turn("fetch it").await;
     let contexts = rig.brain.contexts();
     assert!(contexts[0].instructions.starts_with("Reply briefly.\n\nNetwork: only these hosts are reachable"));
@@ -1639,7 +1680,7 @@ async fn a_note_is_recorded_between_turns_never_inside_one() {
         step(vec![intent(Intent::Done { summary: "again".into() })]),
     ]);
     let approvals = ScriptedApprovals::holding();
-    let rig = Rig::start(brain, approvals.clone(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, approvals.clone(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.say("first").await;
     approvals.wait_asked(1).await;
     // Mid-turn, waiting for approval: the note waits for the turn to end.
@@ -1672,7 +1713,7 @@ async fn a_note_is_recorded_between_turns_never_inside_one() {
 #[tokio::test]
 async fn an_index_the_user_asked_for_reports_every_source_again_and_is_noted_for_the_agent() {
     let brain = ScriptedBrain::new(vec![step(vec![intent(Intent::Done { summary: "done".into() })])]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     let status = |event: &Event| matches!(event, Event::SourceStatus { .. });
     rig.sink.wait(2, status).await;
     rig.tx.send(Command::Index(SourceId::new("notes"))).await.unwrap();
@@ -1699,7 +1740,7 @@ async fn an_index_the_user_asked_for_reports_every_source_again_and_is_noted_for
 #[tokio::test]
 async fn an_index_a_source_cannot_build_is_an_error_for_the_user_and_nothing_for_the_agent() {
     let brain = ScriptedBrain::new(vec![step(vec![intent(Intent::Done { summary: "done".into() })])]);
-    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    let rig = Rig::start(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
     rig.tx.send(Command::Index(SourceId::new("vault"))).await.unwrap();
     rig.sink.wait(1, |event| matches!(event, Event::Error { .. })).await;
     let message = rig.sink.all().into_iter().find_map(|event| match event {
@@ -1842,7 +1883,7 @@ async fn job_rig_over(
     );
     config.clock = || Timestamp(0);
     config.max_wakes = max_wakes;
-    config.max_steps = max_steps;
+    config.max_steps = Some(max_steps);
     config.wake_delay = wake_delay;
     let mut controller = Controller::new(
         brain.clone(),
@@ -1910,8 +1951,7 @@ const J1_NOTE: &str = "Background job: job j1 exited with code 0 after 3.1 s (`c
 #[tokio::test]
 async fn a_job_the_agent_waits_on_wakes_it_once_with_the_sandboxs_words() {
     let brain = ScriptedBrain::new(vec![act(background("a1", "cargo build")), done("building"), done("it built")]);
-    let (rig, sandbox) =
-        job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(50), DEFAULT_MAX_STEPS).await;
+    let (rig, sandbox) = job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(50), MAX_STEPS).await;
     rig.turn("build it in the background").await;
     sandbox.finish("j1", 0);
     rig.sink.wait(2, turn_done).await;
@@ -1938,8 +1978,7 @@ async fn a_job_the_agent_waits_on_wakes_it_once_with_the_sandboxs_words() {
 async fn an_end_during_a_turn_goes_between_steps_never_between_an_action_and_its_result() {
     let brain =
         ScriptedBrain::new(vec![act(background("a1", "cargo build")), act(exec_request("a2", "echo hi")), done("ok")]);
-    let (rig, sandbox) =
-        job_rig(brain, ScriptedApprovals::holding(), 3, Duration::from_millis(50), DEFAULT_MAX_STEPS).await;
+    let (rig, sandbox) = job_rig(brain, ScriptedApprovals::holding(), 3, Duration::from_millis(50), MAX_STEPS).await;
     rig.say("build, then echo").await;
     rig.approvals.wait_asked(1).await;
     rig.approvals.release(Verdict::Allow);
@@ -1968,8 +2007,7 @@ async fn an_end_during_a_turn_goes_between_steps_never_between_an_action_and_its
 #[tokio::test]
 async fn net_requests_and_jobs_the_agent_did_not_start_never_wake_it() {
     let brain = ScriptedBrain::new(vec![act(background("a1", "sleep 99")), done("started")]);
-    let (rig, sandbox) =
-        job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(20), DEFAULT_MAX_STEPS).await;
+    let (rig, sandbox) = job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(20), MAX_STEPS).await;
     rig.turn("start it").await;
     let mut request = blocked_request();
     request.job = Some(nixxa_contracts::JobId::new("j1"));
@@ -1993,8 +2031,7 @@ async fn jobs_ending_close_together_give_one_wake_up() {
         done("both started"),
         done("both done"),
     ]);
-    let (rig, sandbox) =
-        job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(150), DEFAULT_MAX_STEPS).await;
+    let (rig, sandbox) = job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(150), MAX_STEPS).await;
     rig.turn("build and test").await;
     sandbox.finish("j1", 0);
     sleep(Duration::from_millis(40)).await;
@@ -2019,8 +2056,7 @@ async fn wake_ups_in_a_row_are_capped_until_the_user_writes() {
         done("3"),
         done("after the user"),
     ]);
-    let (rig, sandbox) =
-        job_rig(brain, ScriptedApprovals::allowing(), 2, Duration::from_millis(20), DEFAULT_MAX_STEPS).await;
+    let (rig, sandbox) = job_rig(brain, ScriptedApprovals::allowing(), 2, Duration::from_millis(20), MAX_STEPS).await;
     rig.turn("loop").await;
     sandbox.finish("j1", 0);
     rig.sink.wait(2, turn_done).await;
@@ -2044,8 +2080,7 @@ async fn wake_ups_in_a_row_are_capped_until_the_user_writes() {
 #[tokio::test]
 async fn a_user_message_cancels_a_pending_wake_and_the_note_goes_into_its_turn() {
     let brain = ScriptedBrain::new(vec![act(background("a1", "cargo build")), done("started"), done("I see it built")]);
-    let (rig, sandbox) =
-        job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(400), DEFAULT_MAX_STEPS).await;
+    let (rig, sandbox) = job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(400), MAX_STEPS).await;
     rig.turn("build").await;
     sandbox.finish("j1", 0);
     sleep(Duration::from_millis(50)).await;
@@ -2090,8 +2125,7 @@ async fn a_wake_up_turn_still_asks_and_keeps_to_the_step_cap() {
 #[tokio::test]
 async fn a_lost_job_wakes_the_agent_saying_so() {
     let brain = ScriptedBrain::new(vec![act(background("a1", "cargo build")), done("started"), done("it was lost")]);
-    let (rig, sandbox) =
-        job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(20), DEFAULT_MAX_STEPS).await;
+    let (rig, sandbox) = job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(20), MAX_STEPS).await;
     rig.turn("build").await;
     sandbox.lose("j1");
     rig.sink.wait(2, turn_done).await;
@@ -2112,8 +2146,7 @@ async fn a_job_the_agent_stops_itself_never_wakes_it() {
         reason: None,
     };
     let brain = ScriptedBrain::new(vec![act(background("a1", "sleep 99")), act(stop), done("stopped it")]);
-    let (rig, _sandbox) =
-        job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(20), DEFAULT_MAX_STEPS).await;
+    let (rig, _sandbox) = job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(20), MAX_STEPS).await;
     rig.turn("start and stop").await;
     sleep(Duration::from_millis(200)).await;
     assert!(wake_ups(&rig.sink).is_empty());
@@ -2127,8 +2160,7 @@ async fn a_job_the_agent_stops_itself_never_wakes_it() {
 #[tokio::test]
 async fn jobs_that_were_running_are_said_lost_once_on_resume() {
     let brain = ScriptedBrain::new(vec![act(background("a1", "cargo build")), done("started")]);
-    let (rig, _sandbox) =
-        job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(20), DEFAULT_MAX_STEPS).await;
+    let (rig, _sandbox) = job_rig(brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(20), MAX_STEPS).await;
     rig.turn("build").await;
     rig.tx.send(Command::Shutdown).await.unwrap();
     rig.task.await.unwrap();
@@ -2157,15 +2189,8 @@ async fn a_job_that_ends_before_its_start_is_heard_is_still_noted() {
         let brain =
             ScriptedBrain::new(vec![act(background("a1", "cargo biuld")), done("started"), done("it failed at once")]);
         let sandbox = Arc::new(JobSandbox { fails_at_once: true, ..JobSandbox::default() });
-        let (rig, _sandbox) = job_rig_over(
-            sandbox,
-            brain,
-            ScriptedApprovals::allowing(),
-            3,
-            Duration::from_millis(10),
-            DEFAULT_MAX_STEPS,
-        )
-        .await;
+        let (rig, _sandbox) =
+            job_rig_over(sandbox, brain, ScriptedApprovals::allowing(), 3, Duration::from_millis(10), MAX_STEPS).await;
         rig.turn("build it in the background").await;
         let noted = |store: &MemoryStore| {
             system_texts(store).iter().filter(|t| t.contains("job j1 exited with code 127")).count()

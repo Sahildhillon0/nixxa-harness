@@ -226,7 +226,7 @@ async fn a_plan_that_cant_run_goes_back_to_the_agent_never_to_the_user() {
     let rig = Rig::start(Setup {
         configure: Box::new(move |config| {
             config.policy = policy;
-            config.max_steps = 3;
+            config.max_steps = Some(3);
         }),
         ..planning(vec![
             // A protected path, a file changed since read, an unreadable one, a repeated id.
