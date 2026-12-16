@@ -2,8 +2,8 @@
 
 use super::{T0, account, id, workspace};
 use crate::{
-    AccountRef, AccountUsage, Action, ActionRecord, ActionRequest, Content, Message, NewSession, Observation, Outcome,
-    Role, SandboxAction, SessionId, Store, StoreError, Timestamp, Usage, UsageRecord, Verdict,
+    AccountRef, AccountUsage, Action, ActionRecord, ActionRequest, ApprovedBy, Content, Message, NewSession,
+    Observation, Outcome, Role, SandboxAction, SessionId, Store, StoreError, Timestamp, Usage, UsageRecord, Verdict,
 };
 
 fn new_session(at: Timestamp) -> NewSession {
@@ -51,6 +51,7 @@ async fn appends_keep_order(store: &dyn Store) {
     let record = ActionRecord {
         request,
         verdict: Verdict::Allow,
+        approved_by: Some(ApprovedBy::User),
         observation: Some(observation),
         checkpoint: Some(crate::CheckpointId::new("c1")),
         at: Timestamp(3),
@@ -139,7 +140,14 @@ async fn usage_adds_up_per_account_and_unknown_is_never_zero(store: &dyn Store) 
     assert_eq!(store.usage_by_account().await.unwrap(), expected, "one row per account, across sessions");
     let work_row = &expected.iter().find(|u| u.account == work).unwrap();
     assert_eq!((work_row.cost_micro_usd, work_row.unknown_steps, work_row.steps), (4_000, 1, 2));
+    // One session's own usage, per account (a resumed session's budgets start from it).
+    let mut second_work = AccountUsage::new(work.clone());
+    second_work.add(Some(&priced));
+    second_work.add(None);
+    assert_eq!(store.usage_of_session(&second).await.unwrap(), vec![second_work], "only that session's");
+    assert_eq!(store.usage_of_session(&first).await.unwrap().len(), 2, "both accounts it used");
     let unknown = SessionId::new("no-such-session");
+    assert!(store.usage_of_session(&unknown).await.unwrap().is_empty(), "an unknown session used nothing");
     assert!(matches!(
         store.record_usage(&unknown, record(&work, None)).await,
         Err(StoreError::NotFound(id)) if id == unknown

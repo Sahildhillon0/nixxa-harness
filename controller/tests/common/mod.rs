@@ -13,7 +13,7 @@ use nixxa_contracts::{
     AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalPort, Asking, Brain, BrainError, BrainEvent,
     BrainInfo, BrainStream, CheckpointId, Context, Diagnostic, EntryState, Event, EventSink, FileChange, Intent, JobId,
     Knowledge, KnowledgeAction, KnowledgeEntry, KnowledgeError, Message, NetworkAccess, NewSession, Observation,
-    Outcome, Plan, PlanStep, PlanVerdict, Position, Primer, ProviderId, Range, Sandbox, SandboxAction,
+    Outcome, Plan, PlanStep, PlanVerdict, Position, Primer, PrimerSection, ProviderId, Range, Sandbox, SandboxAction,
     SandboxActionKind, SandboxCapabilities, SandboxError, SandboxEvent, SearchHit, SessionId, SessionInfo,
     SessionRecord, Severity, SourceId, SourceInfo, SourceStatus, Store, StoreError, Timestamp, ToolSpec, Usage,
     Verdict, WorkspaceDiff, WorkspaceInfo,
@@ -27,13 +27,14 @@ use tokio::time::{Duration, sleep};
 // Brain
 // ---------------------------------------------------------------------------------------------
 
-/// Replays one list of intents per step (then `Done`), with `tokens` of usage each, and keeps
-/// every context.
+/// Replays one list of intents per step (then `Done`), with `tokens` of usage each (and `cost`
+/// per step, if given), and keeps every context.
 #[derive(Default)]
 pub struct ScriptedBrain {
     pub steps: Mutex<VecDeque<Vec<Intent>>>,
     pub contexts: Mutex<Vec<Context>>,
     pub tokens: u64,
+    pub cost: Option<u64>,
 }
 
 impl ScriptedBrain {
@@ -59,7 +60,7 @@ impl Brain for ScriptedBrain {
             self.steps.lock().unwrap().pop_front().unwrap_or_else(|| vec![Intent::Done { summary: "done".into() }]);
         let mut events: Vec<Result<BrainEvent, BrainError>> =
             intents.into_iter().map(|intent| Ok(BrainEvent::Intent { intent })).collect();
-        let usage = Usage { input_tokens: self.tokens, output_tokens: 0, cost_micro_usd: None };
+        let usage = Usage { input_tokens: self.tokens, output_tokens: 0, cost_micro_usd: self.cost };
         events.push(Ok(BrainEvent::Usage { usage }));
         Ok(Box::pin(futures::stream::iter(events)))
     }
@@ -150,6 +151,8 @@ pub struct FakeSandbox {
     pub commands: Mutex<HashMap<String, (VecDeque<i32>, String)>>,
     /// Commands that block until the interrupt is sent (for interrupting a plan).
     pub slow: Mutex<Vec<String>>,
+    /// Commands that wait until their gate is opened (`notify_one`), as a real command takes time.
+    pub held: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Workspace versions, by checkpoint.
     checkpoints: Mutex<Vec<u32>>,
     /// Runs language servers: `Diagnostics` reports an error for each line holding `ERROR`.
@@ -179,6 +182,7 @@ impl FakeSandbox {
             files: Mutex::new(HashMap::from([("a.rs".to_string(), 1)])),
             commands: Mutex::default(),
             slow: Mutex::default(),
+            held: Mutex::default(),
             checkpoints: Mutex::default(),
             lsp: false,
             hang_diagnostics: false,
@@ -354,6 +358,10 @@ impl Sandbox for FakeSandbox {
                     // Until the controller drops this call (an interrupt).
                     std::future::pending::<()>().await;
                 }
+                let gate = self.held.lock().unwrap().get(&command).cloned();
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 // `touch <path>` changes a file, as a command can.
                 if let Some(path) = command.strip_prefix("touch ") {
                     self.changed(path);
@@ -507,6 +515,16 @@ impl Store for MemoryStore {
         }
         Ok(rows)
     }
+
+    async fn usage_of_session(
+        &self,
+        id: &nixxa_contracts::SessionId,
+    ) -> Result<Vec<nixxa_contracts::AccountUsage>, StoreError> {
+        let usage = self.usage.lock().unwrap();
+        Ok(nixxa_contracts::AccountUsage::per_account(
+            usage.iter().filter(|(session, _)| session == id).map(|(_, record)| record),
+        ))
+    }
 }
 
 /// `notes`: `search` reads, `write` changes things.
@@ -535,7 +553,13 @@ impl Knowledge for Notes {
     }
 
     async fn primer(&self, _workspace: &WorkspaceInfo) -> Result<Primer, KnowledgeError> {
-        Ok(Primer::default())
+        Ok(Primer {
+            sections: vec![PrimerSection {
+                source: SourceId::new("notes"),
+                title: "Recent notes".into(),
+                body: "the note".into(),
+            }],
+        })
     }
 
     async fn call(
@@ -674,8 +698,14 @@ pub struct Setup {
     pub sandbox: Arc<FakeSandbox>,
     pub approvals: Approvals,
     pub tokens: u64,
+    /// What the provider says each step cost, if anything.
+    pub cost: Option<u64>,
     pub configure: Box<dyn FnOnce(&mut ControllerConfig)>,
     pub mode: Option<nixxa_contracts::ApprovalMode>,
+    /// The store to use (a fresh one when `None`), and a session in it to resume rather than
+    /// start one.
+    pub store: Option<Arc<MemoryStore>>,
+    pub resume: Option<nixxa_contracts::SessionId>,
 }
 
 impl Default for Setup {
@@ -685,8 +715,11 @@ impl Default for Setup {
             sandbox: FakeSandbox::new(),
             approvals: Approvals::default(),
             tokens: 0,
+            cost: None,
             configure: Box::new(|_| {}),
             mode: None,
+            store: None,
+            resume: None,
         }
     }
 }
@@ -697,11 +730,12 @@ impl Rig {
             steps: Mutex::new(setup.steps.into()),
             contexts: Mutex::default(),
             tokens: setup.tokens,
+            cost: setup.cost,
         });
         let notes = Arc::new(Notes { calls: Mutex::default() });
         let approvals = Arc::new(setup.approvals);
         let sink = Arc::new(Sink::default());
-        let store = Arc::new(MemoryStore::default());
+        let store = setup.store.unwrap_or_default();
         let mut config = ControllerConfig::new(
             WorkspaceInfo { name: "demo".into(), root: "/home/u/proj".into() },
             AccountRef::new("scripted", "default"),
@@ -720,7 +754,10 @@ impl Rig {
             sink.clone(),
             config,
         );
-        controller.start_session().await.unwrap();
+        match &setup.resume {
+            Some(id) => drop(controller.resume_session(id).await.unwrap()),
+            None => drop(controller.start_session().await.unwrap()),
+        }
         let (tx, rx) = mpsc::channel(16);
         if let Some(mode) = setup.mode {
             tx.send(Command::Mode(mode)).await.unwrap();

@@ -403,13 +403,26 @@ removes what was created since; an older checkpoint restores after a newer one; 
   `nixxa-sandboxd` is version 8 (`ServiceOpen`/`ServiceInput`/`ServiceClose`, output frames
   with credit-based flow control, like the terminal's).
 
+### Contract changes made in Stage 14
+- **Per-source and per-tool policy (D-152):** `ProjectPolicy.never_send` and
+  `ProjectPolicy.deny_tools` (each a `Rule`, serde default), with `never_sending(source)` and
+  `denying_tool(source, tool)`: source ids and `source.tool` names matched with the same glob
+  matcher as paths. A never-sent source's tools are not offered, its primer is not sent, and its
+  calls and records are refused; a denied tool's calls are refused.
+- **Budgets with no defaults (D-153):** `Budgets.cost_per_session` and `Budgets.cost_per_account`
+  (`Limit<u64>` in millionths of a US dollar, serde default), and `BudgetLeft` (what is left of
+  `steps`, `tokens`, `minutes`, the session's cost and the account's, plus `cost_unknown`),
+  sent as `Event::Budget { left }` at a session's start and after each step.
+- **Approval provenance (D-154):** `ActionRecord.approved_by: Option<ApprovedBy>` (serde
+  default; `User`, `Auto`, `Plan`, `Policy(String)`, `Ci`), which the audit export records. The
+  store conformance suite round-trips it.
+
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
 `feat(contracts)` commit with conformance tests.
 
 | Change | For |
 |---|---|
-| `Verdict` provenance (`user`, `auto`, `plan`, `policy:<rule>`, `ci`) on every `ActionRecord` | audit (#4), CI (#12) |
 | `Event::NetworkRequest` | network log (#1) |
 
 ---
@@ -638,8 +651,8 @@ cloud accounts.
   claude-mem data directory, and never talks to knowledge sources directly. The agent reaches
   them only through the controller.
 - **Your knowledge does go to the LLM provider** whenever it enters the context. The TUI shows
-  when vault or memory content is being sent. A per-source "never send" switch is part of
-  Stage 14 policy.
+  when vault or memory content is being sent. *Since Stage 14 (D-152):* a per-source "never send"
+  switch in the policy keeps a source's tools, primer and calls from the model entirely.
 - **Secrets never enter the sandbox.** API keys live in the host process. The sandbox gets a
   clean environment.
 - **The sandbox enforces its own limits** (CPU, memory, wall time, output size, file system
@@ -895,6 +908,8 @@ their stage.
     - `protect` (globs never written, e.g. `migrations/**`);
     - `ask_read` (globs that ask before reading);
     - `deny_commands` / `ask_commands` (patterns);
+    - `never_send` (sources never sent to the model) / `deny_tools` (`source.tool` patterns
+      refused);
     - `checks` (the test/lint commands for #7);
     - `network` (domains the project asks for);
     - `budgets`.
@@ -910,9 +925,9 @@ their stage.
   protected paths and the directories above them read-only in bubblewrap (the user's terminal
   included), refuses file actions on them in every backend (symlinks resolved), and keeps
   restores off them; This directory is gate-only for commands. The `network` key is a request
-  shown in `ctrl+n`; `checks` are kept for Stage 8; `steps_per_turn` caps a turn now, the other
-  budgets wait for Stage 14. A changed `AGENTS.md` waits for the user's `y` in `ctrl+p`, then
-  restarts the sandbox to mount the new paths.
+  shown in `ctrl+n`; `checks` run the verify loop; every budget is enforced since Stage 14
+  (D-153), and `never_send`/`deny_tools` since D-152. A changed `AGENTS.md` waits for the user's
+  `y` in `ctrl+p`, then restarts the sandbox to mount the new paths.
 
 ### #2 Plan / dry-run mode (contracts + brain + controller + harness)
 - **The mode:** a third approval mode. `shift-tab` cycles Ask → Plan → Auto.
@@ -1016,12 +1031,15 @@ their stage.
 ### #4 Session replay and audit export (db + harness)
 - **What's stored per action:** who or what approved it (user, Auto, plan, a policy rule, CI),
   its network requests, redactions, checkpoints, and when a terminal was used.
+  *Done (D-154): the action record keeps the verdict, `approved_by`, the checkpoint and the observation (with its network requests); redactions are recorded as the placeholders left in the stored text, since a value is never stored.*
 - **Replay** (from the `ctrl-s` list) is a read-only timeline: step through messages, actions,
   diffs and outputs with timestamps.
+  *Done (D-154): `ctrl-v` in the session list; `j`/`k`, `pgup`/`pgdn`, `home`/`end`, `esc`; it only reads the store.*
 - **Export** (`nixxa export <session>` or `/export`):
   - **JSONL:** the audit format. Each record carries the hash of the one before, so edits show.
   - **Markdown or HTML:** for people.
   - Exports keep secrets redacted.
+  *Done (D-154): `ctrl-e` in the list, `/export` for the open session, or `nixxa --export <session>`; written under `<data dir>/nixxa/exports`, verified before writing, and `nixxa --verify <file>` checks the chain.*
 
 ### #11 Editor integration: Agent Client Protocol (harness)
 - **The frontend:** `nixxa acp` runs Nixxa as an ACP agent over stdio JSON-RPC, for editors
@@ -1332,13 +1350,15 @@ Every stage ends with something that runs and a checklist that must be true befo
   - the user reviews both diffs and merges one;
   - a session keeps running after the TUI quits, and re-attaches.
 
-### Stage 14 — Policy, replay and audit
+### Stage 14 — Policy, replay and audit *(done)*
 - Approval modes (adds LOCKED), per-action and per-source rules (including "never send this
   source to the provider"), budgets (steps, tokens, time, cost — per session and per account),
   interrupt, user and project policy layering.
 - Session replay and the audit export (JSONL hash chain, Markdown/HTML) (#4).
+- **Done:** LOCKED mode (`m` cycles it; the controller denies writes, execs and mutating knowledge tools without asking, reads still by the gate); `never_send` and `deny_tools` in the layered policy, enforced at the gate and by leaving a source's tools and primer out (D-152); budgets with no defaults, checked between steps (D-153); the read-only replay from `ctrl-s` and the hash-chained audit export with its verify (D-154).
 - **Exit:** the agent runs unattended within a budget and stops cleanly at the limit, and the
   session's exported audit log shows every action, who approved it, and every network request.
+  *(The tests `controller/tests/budget.rs` and `harness/src/audit.rs`'s stored-session export cover both.)*
 
 ### Stage 15 — Editor and CI
 - `nixxa acp` (#11) and `nixxa run --ci` plus the GitHub Action (#12).

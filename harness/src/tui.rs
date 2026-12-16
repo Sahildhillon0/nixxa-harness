@@ -1816,6 +1816,48 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                         let _ = ui_tx.send(UiEvent::SessionsFound { query, result });
                     });
                 }
+                Effect::LoadReplay(id) => {
+                    // Read-only: the stored session is loaded, never resumed or changed.
+                    let (store, ui_tx) = (store.clone(), ui_tx.clone());
+                    tokio::spawn(async move {
+                        let result = store.load_session(&id).await.map_err(|err| err.to_string());
+                        let _ = ui_tx.send(UiEvent::Replayed(result));
+                    });
+                }
+                Effect::Export(id) => {
+                    let (store, ui_tx) = (store.clone(), ui_tx.clone());
+                    tokio::spawn(async move {
+                        let result = match store.load_session(&id).await {
+                            Err(err) => Err(err.to_string()),
+                            Ok(record) => match paths::exports_dir() {
+                                None => Err("no data directory to write the export in".to_string()),
+                                Some(dir) => {
+                                    let id = record.info.id.to_string();
+                                    tokio::task::spawn_blocking(move || {
+                                        let now = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| nixxa_contracts::Timestamp(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)))
+                                            .unwrap_or(nixxa_contracts::Timestamp(0));
+                                        crate::audit::write(&dir, &record, now).map(|written| {
+                                            format!(
+                                                "Exported session {id} ({} audit records, hash-chained) to {} · {} · {}. \
+                                                 The chain's head is {}: keep it apart from the files to show a later edit.",
+                                                written.records,
+                                                written.jsonl.display(),
+                                                written.markdown.display(),
+                                                written.html.display(),
+                                                written.head
+                                            )
+                                        })
+                                    })
+                                    .await
+                                    .unwrap_or_else(|err| Err(format!("writing the export failed: {err}")))
+                                }
+                            },
+                        };
+                        let _ = ui_tx.send(UiEvent::Exported(result));
+                    });
+                }
                 Effect::Resume(id) => {
                     // The running session is saved as it goes: ending it loses nothing.
                     let ready = tab
@@ -2122,6 +2164,8 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
         UiEvent::Switched(result) => return app.switched(result.map(|switch| switch.account)),
         UiEvent::SessionsListed(result) => app.sessions_listed(result),
         UiEvent::SessionsFound { query, result } => app.sessions_found(&query, result),
+        UiEvent::Replayed(result) => app.replayed(result),
+        UiEvent::Exported(result) => app.exported(result),
         UiEvent::NetworkSet(result) => return app.network_set(result),
         UiEvent::Sandbox(event) => app.sandbox_event(event),
         UiEvent::UndoDiff { checkpoint, result } => app.undo_diff(&checkpoint, result),

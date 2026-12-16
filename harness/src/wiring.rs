@@ -107,8 +107,7 @@ pub(crate) fn controller(
         Arc::new(ChannelSink::new(ui.tx.clone(), ui.generation.clone())),
         {
             let (place, launch) = (workplace.clone(), workspace.clone());
-            let mut instructions = workplace.instructions().to_string();
-            instructions.push_str(&services.instructions);
+            let instructions = session_instructions(workplace, &services);
             let mut config = ControllerConfig::new(workspace, account, instructions, services.scrubber);
             config.policy = workplace.policy();
             config.checks = workplace.checks();
@@ -123,6 +122,17 @@ pub(crate) fn controller(
             config
         },
     )
+}
+
+/// The instructions a session starts with: the place's, then what skills list. A source the
+/// policy sets to never send contributes nothing, its listing included: the listing is
+/// instructions, not a primer, so it is left out here too (D-152).
+pub(crate) fn session_instructions(workplace: &Workplace, services: &Services) -> String {
+    let mut instructions = workplace.instructions().to_string();
+    if workplace.policy().never_sending(&nixxa_contracts::SourceId::new("skills")).is_none() {
+        instructions.push_str(&services.instructions);
+    }
+    instructions
 }
 
 /// The user's MCP servers for a session, their credentials taken from `accounts`. A server that
@@ -1024,6 +1034,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_never_send_sources_skills_listing_is_left_out_of_the_instructions() {
+        let place = sandboxed();
+        let services = Services { instructions: "\nSkills: tidy (yours)".into(), ..test_services() };
+        assert!(session_instructions(&place, &services).contains("Skills: tidy"));
+        place.set_policy(nixxa_contracts::ProjectPolicy {
+            never_send: vec![nixxa_contracts::Rule {
+                pattern: "skills".into(),
+                source: nixxa_contracts::RuleSource {
+                    file: "AGENTS.md".into(),
+                    line: 1,
+                    origin: nixxa_contracts::RuleOrigin::Project,
+                },
+            }],
+            ..nixxa_contracts::ProjectPolicy::default()
+        });
+        assert_eq!(session_instructions(&place, &services), place.instructions());
+    }
+
+    #[test]
     fn workspace_is_named_after_its_directory() {
         let root = std::env::temp_dir().join("nixxa-demo");
         assert_eq!(workspace(&root).name, "nixxa-demo");
@@ -1097,6 +1126,8 @@ pub(crate) mod tests {
                 | UiEvent::SignedIn(_)
                 | UiEvent::AnthropicSignedIn(_)
                 | UiEvent::SessionsListed(_)
+                | UiEvent::Replayed(_)
+                | UiEvent::Exported(_)
                 | UiEvent::UndoDiff { .. }
                 | UiEvent::SessionsFound { .. }
                 | UiEvent::AccountsListed(_)

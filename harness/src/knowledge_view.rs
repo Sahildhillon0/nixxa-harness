@@ -9,13 +9,14 @@ use nixxa_contracts::{SourceId, SourceInfo, SourceStatus};
 
 use crate::policy_view::Tone;
 
-/// One source as the panel shows it: its status when the panel opened, where it lives, and
-/// whether it is on.
+/// One source as the panel shows it: its status when the panel opened, where it lives, whether
+/// it is on, and whether the project policy says it is never sent to the model (Stage 14).
 #[derive(Debug, Clone)]
 pub(crate) struct KnowledgeRow {
     pub(crate) info: SourceInfo,
     pub(crate) detail: String,
     pub(crate) enabled: bool,
+    pub(crate) never_send: bool,
 }
 
 /// What a key in the panel asks for.
@@ -81,6 +82,14 @@ impl KnowledgeView {
             let on = if row.enabled { "on" } else { "off" };
             let tone = if index == self.selected { Tone::Plain } else { Tone::Dim };
             out.push((tone, format!("{marker} {} ({}): {status} · {on}", row.info.name, row.info.id)));
+            if row.never_send {
+                out.push((
+                    Tone::Bad,
+                    "    never sent: the project policy keeps this source from the model (its tools aren't offered \
+                     and calls to it are refused)"
+                        .into(),
+                ));
+            }
             if !row.detail.is_empty() {
                 out.push((Tone::Dim, format!("    {}", row.detail)));
             }
@@ -105,6 +114,7 @@ mod tests {
             info: SourceInfo { id: SourceId::new(id), name: format!("{id} name"), status },
             detail: format!("at {id}"),
             enabled,
+            never_send: false,
         }
     }
 
@@ -120,6 +130,16 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("at vault")), "{lines:#?}");
         assert!(lines.iter().any(|l| l.contains("error: down · off")), "{lines:#?}");
         assert!(lines.iter().any(|l| l.contains("space turn")), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_source_the_policy_never_sends_is_marked() {
+        let mut vault = row("vault", SourceStatus::Ready, true);
+        vault.never_send = true;
+        let view = KnowledgeView::new(vec![vault, row("mem", SourceStatus::Ready, true)]);
+        let lines: Vec<String> = view.lines().into_iter().map(|(_, l)| l).collect();
+        assert!(lines.iter().any(|l| l.contains("never sent")), "{lines:#?}");
+        assert_eq!(lines.iter().filter(|l| l.contains("never sent")).count(), 1, "only that source: {lines:#?}");
     }
 
     #[test]

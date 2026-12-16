@@ -1,8 +1,8 @@
 //! Draws [`App`] with ratatui. Layout and visual language follow DESIGN.md §4.
 
 use nixxa_contracts::{
-    AccountUsage, Action, ActionRequest, ApprovalMode, AuthMethod, KnowledgeAction, NetResult, NetworkAccess,
-    NetworkPolicy, Outcome, SandboxAction, SourceStatus, Timestamp,
+    AccountUsage, Action, ActionRequest, ApprovalMode, AuthMethod, BudgetLeft, KnowledgeAction, NetResult,
+    NetworkAccess, NetworkPolicy, Outcome, SandboxAction, SourceStatus, Timestamp,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -135,6 +135,7 @@ pub(crate) fn draw_with_tabs(frame: &mut Frame, app: &mut App, titles: &[String]
         draw_setup(frame, app, theme, body);
     }
     draw_sessions(frame, app, theme, body);
+    draw_replay(frame, app, theme, body);
     draw_accounts(frame, app, theme, body);
     draw_profile(frame, app, theme, body);
     draw_network(frame, app, theme, body);
@@ -195,6 +196,11 @@ fn status_line(app: &App, theme: Theme) -> Line<'static> {
     if let Some((text, tone)) = app.policy.status() {
         part(&mut spans, text, tone_style(tone, theme));
     }
+    if let Some(left) = &app.budget_left {
+        if left.any() {
+            part(&mut spans, budget_status(left), theme.pending());
+        }
+    }
     if let Some((text, ok)) = &app.checks_status {
         part(&mut spans, text.clone(), if *ok { theme.ok() } else { theme.bad() });
     }
@@ -229,6 +235,28 @@ fn status_line(app: &App, theme: Theme) -> Line<'static> {
 fn cost(micro_usd: u64, unknown: bool, theme: Theme) -> (String, Style) {
     let dollars = dollars(micro_usd);
     if unknown { (format!("{dollars}+?"), theme.pending()) } else { (dollars, Style::new()) }
+}
+
+/// What is left of the configured budgets, briefly (Stage 14).
+fn budget_status(left: &BudgetLeft) -> String {
+    let tokens = |n: u64| if n >= 1_000 { format!("{:.1}k", n as f64 / 1_000.0) } else { n.to_string() };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(steps) = left.steps {
+        parts.push(format!("{steps} steps"));
+    }
+    if let Some(n) = left.tokens {
+        parts.push(format!("{} tokens", tokens(n)));
+    }
+    if let Some(minutes) = left.minutes {
+        parts.push(format!("{minutes} min"));
+    }
+    if let Some(cost) = left.cost_micro_usd {
+        parts.push(dollars(cost));
+    }
+    if let Some(cost) = left.account_cost_micro_usd {
+        parts.push(format!("{} account", dollars(cost)));
+    }
+    format!("budget: {}{}", parts.join(" · "), if left.cost_unknown { " +?" } else { "" })
 }
 
 /// Dollars to the cent; under a cent but not nothing is `<$0.01`, so a cost never reads as free.
@@ -731,8 +759,12 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
         format!("↑/↓ choose · enter select · 1-{} pick{back} · ctrl-c twice quit", picker.rows().len())
     } else if let Some(keys) = setup_keys {
         keys
+    } else if app.replay.is_some() {
+        "j/k or ↑/↓ step · pgup/pgdn ten · home/end ends · esc close (read-only: it never resumes the session)"
+            .to_string()
     } else if app.sessions.is_some() {
-        "type to search · ↑/↓ choose · enter resume · ctrl-u clear · esc close".to_string()
+        "type to search · ↑/↓ choose · enter resume · ctrl-v replay · ctrl-e export · ctrl-u clear · esc close"
+            .to_string()
     } else if let Some(view) = &app.profile {
         if view.editing.is_some() {
             "type the value (empty: server default) · enter keep · ctrl-u clear · esc cancel".to_string()
@@ -1335,6 +1367,24 @@ fn draw_sessions(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     let lines: Vec<Line> = head.into_iter().chain(body.into_iter().skip(skip).take(room)).collect();
     let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height };
     let block = Block::bordered().title(" Sessions ").border_style(theme.accent());
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The replay of a stored session (#4, Stage 14), over the panes: a read-only timeline. Every
+/// string is the session's own (already scrubbed when stored), through `safe::line`.
+fn draw_replay(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
+    let Some(view) = &app.replay else { return };
+    let width = over.width.min(120);
+    let inner = usize::from(width.saturating_sub(2));
+    let lines: Vec<Line> = view
+        .lines(usize::from(over.height.saturating_sub(2)))
+        .into_iter()
+        .map(|(tone, text)| Line::styled(truncate(&safe::line(&text), inner), tone_style(tone, theme)))
+        .collect();
+    let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height: over.height };
+    let title = format!(" Replay (read-only) · {}/{} ", view.selected + 1, view.len());
+    let block = Block::bordered().title(title).border_style(theme.accent());
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -2931,5 +2981,26 @@ pub(crate) mod tests {
     fn truncate_marks_the_cut() {
         assert_eq!(truncate("hello world", 5), "hell…");
         assert_eq!(truncate("hi", 5), "hi");
+    }
+
+    #[test]
+    fn the_status_bar_shows_what_is_left_of_the_budgets() {
+        let mut app = App::new(false);
+        app.budget_left = Some(BudgetLeft {
+            steps: Some(3),
+            tokens: Some(12_000),
+            minutes: Some(4),
+            cost_micro_usd: Some(1_500_000),
+            account_cost_micro_usd: Some(8_000_000),
+            cost_unknown: true,
+        });
+        let text: String =
+            status_line(&app, Theme { color: false }).spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(text.contains("budget: 3 steps · 12.0k tokens · 4 min · $1.50 · $8.00 account +?"), "{text}");
+        // Nothing configured, nothing shown.
+        app.budget_left = Some(BudgetLeft::default());
+        let text: String =
+            status_line(&app, Theme { color: false }).spans.iter().map(|s| s.content.to_string()).collect();
+        assert!(!text.contains("budget:"), "{text}");
     }
 }

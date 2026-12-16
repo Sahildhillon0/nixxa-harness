@@ -115,6 +115,7 @@ async fn reopening_the_file_returns_everything() {
     let record = ActionRecord {
         request,
         verdict: Verdict::Allow,
+        approved_by: Some(nixxa_contracts::ApprovedBy::User),
         observation: Some(observation),
         checkpoint: Some(nixxa_contracts::CheckpointId::new("run-1.3")),
         at: Timestamp(5),

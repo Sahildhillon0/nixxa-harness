@@ -97,6 +97,16 @@ pub(crate) fn event(event: &Event) {
         Event::UsageUnknown { account } => {
             tracing::info!(account = %safe::line(&account.to_string()), "usage unknown: the step's stream was cut")
         }
+        // What is left of the budgets: numbers only.
+        Event::Budget { left } => tracing::debug!(
+            steps = left.steps,
+            tokens = left.tokens,
+            minutes = left.minutes,
+            cost_micro_usd = left.cost_micro_usd,
+            account_cost_micro_usd = left.account_cost_micro_usd,
+            cost_unknown = left.cost_unknown,
+            "budgets left"
+        ),
         Event::Checkpoint { turn, checkpoint, before } => {
             let before = before.as_ref().map(|id| safe::line(id.as_str())).unwrap_or_default();
             tracing::info!(%turn, checkpoint = %safe::line(checkpoint.as_str()), before, "checkpoint");

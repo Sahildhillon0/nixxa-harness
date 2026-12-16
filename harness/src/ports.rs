@@ -47,6 +47,10 @@ pub(crate) enum UiEvent {
     SessionsListed(Result<Vec<nixxa_contracts::SessionInfo>, String>),
     /// Transcript matches for the session list's query, or why not.
     SessionsFound { query: String, result: Result<Vec<nixxa_contracts::SearchHit>, String> },
+    /// A stored session for the replay, or why it can't be read.
+    Replayed(Result<nixxa_contracts::SessionRecord, String>),
+    /// An audit export was written (where), or why not.
+    Exported(Result<String, String>),
     /// The sandbox now applies this network policy, or why it couldn't.
     NetworkSet(Result<nixxa_contracts::NetworkPolicy, String>),
     /// Something happened in the sandbox (a network request; later, jobs ending).

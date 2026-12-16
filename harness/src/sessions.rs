@@ -21,6 +21,10 @@ pub(crate) enum ListKey {
     Resume(SessionId),
     /// Enter on the session that is already open.
     AlreadyOpen,
+    /// Replay this stored session, read-only (Stage 14).
+    Replay(SessionId),
+    /// Export this stored session's audit (Stage 14).
+    Export(SessionId),
 }
 
 /// One row of the list.
@@ -132,6 +136,17 @@ impl SessionList {
             }
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.selected += 1,
+            // The stored session under the cursor, read-only: replay it, or export its audit.
+            KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(row) = self.rows().get(self.selected) {
+                    return ListKey::Replay(row.info.id.clone());
+                }
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(row) = self.rows().get(self.selected) {
+                    return ListKey::Export(row.info.id.clone());
+                }
+            }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.query.clear();
                 return self.edited();
@@ -181,6 +196,30 @@ pub(crate) fn ago(now: Timestamp, then: Timestamp) -> String {
         1440..2880 => "yesterday".to_string(),
         _ => format!("{} days ago", minutes / 1440),
     }
+}
+
+/// A timestamp exactly, as `YYYY-MM-DD HH:MM:SS UTC`: for the replay and the audit, where when
+/// something happened matters.
+pub(crate) fn stamp(at: Timestamp) -> String {
+    let secs = at.0 / 1_000;
+    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX);
+    let (year, month, day) = civil_from_days(days);
+    let rem = secs % 86_400;
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC", rem / 3_600, rem % 3_600 / 60, rem % 60)
+}
+
+/// The civil date `days` after 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if month <= 2 { year + 1 } else { year }, u32::try_from(month).unwrap_or(0), u32::try_from(day).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -294,6 +333,18 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_v_replays_and_ctrl_e_exports_the_selected_session() {
+        let mut list = listed();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert_eq!(list.key(ctrl('v')), ListKey::Replay(SessionId::new("c")));
+        assert_eq!(list.key(ctrl('e')), ListKey::Export(SessionId::new("c")));
+        list.key(key(KeyCode::Down));
+        assert_eq!(list.key(ctrl('v')), ListKey::Replay(SessionId::new("b")));
+        // A plain letter is still search text, never a command.
+        assert_eq!(list.key(key(KeyCode::Char('v'))), ListKey::Search("v".into()));
+    }
+
+    #[test]
     fn times_are_relative() {
         let min = 60_000;
         assert_eq!(ago(Timestamp(30_000), Timestamp(0)), "just now");
@@ -302,5 +353,12 @@ mod tests {
         assert_eq!(ago(Timestamp(30 * 60 * min), Timestamp(0)), "yesterday");
         assert_eq!(ago(Timestamp(5 * 1440 * min), Timestamp(0)), "5 days ago");
         assert_eq!(ago(Timestamp(0), Timestamp(10)), "just now", "a clock that went back");
+    }
+
+    #[test]
+    fn timestamps_are_shown_in_utc() {
+        assert_eq!(stamp(Timestamp(0)), "1970-01-01 00:00:00 UTC");
+        assert_eq!(stamp(Timestamp(86_400_000)), "1970-01-02 00:00:00 UTC");
+        assert_eq!(stamp(Timestamp(1_700_000_000_000)), "2023-11-14 22:13:20 UTC");
     }
 }

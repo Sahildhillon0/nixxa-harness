@@ -217,11 +217,15 @@ impl Layer for ProjectPolicy {
         self.ask_commands.extend(p.ask_commands);
         self.checks.extend(p.checks);
         self.network.extend(p.network);
+        self.never_send.extend(p.never_send);
+        self.deny_tools.extend(p.deny_tools);
         self.prose.extend(p.prose);
         self.problems.extend(p.problems);
         self.budgets.steps_per_turn = lowest(self.budgets.steps_per_turn, p.budgets.steps_per_turn);
         self.budgets.tokens_per_session = lowest(self.budgets.tokens_per_session, p.budgets.tokens_per_session);
         self.budgets.minutes_per_session = lowest(self.budgets.minutes_per_session, p.budgets.minutes_per_session);
+        self.budgets.cost_per_session = lowest(self.budgets.cost_per_session, p.budgets.cost_per_session);
+        self.budgets.cost_per_account = lowest(self.budgets.cost_per_account, p.budgets.cost_per_account);
     }
 }
 
@@ -249,6 +253,10 @@ struct Raw {
     #[serde(default)]
     network: Vec<toml::Spanned<String>>,
     #[serde(default)]
+    never_send: Vec<toml::Spanned<String>>,
+    #[serde(default)]
+    deny_tools: Vec<toml::Spanned<String>>,
+    #[serde(default)]
     budgets: RawBudgets,
 }
 
@@ -258,6 +266,10 @@ struct RawBudgets {
     steps_per_turn: Option<toml::Spanned<u32>>,
     tokens_per_session: Option<toml::Spanned<u64>>,
     minutes_per_session: Option<toml::Spanned<u64>>,
+    /// US dollars: an integer or a float (converted to millionths).
+    cost_per_session_usd: Option<toml::Spanned<toml::Value>>,
+    /// US dollars, over all of an account's sessions.
+    cost_per_account_usd: Option<toml::Spanned<toml::Value>>,
 }
 
 /// An `AGENTS.md` at `file` (workspace-relative): its prose and its policy block.
@@ -373,6 +385,8 @@ fn parse_toml(file: &str, toml: &str, first_line: u32, origin: RuleOrigin, dir: 
     policy.ask_commands = rules(raw.ask_commands, Kind::Command, &mut problems);
     policy.checks = rules(raw.checks, Kind::Command, &mut problems);
     policy.network = rules(raw.network, Kind::Host, &mut problems);
+    policy.never_send = rules(raw.never_send, Kind::Source, &mut problems);
+    policy.deny_tools = rules(raw.deny_tools, Kind::Tool, &mut problems);
     let limit = |value: Option<toml::Spanned<u64>>, problems: &mut Vec<PolicyProblem>| -> Option<Limit<u64>> {
         let value = value?;
         let line = line_of(value.span().start);
@@ -385,6 +399,29 @@ fn parse_toml(file: &str, toml: &str, first_line: u32, origin: RuleOrigin, dir: 
         }
     };
     let steps = raw.budgets.steps_per_turn.map(|s| toml::Spanned::new(s.span(), u64::from(*s.get_ref())));
+    // A cost is written in US dollars, as a whole number or a fraction, and kept in millionths.
+    let dollars =
+        |value: Option<toml::Spanned<toml::Value>>, problems: &mut Vec<PolicyProblem>| -> Option<Limit<u64>> {
+            let value = value?;
+            let line = line_of(value.span().start);
+            let micros = match value.get_ref() {
+                toml::Value::Integer(dollars) => u64::try_from(*dollars).ok().map(|d| d.saturating_mul(1_000_000)),
+                toml::Value::Float(dollars) if dollars.is_finite() && *dollars >= 0.0 => {
+                    Some((dollars * 1_000_000.0).round() as u64)
+                }
+                _ => None,
+            };
+            match micros {
+                Some(0) | None => {
+                    problems.push(PolicyProblem {
+                        source: source(line),
+                        message: "a cost budget is in US dollars (e.g. 5 or 2.50) and must be more than 0".into(),
+                    });
+                    None
+                }
+                Some(micros) => Some(Limit { value: micros, line, origin }),
+            }
+        };
     policy.budgets = Budgets {
         steps_per_turn: limit(steps, &mut problems).map(|l| Limit {
             value: u32::try_from(l.value).unwrap_or(u32::MAX),
@@ -393,6 +430,8 @@ fn parse_toml(file: &str, toml: &str, first_line: u32, origin: RuleOrigin, dir: 
         }),
         tokens_per_session: limit(raw.budgets.tokens_per_session, &mut problems),
         minutes_per_session: limit(raw.budgets.minutes_per_session, &mut problems),
+        cost_per_session: dollars(raw.budgets.cost_per_session_usd, &mut problems),
+        cost_per_account: dollars(raw.budgets.cost_per_account_usd, &mut problems),
     };
     policy.problems = problems;
     Parsed { policy }
@@ -403,6 +442,10 @@ enum Kind {
     Path,
     Command,
     Host,
+    /// A knowledge source id (e.g. `vault`, `github`): no path separators.
+    Source,
+    /// A tool name as `source.tool` (e.g. `github.*`).
+    Tool,
 }
 
 /// A checked pattern (a nested file's path glob with its directory in front), or why not.
@@ -422,6 +465,13 @@ fn check(pattern: &str, kind: Kind, dir: &str) -> Result<String, String> {
             Ok(if dir.is_empty() { pattern.to_string() } else { format!("{dir}/{pattern}") })
         }
         Kind::Command => Ok(pattern.to_string()),
+        Kind::Source => {
+            if pattern.contains(['/', '\\']) {
+                return Err(format!("`{pattern}` isn't a source id: write it like `vault` or `github`"));
+            }
+            Ok(pattern.to_string())
+        }
+        Kind::Tool => Ok(pattern.to_string()),
         Kind::Host => {
             DomainRule::parse(pattern).map(|rule| rule.to_string()).map_err(|why| format!("`{pattern}`: {why}"))
         }
@@ -494,6 +544,37 @@ mod tests {
 
     fn rule_patterns(rules: &[Rule]) -> Vec<&str> {
         rules.iter().map(|r| r.pattern.as_str()).collect()
+    }
+
+    #[test]
+    fn never_send_deny_tools_and_cost_budgets() {
+        let text = "```nixxa-policy\nnever_send = [\"vault\", \"github\"]\ndeny_tools = [\"github.*\"]\n[budgets]\ncost_per_session_usd = 2.50\ncost_per_account_usd = 10\n```\n";
+        let parsed = parse_project("AGENTS.md", text).policy;
+        assert!(parsed.problems.is_empty(), "{:?}", parsed.problems);
+        assert_eq!(rule_patterns(&parsed.never_send), ["vault", "github"]);
+        assert_eq!(rule_patterns(&parsed.deny_tools), ["github.*"]);
+        assert_eq!(parsed.budgets.cost_per_session.map(|l| l.value), Some(2_500_000), "dollars to millionths");
+        assert_eq!(parsed.budgets.cost_per_account.map(|l| l.value), Some(10_000_000));
+        // Layered with the user's: the lowest cost wins, whichever file set it.
+        let sources = Sources {
+            user: Some(("policy.toml".into(), Ok("[budgets]\ncost_per_session_usd = 1\n".into()))),
+            project: vec![("AGENTS.md".into(), Ok(text.into()))],
+            notes: Vec::new(),
+        };
+        let policy = sources.policy();
+        assert_eq!(policy.budgets.cost_per_session.map(|l| (l.value, l.origin)), Some((1_000_000, RuleOrigin::User)));
+        // A source id isn't a path, and a cost must be a positive number of dollars.
+        for (bad, words) in [
+            ("never_send = [\"a/b\"]\n", "isn't a source id"),
+            ("[budgets]\ncost_per_session_usd = -1\n", "US dollars"),
+            ("[budgets]\ncost_per_session_usd = 0\n", "more than 0"),
+            ("[budgets]\ncost_per_session_usd = \"5\"\n", "US dollars"),
+        ] {
+            let text = format!("```nixxa-policy\n{bad}```\n");
+            let parsed = parse_project("AGENTS.md", &text).policy;
+            assert_eq!(parsed.problems.len(), 1, "{bad}: {:?}", parsed.problems);
+            assert!(parsed.problems[0].message.contains(words), "{bad}: {:?}", parsed.problems);
+        }
     }
 
     #[test]

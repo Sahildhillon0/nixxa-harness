@@ -28,6 +28,7 @@ use crate::notify::{Alert, Channels, Finished, Notifications};
 use crate::place::{Place, PlacePicker};
 use crate::policy_view::{Pending, PolicyKey, PolicyView};
 use crate::profile_view::{ProfileKey, ProfileView};
+use crate::replay::{ReplayKey, ReplayView};
 use crate::sessions::{ListKey, SessionList};
 use crate::setup::Setup;
 use crate::terminal::{self, PaneKey, TerminalPane};
@@ -297,6 +298,10 @@ pub(crate) enum Effect {
     SetNetwork(nixxa_contracts::NetworkPolicy),
     /// End the running session (it is already saved) and continue this stored one.
     Resume(SessionId),
+    /// Read this stored session for the replay view (read-only: it never resumes it).
+    LoadReplay(SessionId),
+    /// Write this stored session's audit export (JSONL, Markdown and HTML).
+    Export(SessionId),
     /// Open the user's terminal in the sandbox, at this size (`ctrl+t`).
     OpenTerminal(TerminalSize),
     /// Bytes for the terminal's shell: what the user typed or pasted there. Never approved,
@@ -346,6 +351,8 @@ pub(crate) struct App {
     /// Some step's cost isn't known (no price for its model, or its stream was cut before the
     /// provider said): the total is a floor (D-103).
     pub(crate) cost_unknown: bool,
+    /// What is left of the configured budgets, as the controller last said (Stage 14).
+    pub(crate) budget_left: Option<nixxa_contracts::BudgetLeft>,
     pub(crate) conversation: Vec<Entry>,
     /// Text streamed for the agent message being written; replaced by the final message.
     pub(crate) streaming: Option<String>,
@@ -394,6 +401,8 @@ pub(crate) struct App {
     pub(crate) root: PathBuf,
     /// The session list (`ctrl-s`), when open.
     pub(crate) sessions: Option<SessionList>,
+    /// The replay of a stored session (#4, Stage 14), when open: read-only, never resumed.
+    pub(crate) replay: Option<ReplayView>,
     /// The accounts screen (`ctrl-a`, D-106).
     pub(crate) accounts: Option<AccountsView>,
     /// A local account's model profile, over the accounts screen (#13, D-110).
@@ -459,6 +468,7 @@ impl App {
             here: false,
             cost_micro_usd: 0,
             cost_unknown: false,
+            budget_left: None,
             conversation: Vec::new(),
             streaming: None,
             queued: VecDeque::new(),
@@ -487,6 +497,7 @@ impl App {
             directory: String::new(),
             root: PathBuf::new(),
             sessions: None,
+            replay: None,
             accounts: None,
             profile: None,
             network: NetworkPanel::default(),
@@ -580,6 +591,25 @@ impl App {
         self.enter_mode(next);
     }
 
+    /// `m`: Ask → Plan → Auto → LOCKED → Ask (Stage 14). Unlike shift-tab, it enters and
+    /// leaves LOCKED; it is the mode key when the input isn't where the keys go. In This
+    /// directory, Auto takes a second press within [`CONFIRM_AUTO_WINDOW`], as with shift-tab.
+    pub(crate) fn cycle_mode(&mut self, now: Instant) -> Vec<Effect> {
+        let next = match self.mode {
+            ApprovalMode::Ask => ApprovalMode::Plan,
+            ApprovalMode::Plan => ApprovalMode::Auto,
+            ApprovalMode::Auto => ApprovalMode::Locked,
+            ApprovalMode::Locked => ApprovalMode::Ask,
+        };
+        if next == ApprovalMode::Auto && self.here && !self.confirming_auto(now) {
+            self.confirm_auto_until = Some(now + CONFIRM_AUTO_WINDOW);
+            self.notice = Some("Auto in your real files, without isolation? Press m again to confirm.".into());
+            return Vec::new();
+        }
+        self.enter_mode(next);
+        vec![Effect::Send(nixxa_controller::Command::Mode(next))]
+    }
+
     /// Enters `mode` and says what it means; Auto also approves any prompt already open.
     fn enter_mode(&mut self, mode: ApprovalMode) {
         self.set_mode(mode);
@@ -599,7 +629,15 @@ impl App {
                     self.auto_approved(&id);
                 }
             }
-            ApprovalMode::Locked => self.notice = Some("LOCKED can't be changed here.".into()),
+            ApprovalMode::Locked => {
+                self.notice = Some("LOCKED mode: the agent may only talk and read. m changes mode.".into());
+                // A prompt still open was asked before LOCKED: it is refused now, not left to a y.
+                while let Some(prompt) = self.approvals.pop_front() {
+                    prompt.answer(Verdict::Deny(
+                        "LOCKED mode: only talking and reading are allowed; press m to change mode".into(),
+                    ));
+                }
+            }
         }
     }
 
@@ -1004,6 +1042,8 @@ impl App {
             },
             // A model on the user's own server costs nothing, even for a step cut short (D-112).
             Event::UsageUnknown { account } => self.cost_unknown |= account.provider.as_str() != crate::wiring::LOCAL,
+            // What is left of the configured budgets, for the status bar (Stage 14).
+            Event::Budget { left } => self.budget_left = Some(left),
             Event::Error { turn, message } => {
                 // A turn that failed (or was refused) leaves no half-written answer behind.
                 if turn.is_some() {
@@ -1238,7 +1278,10 @@ impl App {
             return self.ctrl_c();
         }
         self.last_ctrl_c = None;
-        if key.code != KeyCode::BackTab {
+        // Another key in between cancels a pending Auto confirmation; the mode keys don't.
+        let mode_key = key.code == KeyCode::BackTab
+            || (key.code == KeyCode::Char('m') && key.modifiers.is_empty() && self.focus != Focus::Input);
+        if !mode_key {
             self.confirm_auto_until = None;
         }
         if let Some(picker) = self.place.as_mut() {
@@ -1250,6 +1293,9 @@ impl App {
         }
         if self.setup.is_some() {
             return self.setup_key(key);
+        }
+        if self.replay.is_some() {
+            return self.replay_key(key);
         }
         if self.sessions.is_some() {
             return self.sessions_key(key);
@@ -1311,6 +1357,11 @@ impl App {
                 }
             }
             return Vec::new();
+        }
+        // `m` cycles the mode, LOCKED included (Stage 14), unless the input is where the key
+        // would be typed.
+        if key.code == KeyCode::Char('m') && key.modifiers.is_empty() && self.focus != Focus::Input {
+            return self.cycle_mode(Instant::now());
         }
         if self.approval().is_some() {
             if key.code == KeyCode::BackTab {
@@ -1498,7 +1549,39 @@ impl App {
                 self.sessions = None;
                 vec![Effect::Resume(id)]
             }
+            ListKey::Replay(id) => {
+                self.sessions = None;
+                vec![Effect::LoadReplay(id)]
+            }
+            ListKey::Export(id) => vec![Effect::Export(id)],
         }
+    }
+
+    fn replay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(view) = self.replay.as_mut() else { return Vec::new() };
+        match view.key(key) {
+            ReplayKey::Nothing => Vec::new(),
+            ReplayKey::Close => {
+                self.replay = None;
+                Vec::new()
+            }
+        }
+    }
+
+    /// A stored session arrived for the replay, or why it can't be read.
+    pub(crate) fn replayed(&mut self, result: Result<nixxa_contracts::SessionRecord, String>) {
+        match result {
+            Ok(record) => self.replay = Some(ReplayView::new(record)),
+            Err(why) => self.notice = Some(format!("Couldn't read that session: {why}")),
+        }
+    }
+
+    /// An audit export was written, or why not.
+    pub(crate) fn exported(&mut self, result: Result<String, String>) {
+        self.notice = Some(match result {
+            Ok(done) => done,
+            Err(why) => format!("The export failed: {why}"),
+        });
     }
 
     /// Opens the knowledge panel (`ctrl-k`, D-148) from the statuses the controller last
@@ -1510,7 +1593,8 @@ impl App {
             .map(|info| {
                 let enabled = self.knowledge_sources.as_ref().is_none_or(|sources| sources.is_enabled(&info.id));
                 let detail = self.knowledge_details.get(&info.id).cloned().unwrap_or_default();
-                KnowledgeRow { info: info.clone(), enabled, detail }
+                let never_send = self.policy.policy.never_sending(&info.id).is_some();
+                KnowledgeRow { info: info.clone(), enabled, detail, never_send }
             })
             .collect();
         self.knowledge = Some(KnowledgeView::new(rows));
@@ -1806,6 +1890,17 @@ impl App {
                 return Some(Vec::new());
             }
             "terminal" => return Some(self.toggle_terminal()),
+            "replay" => {
+                self.sessions = Some(SessionList::new(&self.root, self.session.clone()));
+                return Some(vec![Effect::ListSessions]);
+            }
+            "export" => {
+                let Some(id) = self.session.clone() else {
+                    self.notice = Some("No session to export yet.".into());
+                    return Some(Vec::new());
+                };
+                return Some(vec![Effect::Export(id)]);
+            }
             "skills" => {
                 self.skills_command(arguments);
                 return Some(Vec::new());
@@ -2690,6 +2785,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_session_list_replays_and_exports_without_resuming() {
+        let mut app = App::new(false);
+        app.root = std::env::temp_dir().join("here");
+        app.handle_key(ctrl('s'));
+        app.sessions_listed(Ok(vec![stored("old", app.root.clone())]));
+        assert_eq!(app.handle_key(ctrl('v')), vec![Effect::LoadReplay(SessionId::new("old"))]);
+        assert!(app.sessions.is_none(), "the list closes for the replay");
+        // Export keeps the list open.
+        app.handle_key(ctrl('s'));
+        app.sessions_listed(Ok(vec![stored("old", app.root.clone())]));
+        assert_eq!(app.handle_key(ctrl('e')), vec![Effect::Export(SessionId::new("old"))]);
+        assert!(app.sessions.is_some());
+        app.handle_key(key(KeyCode::Esc));
+        // The replay is read-only: it is shown, stepped, and closed, with no effect ever.
+        let record = nixxa_contracts::SessionRecord {
+            info: stored("old", app.root.clone()),
+            messages: vec![Message::text(Role::User, "hi", Timestamp(0))],
+            actions: vec![],
+        };
+        app.replayed(Ok(record));
+        assert!(app.replay.is_some());
+        assert!(app.handle_key(key(KeyCode::Char('j'))).is_empty());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.replay.is_none());
+        app.replayed(Err("gone".into()));
+        assert!(app.notice.as_deref().unwrap().contains("Couldn't read"));
+        app.exported(Ok("Exported".into()));
+        assert_eq!(app.notice.as_deref(), Some("Exported"));
+        app.exported(Err("no room".into()));
+        assert_eq!(app.notice.as_deref(), Some("The export failed: no room"));
+    }
+
+    #[test]
+    fn slash_export_exports_the_open_session_and_slash_replay_opens_the_list() {
+        let mut app = App::new(false);
+        type_text(&mut app, "/export");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.notice.as_deref().unwrap().contains("No session to export"));
+        app.session = Some(SessionId::new("now"));
+        type_text(&mut app, "/export");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), vec![Effect::Export(SessionId::new("now"))]);
+        type_text(&mut app, "/replay");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), vec![Effect::ListSessions]);
+        assert!(app.sessions.is_some());
+    }
+
+    #[test]
     fn starting_over_forgets_the_session_on_screen() {
         let mut app = App::new(false);
         app.apply(Event::Message { turn: turn(), message: Message::text(Role::User, "hi", Timestamp(0)) });
@@ -2958,6 +3100,83 @@ pub(crate) mod tests {
         assert!(!app.network.open);
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.input, "x");
+    }
+
+    #[test]
+    fn m_cycles_every_mode_and_leaves_locked() {
+        let mut app = App::new(false);
+        app.focus = Focus::Conversation;
+        assert_eq!(app.mode, ApprovalMode::Ask);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('m'))),
+            vec![Effect::Send(nixxa_controller::Command::Mode(ApprovalMode::Plan))]
+        );
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.mode, ApprovalMode::Locked);
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.mode, ApprovalMode::Ask, "m leaves LOCKED too");
+        // Shift-tab can't.
+        app.mode = ApprovalMode::Locked;
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.mode, ApprovalMode::Locked);
+        // In the input, m is a letter.
+        app.focus = Focus::Input;
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.input, "m");
+    }
+
+    #[test]
+    fn m_into_auto_in_this_directory_needs_a_second_press_in_time() {
+        let mut app = App::new(true);
+        app.here = true;
+        app.mode = ApprovalMode::Plan;
+        app.focus = Focus::Activity;
+        assert!(app.handle_key(key(KeyCode::Char('m'))).is_empty(), "the first press only asks");
+        assert_eq!(app.mode, ApprovalMode::Plan);
+        assert!(!app.auto.is_on());
+        assert!(app.notice.as_deref().unwrap().contains("confirm"));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('m'))),
+            vec![Effect::Send(nixxa_controller::Command::Mode(ApprovalMode::Auto))],
+            "confirmed"
+        );
+        assert!(app.auto.is_on());
+
+        // Too late, or another key in between: it asks again.
+        let now = Instant::now();
+        app.mode = ApprovalMode::Plan;
+        app.cycle_mode(now);
+        app.cycle_mode(now + CONFIRM_AUTO_WINDOW + Duration::from_millis(1));
+        assert_eq!(app.mode, ApprovalMode::Plan, "too late");
+        app.confirm_auto_until = None;
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.mode, ApprovalMode::Plan, "the confirmation was cancelled by the other key");
+    }
+
+    #[tokio::test]
+    async fn entering_locked_refuses_a_prompt_still_open() {
+        use crate::ports::{TuiApprovals, UiEvent};
+        use nixxa_contracts::ApprovalPort;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(true);
+        let approvals = std::sync::Arc::new(TuiApprovals::new(tx, app.auto.clone()));
+        app.apply(Event::ActionProposed { turn: turn(), request: request("a1") });
+        let asking = {
+            let approvals = approvals.clone();
+            tokio::spawn(async move { approvals.ask(&request("a1"), "why", nixxa_contracts::Asking::Always).await })
+        };
+        let Some(UiEvent::Approval(prompt)) = rx.recv().await else { panic!("expected a prompt") };
+        app.ask(prompt);
+        app.mode = ApprovalMode::Auto;
+        app.focus = Focus::Conversation;
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.mode, ApprovalMode::Locked);
+        assert!(matches!(asking.await.unwrap(), Verdict::Deny(reason) if reason.contains("LOCKED")));
+        assert!(app.approval().is_none(), "no prompt is left to a y");
     }
 
     #[test]

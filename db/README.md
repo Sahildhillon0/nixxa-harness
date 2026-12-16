@@ -31,7 +31,10 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
   and tracked with `PRAGMA user_version`, each in its own transaction (the version is re-read
   inside it, so two instances migrate a new file once). Never edit a released step; add one.
   Messages and action records are stored as their exact JSON (`body`), so every `Content`
-  variant round-trips, `Summary` included (D-056). Real columns only for what is queried:
+  variant round-trips, `Summary` included (D-056). An action record carries its verdict, who
+  approved it (`approved_by`, Stage 14), the checkpoint taken before it and its observation
+  (with the network requests it made), which is what the replay and the audit export read
+  (D-154). Real columns only for what is queried:
   `sessions.started_at` (ordering), `sessions.first_message` (the session list),
   `messages.session_id`/`seq` (append order) and `messages.text` (search).
 - **Search (D-055):** FTS5 (`unicode61`, case- and diacritic-insensitive) over the text of

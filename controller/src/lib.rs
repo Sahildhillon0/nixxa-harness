@@ -21,6 +21,7 @@
 
 #![warn(missing_docs)]
 
+mod budget;
 mod checks;
 mod diagnostics;
 mod jobs;
@@ -40,18 +41,18 @@ use futures::StreamExt;
 use tokio::sync::{mpsc, watch};
 
 use nixxa_contracts::{
-    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalMode, ApprovalPort, Asking, Brain, BrainEvent,
-    CheckpointId, ChecksOutcome, Content, Context, Event, EventSink, Intent, JobId, Knowledge, KnowledgeAction, Limits,
-    Message, NewSession, Observation, Outcome, Plan, PlanOutcome, PlanVerdict, Primer, ProjectPolicy, RedactionSource,
-    Role, Sandbox, SandboxAction, SandboxError, SandboxEvent, SessionId, SessionInfo, SourceId, Store, StoreError,
-    Timestamp, TurnId, Usage, UsageRecord, Verdict, WorkspaceDiff, WorkspaceInfo,
+    AccountRef, Action, ActionId, ActionRecord, ActionRequest, ApprovalMode, ApprovalPort, ApprovedBy, Asking, Brain,
+    BrainEvent, CheckpointId, ChecksOutcome, Content, Context, Event, EventSink, Intent, JobId, Knowledge,
+    KnowledgeAction, Limits, Message, NewSession, Observation, Outcome, Plan, PlanOutcome, PlanVerdict, Primer,
+    ProjectPolicy, RedactionSource, Role, Sandbox, SandboxAction, SandboxError, SandboxEvent, SessionId, SessionInfo,
+    SourceId, Store, StoreError, Timestamp, TurnId, Usage, UsageRecord, Verdict, WorkspaceDiff, WorkspaceInfo,
 };
 
 pub use checks::CheckBudget;
 use scrub::Scrubber;
 
-/// The default hard cap on brain steps per turn.
-pub const DEFAULT_MAX_STEPS: u32 = 8;
+/// Why LOCKED refused an action (Stage 14).
+const LOCKED: &str = "LOCKED mode: only talking and reading are allowed; press m to change mode";
 /// The default cap on turns the controller starts in a row without a user message.
 pub const DEFAULT_MAX_WAKES: u32 = 3;
 /// How long the controller waits, once a job it should wake the agent for has ended, for others
@@ -205,8 +206,9 @@ pub struct ControllerConfig {
     pub account: AccountRef,
     /// The system instructions.
     pub instructions: String,
-    /// Hard cap on brain steps per turn.
-    pub max_steps: u32,
+    /// A hard cap on brain steps per turn, for the embedder (none by default: Stage 14's
+    /// budgets come from the policy, and there is no built-in cap).
+    pub max_steps: Option<u32>,
     /// Source of timestamps for messages and records.
     pub clock: fn() -> Timestamp,
     /// The most turns the controller starts in a row, for ended jobs, without a user message.
@@ -234,7 +236,8 @@ pub struct ControllerConfig {
 }
 
 impl ControllerConfig {
-    /// A config with the default step cap and the system clock.
+    /// A config with the system clock. There is no default step cap: only a configured
+    /// budget limits a turn (Stage 14).
     pub fn new(
         workspace: WorkspaceInfo,
         account: AccountRef,
@@ -245,7 +248,7 @@ impl ControllerConfig {
             workspace,
             account,
             instructions: instructions.into(),
-            max_steps: DEFAULT_MAX_STEPS,
+            max_steps: None,
             clock: system_clock,
             max_wakes: DEFAULT_MAX_WAKES,
             wake_delay: DEFAULT_WAKE_DELAY,
@@ -370,6 +373,8 @@ pub struct Controller {
     edited: Vec<String>,
     /// Whether the agent's repo map is current.
     map: repomap::Freshness,
+    /// What this session has spent, for the budgets (Stage 14).
+    spent: budget::Spent,
 }
 
 impl Controller {
@@ -409,6 +414,7 @@ impl Controller {
             watch: diagnostics::Watch::default(),
             edited: Vec::new(),
             map: repomap::Freshness::default(),
+            spent: budget::Spent::default(),
         }
     }
 
@@ -426,6 +432,8 @@ impl Controller {
             .await?;
         let primer = self.begin(&info.id).await;
         self.session = Some(Session { id: info.id.clone(), primer, conversation: Vec::new() });
+        self.spent = budget::Spent::start();
+        self.report_budget(self.policy_steps()).await;
         Ok(info)
     }
 
@@ -503,9 +511,22 @@ impl Controller {
         self.warn(None, &found, &RedactionSource::ResumedHistory, &[]);
         self.next_turn = turns;
         self.session = Some(Session { id: record.info.id.clone(), primer, conversation });
+        // Tokens and cost go on from what the session had spent (resuming never resets them);
+        // the time counts from the resume.
+        let used = match self.store.usage_of_session(&record.info.id).await {
+            Ok(rows) => Some(rows),
+            Err(err) => {
+                self.emit(Event::Error {
+                    turn: None,
+                    message: format!("could not read what this session had spent: {err}"),
+                });
+                None
+            }
+        };
+        self.spent = budget::Spent::resume(used.as_deref());
         for request in unanswered {
             let observation = Observation::failed(request.id.clone(), QUIT_MID_ACTION);
-            self.finish_action(&turn, request, Verdict::Deny(QUIT_MID_ACTION.into()), observation, None).await;
+            self.finish_action(&turn, request, Verdict::Deny(QUIT_MID_ACTION.into()), None, observation, None).await;
         }
         let mut notice = RESUMED.to_string();
         if record.info.account != self.config.account {
@@ -697,7 +718,7 @@ impl Controller {
     /// Why `plan` can't be shown: its shape, a step the gate refuses, a patch whose file can't be
     /// read or has changed since the agent read it.
     async fn plan_problems(&self, ids: &str, plan: &Plan) -> Vec<String> {
-        let mut reasons = plan::shape(plan, self.max_steps());
+        let mut reasons = plan::shape(plan, self.max_steps().unwrap_or(u32::MAX));
         for step in &plan.steps {
             let request = plan::request(ids, step);
             if let (Verdict::Deny(why), _) = policy::gate(&request, &self.config.policy, &self.config.workspace.root) {
@@ -895,10 +916,67 @@ impl Controller {
         self.spend = checks::Spend::default();
     }
 
-    /// The most steps a turn may take: the controller's cap, or the policy's if lower.
-    fn max_steps(&self) -> u32 {
-        let budget = self.config.policy.budgets.steps_per_turn.map(|limit| limit.value);
-        budget.map_or(self.config.max_steps, |steps| steps.min(self.config.max_steps))
+    /// The most steps a turn may take, if anything sets one: the policy's budget or the
+    /// embedder's cap, whichever is lower. There is no default (Stage 14): with neither, a turn
+    /// runs until the agent is done, and the user can still interrupt it.
+    fn max_steps(&self) -> Option<u32> {
+        let policy = self.policy_steps();
+        match (policy, self.config.max_steps) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The steps a turn may take from the policy alone: what the status bar shows (the
+    /// embedder's own cap isn't a user budget).
+    fn policy_steps(&self) -> Option<u32> {
+        self.config.policy.budgets.steps_per_turn.map(|limit| limit.value)
+    }
+
+    /// The account's cost over all its sessions, from the store, when a per-account cost budget
+    /// is configured; `None` when it isn't, or can't be told.
+    async fn account_cost(&self) -> Option<u64> {
+        self.config.policy.budgets.cost_per_account?;
+        match self.store.usage_by_account().await {
+            Ok(rows) => {
+                Some(rows.iter().filter(|row| row.account == self.config.account).map(|row| row.cost_micro_usd).sum())
+            }
+            Err(err) => {
+                self.emit(Event::Error {
+                    turn: None,
+                    message: format!("could not read what this account has spent: {err}"),
+                });
+                None
+            }
+        }
+    }
+
+    /// Tells the UI what is left of the budgets (the status bar), if any is configured.
+    async fn report_budget(&mut self, steps: Option<u32>) {
+        let budgets = self.config.policy.budgets;
+        let account = self.account_cost().await;
+        let left = self.spent.left(&budgets, steps, account);
+        if left.any() {
+            self.emit(Event::Budget { left });
+        }
+    }
+
+    /// What is left of the budgets, told, and the first one used up, if one is. Checked between
+    /// steps only, so a turn always finishes the action it is in.
+    async fn budget_stop(&mut self, steps: Option<u32>) -> Option<budget::Stop> {
+        let budgets = self.config.policy.budgets;
+        let account = self.account_cost().await;
+        let left = self.spent.left(&budgets, steps, account);
+        if left.any() {
+            self.emit(Event::Budget { left });
+        }
+        self.spent.stop(&budgets, account)
+    }
+
+    /// Ends the turn at a budget, with a message saying so: nothing was cut mid-action.
+    async fn stopped(&mut self, turn: &TurnId, why: &str) {
+        let message = Message::text(Role::System, format!("stopped: {why}"), self.now());
+        self.record_message(turn, message, true).await;
     }
 
     /// Emits the session start events and gathers the primer. A failing primer is reported as
@@ -916,6 +994,8 @@ impl Controller {
         }
         match self.knowledge.primer(&self.config.workspace).await {
             Ok(mut primer) => {
+                // A source set to never be sent contributes nothing to the model's context.
+                primer.sections.retain(|section| self.config.policy.never_sending(&section.source).is_none());
                 // It goes into every request's instructions (D-074).
                 for section in &mut primer.sections {
                     let source = RedactionSource::Knowledge { source: section.source.clone() };
@@ -1301,7 +1381,21 @@ impl Controller {
                 return;
             }
         }
-        for _ in 0..self.max_steps() {
+        // No configured step budget: no cap (the turn is still interruptible). Session
+        // budgets are checked between steps, so an action is never cut.
+        let mut steps = 0u32;
+        loop {
+            let policy_left = self.policy_steps().map(|max| max.saturating_sub(steps));
+            if let Some(stop) = self.budget_stop(policy_left).await {
+                self.stopped(turn, &stop.said()).await;
+                return;
+            }
+            if self.max_steps().is_some_and(|max| steps >= max) {
+                let why = format!("the step budget of {} for this turn ran out", self.max_steps().unwrap_or(0));
+                self.stopped(turn, &why).await;
+                return;
+            }
+            steps += 1;
             match self.step(turn).await {
                 Flow::Continue => {}
                 Flow::Finish => return,
@@ -1312,9 +1406,6 @@ impl Controller {
                 }
             }
         }
-        let notice = format!("stopped: the step budget of {} for this turn ran out", self.max_steps());
-        let message = Message::text(Role::System, notice, self.now());
-        self.record_message(turn, message, true).await;
     }
 
     /// One think step: build the context, stream the brain, then run its actions.
@@ -1357,6 +1448,7 @@ impl Controller {
                 // Usage is always reported, even after the turn has finished, so it is never lost.
                 Ok(BrainEvent::Usage { usage }) => {
                     usage_seen = true;
+                    self.spent.add(&usage);
                     if self.fixing {
                         self.spend.tokens += usage.input_tokens + usage.output_tokens;
                     }
@@ -1461,7 +1553,7 @@ impl Controller {
     async fn close_unrun(&mut self, turn: &TurnId, unrun: VecDeque<ActionRequest>, reason: &str) {
         for request in unrun {
             let observation = Observation::denied(request.id.clone(), reason);
-            self.finish_action(turn, request, Verdict::Deny(reason.into()), observation, None).await;
+            self.finish_action(turn, request, Verdict::Deny(reason.into()), None, observation, None).await;
         }
     }
 
@@ -1479,14 +1571,28 @@ impl Controller {
         let (verdict, asking) = policy::gate(&request, &self.config.policy, &self.config.workspace.root);
         let (verdict, asking) = if approved {
             match verdict {
+                // LOCKED is entered at any time, a running plan included: a step that writes or
+                // runs is refused then, which stops the plan (Stage 14).
+                Verdict::Ask(_) | Verdict::Allow
+                    if self.mode() == ApprovalMode::Locked
+                        && !plan::reads_only(&request.action, &self.knowledge.tools().await) =>
+                {
+                    (Verdict::Deny(LOCKED.into()), Asking::ByMode)
+                }
                 Verdict::Ask(_) => (Verdict::Allow, asking),
                 verdict => (verdict, asking),
             }
         } else {
             self.mode_rule(&request, verdict, asking).await
         };
+        // Whether the human was asked: then their answer is the approval. The mode is taken
+        // as the question is put, so a switch while the prompt is open doesn't change who
+        // answered; a switch into Auto answers the open prompts, so that is Auto's too.
+        let mut asked = false;
+        let mode_asked = self.mode();
         let verdict = match verdict {
             Verdict::Ask(reason) => {
+                asked = true;
                 self.emit(Event::ApprovalNeeded {
                     turn: turn.clone(),
                     request: request.clone(),
@@ -1499,12 +1605,27 @@ impl Controller {
                     None => {
                         let observation = Observation::denied(request.id.clone(), INTERRUPTED);
                         let outcome = observation.outcome.clone();
-                        self.finish_action(turn, request, Verdict::Deny(INTERRUPTED.into()), observation, None).await;
+                        self.finish_action(turn, request, Verdict::Deny(INTERRUPTED.into()), None, observation, None)
+                            .await;
                         return (Flow::Cancelled, outcome);
                     }
                 }
             }
             verdict => verdict,
+        };
+        // Who or what approved it, for the audit (Stage 14): the plan the user approved as a
+        // whole, the human, Auto mode, or the policy that allowed it without asking.
+        let approved_by = match &verdict {
+            Verdict::Allow if approved => Some(ApprovedBy::Plan),
+            Verdict::Allow if asked => Some(
+                if asking == Asking::ByMode && (mode_asked == ApprovalMode::Auto || self.mode() == ApprovalMode::Auto) {
+                    ApprovedBy::Auto
+                } else {
+                    ApprovedBy::User
+                },
+            ),
+            Verdict::Allow => Some(ApprovedBy::Policy(free_rule(&request, self.mode()))),
+            _ => None,
         };
 
         // A checkpoint before anything that can change files, once it may run (D-072).
@@ -1524,7 +1645,7 @@ impl Controller {
                             let observation = Observation::denied(request.id.clone(), INTERRUPTED);
                             let outcome = observation.outcome.clone();
                             let verdict = Verdict::Deny(INTERRUPTED.into());
-                            self.finish_action(turn, request, verdict, observation, None).await;
+                            self.finish_action(turn, request, verdict, None, observation, None).await;
                             return (Flow::Cancelled, outcome);
                         }
                     }
@@ -1564,7 +1685,7 @@ impl Controller {
             }
             _ => None,
         };
-        self.finish_action(turn, request, verdict, observation, checkpoint).await;
+        self.finish_action(turn, request, verdict, approved_by, observation, checkpoint).await;
         if let Some(path) = edited {
             if !self.edited.contains(&path) {
                 self.edited.push(path.clone());
@@ -1590,6 +1711,14 @@ impl Controller {
                     return (Verdict::Ask(reason), Asking::ByMode);
                 }
             }
+        }
+        // LOCKED (Stage 14): talk and read only; anything that writes or runs is denied, not
+        // asked. Reads still go by the gate (a file that holds secrets asks).
+        if self.mode() == ApprovalMode::Locked
+            && !matches!(verdict, Verdict::Deny(_))
+            && !plan::reads_only(&request.action, &self.knowledge.tools().await)
+        {
+            return (Verdict::Deny(LOCKED.into()), Asking::ByMode);
         }
         // An allowed action is let through unless it is Plan mode and it writes (a knowledge write
         // is free in the other modes, D-132).
@@ -1645,11 +1774,13 @@ impl Controller {
     }
 
     /// Records the action and its observation, and feeds the observation back to the brain.
+    /// `approved` says who or what let it run, for the audit (Stage 14).
     async fn finish_action(
         &mut self,
         turn: &TurnId,
         request: ActionRequest,
         verdict: Verdict,
+        approved: Option<ApprovedBy>,
         observation: Observation,
         checkpoint: Option<CheckpointId>,
     ) {
@@ -1659,6 +1790,7 @@ impl Controller {
         let record = self.request_for_record(&request).map(|request| ActionRecord {
             request,
             verdict,
+            approved_by: approved,
             observation: Some(observation.clone()),
             checkpoint,
             at: self.now(),
@@ -1869,6 +2001,8 @@ impl Controller {
     /// Everything the brain needs for one think step.
     async fn build_context(&self) -> Context {
         let mut knowledge_tools = self.knowledge.tools().await;
+        // A source set to never be sent offers no tools: the model can't call what it can't see.
+        knowledge_tools.retain(|tool| self.config.policy.never_sending(&tool.source).is_none());
         let mut sandbox_actions = self.sandbox.capabilities().actions;
         // While planning, only what reads is offered, and a way to propose the plan (D-083).
         let planning = self.mode() == ApprovalMode::Plan;
@@ -1876,10 +2010,12 @@ impl Controller {
             sandbox_actions.retain(|kind| plan::READ_ONLY.contains(kind));
             knowledge_tools.retain(|tool| !tool.mutating);
         }
-        let (session, primer, messages) = match &self.session {
+        let (session, mut primer, messages) = match &self.session {
             Some(s) => (s.id.clone(), s.primer.clone(), s.conversation.clone()),
             None => (SessionId::new(""), Primer::default(), Vec::new()),
         };
+        // A source set to never be sent contributes nothing, also after a policy change mid-session.
+        primer.sections.retain(|section| self.config.policy.never_sending(&section.source).is_none());
         Context {
             session,
             account: self.config.account.clone(),
@@ -2028,6 +2164,17 @@ fn scrub_json(value: &mut serde_json::Value, scrub: &mut dyn FnMut(&str) -> Stri
         serde_json::Value::Array(items) => items.iter_mut().for_each(|item| scrub_json(item, scrub)),
         serde_json::Value::Object(fields) => fields.values_mut().for_each(|field| scrub_json(field, scrub)),
         _ => {}
+    }
+}
+
+/// Why an action the gate allowed without asking was let through, for the audit (Stage 14).
+fn free_rule(request: &ActionRequest, mode: ApprovalMode) -> String {
+    match &request.action {
+        Action::Knowledge { action: KnowledgeAction::Call { .. } } => "knowledge calls need no approval".into(),
+        Action::Knowledge { action: KnowledgeAction::Record { .. } } => "knowledge writes need no approval".into(),
+        Action::Sandbox { action: SandboxAction::RepoMap { .. } } => "the repo map is read-only".into(),
+        _ if mode == ApprovalMode::Plan => "plan mode: reading needs no approval".into(),
+        _ => "the policy allowed it".into(),
     }
 }
 

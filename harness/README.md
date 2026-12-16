@@ -142,7 +142,7 @@ its fake (scripted brain, fake sandbox, in-memory store, fake knowledge).
 | `src/wiring.rs` | Composition root; holds the Stage 2 end-to-end test |
 | `src/place.rs` | The start-up question: the three choices, the second question, blocked choices |
 | `src/workplace.rs` | Builds the chosen place's sandbox and instructions; the workspace guard; finding the daemon |
-| `src/sessions.rs` | The session list (`ctrl-s`): rows, grouping, filtering, keys |
+| `src/sessions.rs` | The session list (`ctrl-s`): rows, grouping, filtering, keys, and the timestamps replay and the audit show |
 | `src/network.rs` | The network settings (`ctrl+n`): modes, presets, hosts, recent requests, keys (D-065) |
 | `src/notify.rs` | Notifications (D-069): presence, the badge, the bell and desktop notifications, their safe text |
 | `src/terminal.rs` | The terminal pane (`ctrl+t`): the VT100 emulator, safe cells, key encoding, scrollback, sharing (D-067) |
@@ -150,6 +150,8 @@ its fake (scripted brain, fake sandbox, in-memory store, fake knowledge).
 | `src/safe.rs` | Makes untrusted text safe to draw (control, C1 and bidi characters made visible) and scrubs each frame |
 | `src/serve.rs` | The background service and its client (`--serve`, `--attach`, `--stop`, `ctrl-q`): the virtual screen, the socket, one client at a time (D-151) |
 | `src/wire.rs` | The service↔client wire: whole frames as rows of styled cells, and input events, as serde enums over newline-delimited JSON (D-151) |
+| `src/replay.rs` | The read-only replay of a stored session (`ctrl-v` in the session list): a stepped timeline of messages and actions (D-154) |
+| `src/audit.rs` | The audit export (hash-chained JSONL, Markdown, HTML), its verify, and `--export`/`--verify` (D-154) |
 | `src/logging.rs` | `tracing` to daily files, metadata only |
 | `src/paths.rs` | Per-OS data directory (Linux XDG, macOS Application Support, Windows `%LOCALAPPDATA%`) |
 
@@ -165,9 +167,10 @@ running is shown dimmed as "(queued)" until its turn starts.
 (default `info`). Metadata only — never message text or action output. If no data directory
 can be found, logging is off and the conversation says so.
 
-Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` focus · `shift-tab` Ask/Auto ·
-`j` `k` / arrows move · `end` back to newest · `ctrl-t` terminal · `ctrl-s` sessions · `ctrl-n` network ·
-`ctrl-k` knowledge · `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit) ·
+Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` focus · `shift-tab` Ask/Plan/Auto ·
+`m` cycle the mode (LOCKED too) · `j` `k` / arrows move · `end` back to newest · `ctrl-t` terminal ·
+`ctrl-s` sessions (`ctrl-v` replay, `ctrl-e` export the chosen one) · `ctrl-n` network ·
+`ctrl-k` knowledge · `ctrl-p` policy · `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit) ·
 `ctrl-g` new tab · `ctrl-w` close tab · `ctrl-1`…`ctrl-9` show a tab · `ctrl-pgup`/`ctrl-pgdn` move ·
 `ctrl-r` worktrees · `ctrl-q` detach from the service.
 
@@ -260,7 +263,11 @@ works (the launch directory, or the copy; none in an empty sandbox) and the user
 `<config dir>/nixxa/policy.toml`, on the host, never through a link, at most 64 KiB each,
 sanitised; the fenced `nixxa-policy` block is the rules (unknown keys and bad TOML are problems
 with their line, and make every action ask), the rest is prose. `Sources::policy` layers them, the
-strictest winning. `Workplace::apply_policy` puts the policy in force on the workplace (every
+strictest winning. Since Stage 14 the block also takes `never_send` (a source's tools, primer,
+skills listing and calls are kept from the model, marked in `ctrl-k`), `deny_tools`
+(`source.tool`) and the cost budgets (`cost_per_session_usd`, `cost_per_account_usd`, in dollars
+on the way in, millionths inside). `Workplace::apply_policy` puts the policy in force on the
+workplace (every
 session it starts gets it) and calls `Sandbox::protect` before the sandbox starts. After every
 turn the files are read again; a change is offered in `policy_view.rs` (`ctrl+p`: `y` accept, `n`
 keep), never applied by itself; accepted, it goes to the controller as `Command::Policy` and to
@@ -268,6 +275,12 @@ the sandbox (which restarts to mount new paths). The hosts the project asks for 
 `ctrl+n`, where `r` adds them to the allowed hosts. The status bar shows `policy: …`.
 `stage_seven_protected_migrations_survive_a_patch_rm_and_mv` is the exit criterion in the real
 sandbox.
+
+**Budgets (Stage 14, D-153):** there are no defaults. What `AGENTS.md`'s `[budgets]` (or your
+`policy.toml`) sets is enforced by the controller, between steps: steps a turn, tokens, minutes
+and cost a session, cost an account. The status bar shows what is left of each (`budget: …`), and
+at the limit the agent stops cleanly with a "stopped:" message. A resumed session's tokens and cost
+go on from what it had spent (the store's usage for it); only its time counts from the resume.
 
 **Your own tools (D-142 to D-144):** `commands.rs` reads Markdown templates from
 `<config dir>/nixxa/commands` and `.nixxa/commands` (`$ARGUMENTS` becomes what you type after the
@@ -295,8 +308,7 @@ a warning when the server hadn't settled, "no language server: why"), and the lo
 kinds. Both places start servers with `LspConfig::default()`; there is no config key yet. A `repo-map` action shows as its budget in tokens, in the pane and in
 the log (D-130).
 
-Not yet: LOCKED and `m` (Stage 14), "allow all" / edit in the prompt (Stage 14),
-the `?` help overlay.
+Not yet: "allow all" / edit in the prompt, the `?` help overlay.
 
 **Knowledge panel (`ctrl-k`, D-148, `knowledge_view.rs`):** every source of the session with
 its status, a line saying where it lives (the claude-mem folder, the vault, the skills folders,
@@ -307,3 +319,20 @@ step, primes nothing, gets no write-back, and shows dimmed in the status bar. It
 session; `[knowledge.<id>]` in `config.toml` (`enabled`, and `path` for `mem` and `vault`)
 keeps a choice. `[mcp.<name>] run = "sandbox"` runs a stdio server inside the sandbox
 (D-147), through `Sandbox::start_service`; only HTTP servers stay on the host.
+
+**LOCKED mode and the finer rules (Stage 14, D-152):** `m` cycles Ask → Plan → Auto → LOCKED
+(and is typed as `m` in the input). LOCKED denies every write, exec and mutating knowledge tool
+without asking; reads still go by the gate. The policy's `never_send` sources are marked in
+`ctrl-k` and listed in `ctrl+p` with `deny_tools` and the budgets.
+
+**Replay and audit (Stage 14, D-154, `replay.rs`, `audit.rs`):** in the session list `ctrl-v`
+opens a stored session as a read-only timeline (messages, plans, and every action with its
+verdict, who approved it, its diff or output, network requests, checkpoint and timestamp),
+stepped with `j`/`k`, `pgup`/`pgdn`, `home`/`end` and closed with `esc`; it never resumes the
+session. `ctrl-e` there (or `/export` for the open one, or `nixxa --export <session>`) writes
+`<data dir>/nixxa/exports/<session>.{jsonl,md,html}`: the JSONL is hash-chained (each record
+carries the SHA-256 of the line before it, and a seal its count), the other two are for people.
+`nixxa --verify <file>` checks a chain, and an export is only written once its own verifies. The
+chain has no key: it shows an accidental or partial change, and a deliberate edit only against the
+head hash that the export and `--verify` print, kept apart from the files. The export directory is
+0700 and the files 0600 on Unix, as the session store is.

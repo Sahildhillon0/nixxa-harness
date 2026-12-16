@@ -58,8 +58,8 @@ pub struct Limit<T> {
     pub origin: RuleOrigin,
 }
 
-/// Budgets the policy sets. Layered, the lowest wins. Only `steps_per_turn` is enforced before
-/// Stage 14; the others are kept and shown.
+/// Budgets the policy sets. Layered, the lowest wins. There are no defaults: a run with no
+/// configured budget has none (Stage 14).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Budgets {
     /// The most think steps in one turn.
@@ -68,6 +68,42 @@ pub struct Budgets {
     pub tokens_per_session: Option<Limit<u64>>,
     /// The longest a session may run, in minutes.
     pub minutes_per_session: Option<Limit<u64>>,
+    /// The most a session may cost, in millionths of a US dollar.
+    #[serde(default)]
+    pub cost_per_session: Option<Limit<u64>>,
+    /// The most an account may cost over all its sessions, in millionths of a US dollar.
+    #[serde(default)]
+    pub cost_per_account: Option<Limit<u64>>,
+}
+
+/// What is left of each configured budget, for the status bar (Stage 14). `None` means that
+/// budget isn't configured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetLeft {
+    /// Steps left in this turn.
+    pub steps: Option<u32>,
+    /// Tokens left in this session.
+    pub tokens: Option<u64>,
+    /// Minutes left in this session, rounded down.
+    pub minutes: Option<u64>,
+    /// Cost left in this session, in millionths of a US dollar.
+    pub cost_micro_usd: Option<u64>,
+    /// Cost left for this account over all its sessions, in millionths of a US dollar.
+    pub account_cost_micro_usd: Option<u64>,
+    /// Some cost isn't known (a step with no price, or one cut short): the cost figures are
+    /// floors, never the whole.
+    pub cost_unknown: bool,
+}
+
+impl BudgetLeft {
+    /// Whether any budget is configured (nothing to show otherwise).
+    pub fn any(&self) -> bool {
+        self.steps.is_some()
+            || self.tokens.is_some()
+            || self.minutes.is_some()
+            || self.cost_micro_usd.is_some()
+            || self.account_cost_micro_usd.is_some()
+    }
 }
 
 /// The prose of one `AGENTS.md`: the project's rules for the agent, in words.
@@ -106,6 +142,13 @@ pub struct ProjectPolicy {
     pub checks: Vec<Rule>,
     /// Domains the project asks to reach: only a request, which the user accepts or not.
     pub network: Vec<Rule>,
+    /// Sources never sent to the model (source-id patterns, e.g. `vault`, `github`): their
+    /// tools aren't offered, their primer isn't sent, and calls or records to them are refused.
+    #[serde(default)]
+    pub never_send: Vec<Rule>,
+    /// Tools refused before any approval (`source.tool` patterns, e.g. `github.*`).
+    #[serde(default)]
+    pub deny_tools: Vec<Rule>,
     /// Budgets.
     pub budgets: Budgets,
     /// The prose of each `AGENTS.md`, root first.
@@ -143,6 +186,18 @@ impl ProjectPolicy {
     /// The `ask_commands` rule `command` matches, if one does.
     pub fn asking_to_run(&self, command: &str) -> Option<&Rule> {
         self.ask_commands.iter().find(|rule| command_matches(&rule.pattern, command))
+    }
+
+    /// The `never_send` rule matching `source`, if one does: its tools are not offered, its
+    /// primer is not sent, and calls or records to it are refused.
+    pub fn never_sending(&self, source: &crate::ids::SourceId) -> Option<&Rule> {
+        self.never_send.iter().find(|rule| glob_matches(&rule.pattern, source.as_str()))
+    }
+
+    /// The `deny_tools` rule matching `source.tool`, if one does.
+    pub fn denying_tool(&self, source: &crate::ids::SourceId, tool: &str) -> Option<&Rule> {
+        let name = format!("{source}.{tool}");
+        self.deny_tools.iter().find(|rule| glob_matches(&rule.pattern, &name))
     }
 }
 
@@ -291,5 +346,22 @@ mod tests {
         assert!(!command_matches("git push", "git pushd"));
         assert!(!command_matches("git push", "echo git push"), "only where a command starts");
         assert!(!command_matches("", "anything"));
+    }
+
+    #[test]
+    fn sources_and_tools_match_by_pattern() {
+        let policy = ProjectPolicy {
+            never_send: vec![rule("vault"), rule("git*")],
+            deny_tools: vec![rule("github.*"), rule("notes.write")],
+            ..ProjectPolicy::default()
+        };
+        let source = |id: &str| crate::ids::SourceId::new(id);
+        assert!(policy.never_sending(&source("vault")).is_some());
+        assert!(policy.never_sending(&source("github")).is_some(), "a wildcard source");
+        assert!(policy.never_sending(&source("mem")).is_none());
+        assert!(policy.denying_tool(&source("github"), "create_issue").is_some());
+        assert!(policy.denying_tool(&source("notes"), "write").is_some());
+        assert!(policy.denying_tool(&source("notes"), "search").is_none());
+        assert!(policy.denying_tool(&source("gitlab"), "create_issue").is_none());
     }
 }
