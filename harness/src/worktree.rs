@@ -205,7 +205,7 @@ fn real(path: &Path) -> PathBuf {
     let mut at = path;
     loop {
         if let Ok(resolved) = at.canonicalize() {
-            let mut out = resolved;
+            let mut out = without_verbatim(resolved);
             for part in rest.iter().rev() {
                 out.push(part);
             }
@@ -219,6 +219,20 @@ fn real(path: &Path) -> PathBuf {
             _ => return path.to_path_buf(),
         }
     }
+}
+
+/// Windows' `canonicalize` gives verbatim paths (`\\?\C:\…`), which git can't use; a drive
+/// path is given back plain. Elsewhere, and for verbatim UNC paths, `path` as it is.
+fn without_verbatim(path: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        if let Some(rest) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
 }
 
 /// The top of the git repository `root` is in, if it is in one.
@@ -436,13 +450,25 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_drive_path_loses_its_verbatim_prefix() {
+        if cfg!(windows) {
+            assert_eq!(without_verbatim(PathBuf::from(r"\\?\C:\Users\x")), PathBuf::from(r"C:\Users\x"));
+            let unc = PathBuf::from(r"\\?\UNC\server\share");
+            assert_eq!(without_verbatim(unc.clone()), unc, "a UNC path stays verbatim");
+        } else {
+            let odd = PathBuf::from(r"\\?\C:\x");
+            assert_eq!(without_verbatim(odd.clone()), odd, "only Windows paths are touched");
+        }
+    }
+
+    #[test]
     fn only_a_git_repository_has_worktrees() {
         if !git_available() {
             eprintln!("SKIPPED: git is not installed");
             return;
         }
         let repo = Repo::new("discover");
-        assert_eq!(repository(repo.path()), Some(repo.path().canonicalize().unwrap()));
+        assert_eq!(repository(repo.path()), Some(real(repo.path())));
         assert!(repository(repo.path()).is_some());
         let plain = std::env::temp_dir().join(format!("nixxa-not-a-repo-{}", std::process::id()));
         std::fs::create_dir_all(&plain).unwrap();
