@@ -122,6 +122,7 @@ impl Sandbox for PlantedSandbox {
             terminal: false,
             checkpoints: false,
             lsp: false,
+            services: false,
             actions: SandboxActionKind::ALL
                 .into_iter()
                 .filter(|kind| !kind.is_lsp() && *kind != SandboxActionKind::RepoMap)
