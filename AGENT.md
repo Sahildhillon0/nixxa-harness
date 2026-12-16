@@ -31,12 +31,17 @@ knowledge MCP client and CodeGraph; D, Context7.
 - PR D, Context7 (merged, PR #44): asked only a library's name, id, topic and language, and its key an
   account's (D-135).
 
-**Stage 14, policy, replay and audit: in progress.**
-- Done: LOCKED mode (`m` cycles it; the controller denies every write or exec and every mutating
-  knowledge tool without asking, reads still go by the gate) and the user's choice of no default
-  budgets (DESIGN §6: only configured budgets will limit a run).
-- Remaining: per-action and per-source rules ("never send this source"), configured budgets
-  (steps, tokens, time, cost), session replay, the audit export.
+**Stage 14, policy, replay and audit: done.**
+- LOCKED mode: `m` cycles it; the controller denies every write or exec and every mutating
+  knowledge tool without asking, reads still go by the gate.
+- Per-source and per-tool rules (D-152): `never_send` (a source's tools aren't offered, its
+  primer isn't sent, its calls are refused) and `deny_tools`, in the layered policy, shown in
+  `ctrl+p` and `ctrl-k`.
+- Budgets, only configured, no defaults (D-153): steps, tokens, minutes and cost per session,
+  cost per account from the store, checked between steps; the controller's built-in step cap is
+  gone.
+- Replay and the audit export (D-154): read-only replay from `ctrl-s` (`ctrl-v`), hash-chained
+  JSONL plus Markdown and HTML (`ctrl-e`, `/export`, `nixxa --export`), and `nixxa --verify`.
 
 **Stage 13, parallel and background agents: done.**
 - Done (D-149): tabs (`ctrl+g` new, `ctrl+w` close, `ctrl+1`…`ctrl+9`, `ctrl+pgup`/`ctrl+pgdn`),

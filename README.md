@@ -63,6 +63,16 @@ Replace one, and the rest never notice.
 > can also outlive the TUI: `nixxa --serve` runs the engine as a background service,
 > `nixxa --attach` joins it (starting it if needed), `ctrl-q` detaches, and `nixxa --stop` ends it.
 >
+> **Stage 14 — Policy, replay and audit: done.** `m` cycles Ask → Plan → Auto → **LOCKED**
+> (talk and read only: writes, exec and mutating knowledge tools are denied without asking).
+> `AGENTS.md` (or your `policy.toml`) can silence a source (`never_send = ["vault"]`: its tools
+> aren't offered, its primer isn't sent, its calls are refused) or one tool (`deny_tools =
+> ["github.*"]`), and set budgets (steps, tokens, minutes, cost per session and per account)
+> with **no defaults**: only what you configure limits a run, checked between actions, and at the
+> limit the agent stops cleanly. `ctrl-s` → `ctrl-v` replays a stored session read-only;
+> `ctrl-e` (or `/export`, or `nixxa --export <session>`) writes a hash-chained JSONL audit plus
+> Markdown and HTML, and `nixxa --verify <file>` checks the chain.
+>
 > **Stage 8 — Plan mode and the verify loop: done.** `shift-tab` now cycles Ask → **Plan**
 > → Auto. In Plan the agent only reads, then proposes the whole change as one **plan**: each edit
 > as its diff, each command as its text. You approve it once, take steps out, edit a command, or
@@ -193,7 +203,7 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 11 | Knowledge — personal | MCP client, **Obsidian vault** + **claude-mem**, cross-OS discovery, session write-back | done |
 | 12 | Extensibility | User-added **MCP servers** (host or sandbox), **skills**, **slash commands**, the **`ctrl-k` knowledge panel** and per-source config | done |
 | 13 | Parallel & background agents | Tabs, **git worktrees** each in its own sandbox with a merge review, **background sessions** in a detachable service | done |
-| 14 | Policy, replay & audit | LOCKED mode, per-source rules, budgets, **session replay**, **audit export** | **in progress** (LOCKED done; rules, budgets, replay and audit export next) |
+| 14 | Policy, replay & audit | LOCKED mode, per-source rules, budgets, **session replay**, **audit export** | **done** |
 | 15 | Editor & CI | **Agent Client Protocol** for editors, **GitHub Action / CI mode** | planned |
 | 16 | Every OS | Sandbox backends for macOS and Windows | planned |
 | 17 | Hardening & release | Config UX, packaging, `v0.1.0` | planned |
