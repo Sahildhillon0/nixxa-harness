@@ -101,27 +101,13 @@ pub(crate) async fn run_service(settings: Settings) -> io::Result<()> {
     let dir = socket.parent().expect("the socket has a directory");
     std::fs::create_dir_all(dir)?;
     set_mode(dir, 0o700)?;
-    // One service per data directory, even when two start at once: a lock file made
-    // atomically, holding its owner's pid. A dead owner's file is taken over.
-    let lock_path = dir.join("serve.lock");
-    let _lock = loop {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-            Ok(mut file) => {
-                use std::io::Write;
-                let _ = writeln!(file, "{}", std::process::id());
-                break file;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let owner: Option<u32> =
-                    std::fs::read_to_string(&lock_path).ok().and_then(|text| text.trim().parse().ok());
-                if owner.is_some_and(pid_alive) {
-                    eprintln!("nixxa: a Nixxa service is already running (or starting) for this data directory");
-                    return Ok(());
-                }
-                let _ = std::fs::remove_file(&lock_path);
-            }
-            Err(err) => return Err(err),
-        }
+    // One service per data directory, even when two start at once: an exclusive `flock` on
+    // a lock file, held for the service's life. The kernel releases it when the service ends
+    // however it ends, so there is no stale lock to take over (and no pid to reuse). The file
+    // itself stays: removing it would let a waiting opener lock an unlinked file.
+    let Some(_lock) = take_service_lock(dir)? else {
+        eprintln!("nixxa: a Nixxa service is already running (or starting) for this data directory");
+        return Ok(());
     };
     if UnixStream::connect(&socket).await.is_ok() {
         eprintln!("nixxa: a Nixxa service is already running for this data directory");
@@ -153,21 +139,19 @@ pub(crate) async fn run_service(settings: Settings) -> io::Result<()> {
     accepting.abort();
     signals.abort();
     let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(&lock_path);
     result
 }
 
-/// Whether a process is alive (`kill -0`, which is a builtin of the shell, so ask the shell).
+/// The service lock in `dir`, held while the returned file is open; `None` when another
+/// process holds it.
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("kill -0 {pid} 2>/dev/null"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+fn take_service_lock(dir: &Path) -> io::Result<Option<std::fs::File>> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("serve.lock"))?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(err) if err == rustix::io::Errno::WOULDBLOCK => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(not(unix))]
@@ -606,10 +590,10 @@ async fn run_client(stream: UnixStream, explicit: bool) -> io::Result<()> {
                     let here = std::env::current_dir().map(|dir| dir.display().to_string()).unwrap_or_default();
                     if directory != here {
                         if !explicit {
-                            note = Some(format!(
+                            // An error, so the launch exits non-zero; printed once the terminal is restored.
+                            break Err(io::Error::other(format!(
                                 "a Nixxa service is running for {directory}, not for this directory: not joining it (nixxa --attach joins it on purpose)"
-                            ));
-                            break Ok(());
+                            )));
                         }
                         note = Some(format!("joining the Nixxa service for {directory}"));
                     }
@@ -704,6 +688,8 @@ mod tests {
     use ratatui::style::Color;
 
     use super::*;
+    #[cfg(not(unix))]
+    use crate::wire::WireFrame;
 
     fn state() -> (Arc<ServiceState>, mpsc::UnboundedReceiver<TermEvent>, mpsc::UnboundedReceiver<()>) {
         let (events, events_rx) = mpsc::unbounded_channel();
@@ -723,6 +709,27 @@ mod tests {
 
     /// The virtual screen publishes the whole buffer on flush, cursor and all, and follows
     /// the attached client's size.
+    #[cfg(unix)]
+    #[test]
+    fn one_service_holds_the_lock_until_it_ends() {
+        let dir = std::env::temp_dir().join(format!("nixxa-serve-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = take_service_lock(&dir).unwrap().expect("the first start takes it");
+        assert!(take_service_lock(&dir).unwrap().is_none(), "a second start at once is refused");
+        drop(first);
+        // Briefly retried: a process another test is starting holds a copy of every descriptor
+        // between its fork and exec (close-on-exec closes it only then).
+        let free = (0..100).any(|_| {
+            let taken = take_service_lock(&dir).unwrap().is_some();
+            if !taken {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            taken
+        });
+        assert!(free, "free again once the first has ended");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_service_screen_publishes_whole_frames() {
         let (state, _, _) = state();

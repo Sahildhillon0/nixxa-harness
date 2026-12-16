@@ -34,6 +34,10 @@ tracing-subscriber = { workspace = true }
 vt100 = "0.15"
 zeroize = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# The background service's lock (`flock`): released by the kernel when the service dies.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+
 [dev-dependencies]
 nixxa-contracts = { workspace = true, features = ["conformance"] }
 nixxa-brain = { workspace = true, features = ["replay"] }

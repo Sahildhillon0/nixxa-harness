@@ -81,16 +81,21 @@ impl Worktrees {
         let common = git(&self.repo, &["rev-parse", "--git-common-dir"])?;
         let common = PathBuf::from(common.trim());
         let common = if common.is_absolute() { common } else { self.repo.join(common) };
-        let wanted = worktree.path.join(".git");
+        // The worktree's own path resolved, but never its `.git`: the agent can make that a
+        // link to another worktree's, and following it would pick that worktree's records.
+        let wanted = real(&worktree.path).join(".git");
         let entries = std::fs::read_dir(common.join("worktrees"))
             .map_err(|err| format!("the repository has no worktree records: {err}"))?;
         for entry in entries.flatten() {
             let dir = entry.path();
             let Ok(said) = std::fs::read_to_string(dir.join("gitdir")) else { continue };
             let said = PathBuf::from(said.trim());
-            let same =
-                said == wanted || matches!((said.canonicalize(), wanted.canonicalize()), (Ok(a), Ok(b)) if a == b);
-            if same {
+            // Resolve only the record's directory (the host wrote it), never the `.git` it names.
+            let said = match (said.parent(), said.file_name()) {
+                (Some(parent), Some(name)) => real(parent).join(name),
+                _ => said,
+            };
+            if said == wanted {
                 return Ok(dir);
             }
         }
@@ -394,6 +399,30 @@ mod tests {
         assert!(!marker.exists(), "the worktree's git config ran a program on the host");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_worktrees_git_linked_to_another_worktree_is_not_taken_for_it() {
+        if !git_available() {
+            eprintln!("SKIPPED: git is not installed");
+            return;
+        }
+        let repo = Repo::new("linked");
+        let trees = trees(&repo);
+        let first = trees.create().unwrap();
+        let second = trees.create().unwrap();
+        // The agent in the first makes its `.git` a link to the second's.
+        std::fs::remove_file(first.path.join(".git")).unwrap();
+        std::os::unix::fs::symlink(second.path.join(".git"), first.path.join(".git")).unwrap();
+        let found = trees.git_dir(&first).unwrap();
+        assert!(found.ends_with("work-1"), "the first's own records, not the second's: {}", found.display());
+        std::fs::write(first.path.join("from-first.txt"), "x\n").unwrap();
+        trees.merge(&first).unwrap();
+        assert!(repo.path().join("from-first.txt").exists(), "the first's work is what was merged");
+        let second_log = git(repo.path(), &["log", "--oneline", &second.branch]).unwrap();
+        assert_eq!(second_log.lines().count(), 1, "nothing landed on the second's branch: {second_log}");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_path_through_a_link_matches_what_git_prints() {
         let root = std::env::temp_dir().join(format!("nixxa-real-{}", std::process::id()));
