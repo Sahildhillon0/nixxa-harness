@@ -263,10 +263,11 @@ works (the launch directory, or the copy; none in an empty sandbox) and the user
 `<config dir>/nixxa/policy.toml`, on the host, never through a link, at most 64 KiB each,
 sanitised; the fenced `nixxa-policy` block is the rules (unknown keys and bad TOML are problems
 with their line, and make every action ask), the rest is prose. `Sources::policy` layers them, the
-strictest winning. Since Stage 14 the block also takes `never_send` (a source's tools, primer and
-calls are kept from the model, marked in `ctrl-k`), `deny_tools` (`source.tool`) and the cost
-budgets (`cost_per_session_usd`, `cost_per_account_usd`, in dollars on the way in, millionths
-inside). `Workplace::apply_policy` puts the policy in force on the workplace (every
+strictest winning. Since Stage 14 the block also takes `never_send` (a source's tools, primer,
+skills listing and calls are kept from the model, marked in `ctrl-k`), `deny_tools`
+(`source.tool`) and the cost budgets (`cost_per_session_usd`, `cost_per_account_usd`, in dollars
+on the way in, millionths inside). `Workplace::apply_policy` puts the policy in force on the
+workplace (every
 session it starts gets it) and calls `Sandbox::protect` before the sandbox starts. After every
 turn the files are read again; a change is offered in `policy_view.rs` (`ctrl+p`: `y` accept, `n`
 keep), never applied by itself; accepted, it goes to the controller as `Command::Policy` and to
