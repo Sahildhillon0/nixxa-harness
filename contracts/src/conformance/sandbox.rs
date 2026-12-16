@@ -9,9 +9,9 @@ use futures::stream::BoxStream;
 
 use super::id;
 use crate::{
-    CheckpointId, DomainRule, Edit, EntryState, JobId, NetworkAccess, NetworkPolicy, OpenTerminal, Outcome, Position,
-    ProtectionKind, Sandbox, SandboxAction, SandboxActionKind, SandboxError, SandboxEvent, TerminalEvent, TerminalSize,
-    WorkspaceDiff,
+    CheckpointId, DomainRule, Edit, EntryState, JobId, NetworkAccess, NetworkPolicy, OpenService, OpenTerminal,
+    Outcome, Position, ProtectionKind, Sandbox, SandboxAction, SandboxActionKind, SandboxError, SandboxEvent,
+    ServiceEvent, ServiceSpec, TerminalEvent, TerminalSize, WorkspaceDiff,
 };
 
 /// The job kinds a backend with jobs must list.
@@ -79,6 +79,10 @@ pub async fn run<S: Sandbox, F: Fn() -> S>(fresh: F) {
     closing_a_terminal_ends_it(&fresh()).await;
     dropping_a_terminal_does_not_wedge(&fresh()).await;
     reset_ends_the_terminal(&fresh()).await;
+    services_are_declared_consistently(&fresh()).await;
+    a_service_echoes_input_and_ends(&fresh()).await;
+    reset_ends_a_service(&fresh()).await;
+    a_service_outlives_commands(&fresh()).await;
     patches_apply_exactly(&fresh()).await;
     patches_refuse_symlinks(&fresh()).await;
     checkpoints_are_declared_consistently(&fresh()).await;
@@ -631,6 +635,119 @@ async fn reset_ends_the_terminal(sandbox: &dyn Sandbox) {
     sandbox.reset().await.expect("reset");
     wait_closed(&mut events, "reset must end the terminal").await;
     assert!(terminal.write(b"echo late\r").await.is_err(), "a terminal ended by reset must refuse input");
+}
+
+// ---- Services ----
+
+/// The program every service scenario starts: it writes its input back.
+fn cat() -> ServiceSpec {
+    ServiceSpec { program: "cat".into(), args: vec![], env: vec![] }
+}
+
+async fn open_service(sandbox: &dyn Sandbox, rule: &str) -> OpenService {
+    match sandbox.start_service(cat()).await {
+        Ok(open) => open,
+        Err(err) => panic!("{rule}: start_service failed: {err:?}"),
+    }
+}
+
+/// Reads `events` until the output so far contains `want`.
+async fn wait_service_output(events: &mut BoxStream<'static, ServiceEvent>, want: &str, rule: &str) {
+    let mut deadline = timer(TERMINAL_PATIENCE);
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains(want) {
+        match futures::future::select(events.next(), &mut deadline).await {
+            Either::Left((Some(ServiceEvent::Output(bytes)), _)) => seen.extend(bytes),
+            Either::Left((Some(ServiceEvent::Closed { reason }), _)) => {
+                panic!("{rule}: the service ended ({reason}) before showing {want:?}")
+            }
+            Either::Left((None, _)) => panic!("{rule}: the service's events ended before showing {want:?}"),
+            Either::Right(_) => {
+                let tail = String::from_utf8_lossy(&seen);
+                let tail: String = tail.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
+                panic!("{rule}: no {want:?} in the service's output (it ends {tail:?})")
+            }
+        }
+    }
+}
+
+/// Reads `events` until [`ServiceEvent::Closed`] and the end of the stream.
+async fn wait_service_closed(events: &mut BoxStream<'static, ServiceEvent>, rule: &str) {
+    let mut deadline = timer(TERMINAL_PATIENCE);
+    let mut reason: Option<String> = None;
+    loop {
+        match futures::future::select(events.next(), &mut deadline).await {
+            Either::Left((Some(ServiceEvent::Output(_)), _)) => {
+                assert!(reason.is_none(), "{rule}: output came after Closed");
+            }
+            Either::Left((Some(ServiceEvent::Closed { reason: why }), _)) => {
+                assert!(reason.is_none(), "{rule}: Closed came twice");
+                assert!(!why.trim().is_empty(), "{rule}: Closed must say why");
+                reason = Some(why);
+            }
+            Either::Left((None, _)) => match reason {
+                Some(_) => return,
+                None => panic!("{rule}: the events ended without Closed"),
+            },
+            Either::Right(_) => panic!("{rule}: the service didn't end"),
+        }
+    }
+}
+
+async fn services_are_declared_consistently(sandbox: &dyn Sandbox) {
+    if sandbox.capabilities().services {
+        return;
+    }
+    let r = sandbox.start_service(cat()).await;
+    assert!(
+        matches!(r, Err(SandboxError::Unsupported(_))),
+        "without services, start_service must be Unsupported, got {:?}",
+        r.map(|_| "a service")
+    );
+}
+
+async fn a_service_echoes_input_and_ends(sandbox: &dyn Sandbox) {
+    if !sandbox.capabilities().services {
+        return;
+    }
+    let rule = "a service must echo its input and end on close";
+    let OpenService { service, mut events } = open_service(sandbox, rule).await;
+    service.write(b"hello nixxa\n").await.expect("write to the service");
+    wait_service_output(&mut events, "hello nixxa", "a service must send its output back").await;
+    service.close().await.expect("close the service");
+    wait_service_closed(&mut events, "closing a service must end it").await;
+    assert!(service.write(b"late\n").await.is_err(), "a closed service's write must fail");
+    service.close().await.expect("closing a closed service does nothing");
+    // A program that isn't there fails at once, or starts and ends at once saying so — never a hang.
+    if let Ok(OpenService { events: mut gone, .. }) =
+        sandbox.start_service(ServiceSpec { program: "nixxa-no-such-program".into(), args: vec![], env: vec![] }).await
+    {
+        wait_service_closed(&mut gone, "a missing program's service must end").await;
+    }
+}
+
+async fn reset_ends_a_service(sandbox: &dyn Sandbox) {
+    if !sandbox.capabilities().services {
+        return;
+    }
+    let OpenService { service, mut events } = open_service(sandbox, "reset must end a service").await;
+    sandbox.reset().await.expect("reset");
+    wait_service_closed(&mut events, "reset must end a service").await;
+    assert!(service.write(b"late\n").await.is_err(), "a service ended by reset must refuse input");
+}
+
+async fn a_service_outlives_commands(sandbox: &dyn Sandbox) {
+    let caps = sandbox.capabilities();
+    if !(caps.services && caps.actions.contains(&SandboxActionKind::Exec)) {
+        return;
+    }
+    let rule = "a service must outlive the agent's commands";
+    let OpenService { service, mut events } = open_service(sandbox, rule).await;
+    sandbox.execute(id(720), sample(SandboxActionKind::Exec)).await.expect("exec");
+    service.write(b"still-here\n").await.unwrap_or_else(|err| panic!("{rule}: {err:?}"));
+    wait_service_output(&mut events, "still-here", rule).await;
+    service.close().await.expect("close the service");
+    wait_service_closed(&mut events, "closing a service must end it").await;
 }
 
 // ---- Patches and checkpoints ----

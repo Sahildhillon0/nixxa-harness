@@ -590,6 +590,7 @@ impl Sandbox for MemSandbox {
             terminal: self.terminal,
             checkpoints: self.checkpoints,
             lsp: self.lsp,
+            services: false,
             actions,
         }
     }

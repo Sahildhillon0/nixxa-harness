@@ -5,8 +5,8 @@ use futures_core::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActionId, CheckpointId, JobId, NetworkAccess, NetworkPolicy, Observation, OpenTerminal, SandboxAction,
-    SandboxActionKind, SandboxError, TerminalSize, Timestamp, WorkspaceDiff,
+    ActionId, CheckpointId, JobId, NetworkAccess, NetworkPolicy, Observation, OpenService, OpenTerminal, SandboxAction,
+    SandboxActionKind, SandboxError, ServiceSpec, TerminalSize, Timestamp, WorkspaceDiff,
 };
 
 /// What a sandbox backend can do.
@@ -33,6 +33,10 @@ pub struct SandboxCapabilities {
     /// none is. Whether there is a server for this project is told by each action's answer.
     #[serde(default)]
     pub lsp: bool,
+    /// Whether [`Sandbox::start_service`] works: a long-lived program spoken to over a byte
+    /// stream, run where commands run (a user-added MCP server, D-147).
+    #[serde(default)]
+    pub services: bool,
     /// Supported action kinds.
     pub actions: Vec<SandboxActionKind>,
 }
@@ -113,6 +117,19 @@ pub enum ProtectionKind {
 ///
 /// Without a terminal, `open_terminal` returns [`SandboxError::Unsupported`] with the reason.
 ///
+/// Services, when [`SandboxCapabilities::services`] is set:
+/// * [`start_service`](Sandbox::start_service) runs the program where commands run (inside
+///   the sandbox when isolated), in the workspace root, with the backend's scrubbed base
+///   environment under the spec's own;
+/// * several services may run at once; a service is not a job of the agent's: it isn't in
+///   the job table, sends no `JobFinished`, and outlives the agent's commands;
+/// * [`Service::close`](crate::Service::close), dropping the handle, and [`reset`](Sandbox::reset)
+///   end it and everything it started, and its events then end with
+///   [`ServiceEvent::Closed`](crate::ServiceEvent::Closed) carrying the tail of its stderr
+///   when it stopped on its own; a closed service's `write` fails.
+///
+/// Without services, `start_service` returns [`SandboxError::Unsupported`] with the reason.
+///
 /// Files: a `ReadFile` answers [`Outcome::File`](crate::Outcome::File), with the hash a
 /// [`SandboxAction::Patch`] sends back (the lowercase hex SHA-256 of the file's raw bytes).
 /// Patches, when [`SandboxActionKind::Patch`] is listed, follow [`SandboxAction::Patch`].
@@ -190,6 +207,13 @@ pub trait Sandbox: Send + Sync {
     async fn open_terminal(&self, size: TerminalSize) -> Result<OpenTerminal, SandboxError> {
         let _ = size;
         Err(SandboxError::Unsupported("this sandbox has no terminal".into()))
+    }
+
+    /// Starts a long-lived program (a service) in the workspace root, spoken to over a byte
+    /// stream. The default, for backends without services, is [`SandboxError::Unsupported`].
+    async fn start_service(&self, spec: ServiceSpec) -> Result<OpenService, SandboxError> {
+        let _ = spec;
+        Err(SandboxError::Unsupported("this sandbox can't start a service".into()))
     }
 
     /// Records the workspace as it is now. The default, for backends without checkpoints, is
