@@ -229,7 +229,7 @@ fn capped(text: &str) -> String {
 }
 
 /// The first `name` on `PATH` that is a file, trying the extensions Windows runs.
-fn find_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let extensions: Vec<String> = if cfg!(windows) {
         std::env::var("PATHEXT")

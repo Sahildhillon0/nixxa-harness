@@ -17,8 +17,8 @@ use nixxa_brain::{
     AnthropicBrain, AnthropicConfig, ModelInfo, OpenAiCompatBrain, OpenAiCompatConfig, Profile, ServerContext,
 };
 use nixxa_contracts::{
-    AccountInfo, AccountRef, AccountUsage, Brain, BrainError, Credential, Credentials, CredentialsError, Knowledge,
-    ProviderId, Revocation, Secret, SessionId, Store, StoreError, WorkspaceInfo,
+    AccountInfo, AccountRef, AccountUsage, Brain, BrainError, CloudSession, Credential, Credentials, CredentialsError,
+    Knowledge, ProviderId, Revocation, Secret, SessionId, Store, StoreError, WorkspaceInfo,
 };
 use nixxa_controller::scrub::Scrubber;
 use nixxa_controller::{Controller, ControllerConfig, StillConfirmed};
@@ -26,7 +26,7 @@ use nixxa_db::SqliteStore;
 use nixxa_db::memory::MemoryStore;
 #[cfg(test)]
 use nixxa_knowledge::fake::FakeKnowledge;
-use nixxa_knowledge::{CodeGraph, Sources};
+use nixxa_knowledge::{CodeGraph, ServerConfig, Sources, Transport};
 
 use crate::cloud::{CLOUDS, CloudKind, CloudPlace, place_setting};
 use crate::pins::Pins;
@@ -114,7 +114,9 @@ pub(crate) fn controller(
         Arc::new(ChannelSink::new(ui.tx.clone(), ui.generation.clone())),
         {
             let (place, launch) = (workplace.clone(), workspace.clone());
-            let mut config = ControllerConfig::new(workspace, account, workplace.instructions(), services.scrubber);
+            let mut instructions = workplace.instructions().to_string();
+            instructions.push_str(&services.instructions);
+            let mut config = ControllerConfig::new(workspace, account, instructions, services.scrubber);
             config.policy = workplace.policy();
             config.checks = workplace.checks();
             // Read again right before they run: an agent that rewrote the script behind
@@ -128,6 +130,76 @@ pub(crate) fn controller(
             config
         },
     )
+}
+
+/// The user's MCP servers for a session, their credentials taken from `accounts`. A server that
+/// can't be set up is left out, and a note says why (never quietly moved to the host).
+pub(crate) async fn mcp_servers(config: &crate::config::Config, models: &Models) -> (Vec<ServerConfig>, Vec<String>) {
+    use crate::config::{Kind, Run};
+
+    let mut servers = Vec::new();
+    let mut notes = Vec::new();
+    for server in &config.mcp {
+        if server.run == Run::Sandbox {
+            notes.push(format!(
+                "MCP server `{}` is set to run in the sandbox, which isn't supported yet: it was not started.",
+                server.name
+            ));
+            continue;
+        }
+        let mut given: Vec<(String, Secret)> = Vec::new();
+        let mut failed = None;
+        for (variable, account) in &server.credentials {
+            let secret = match models.credentials.get(account).await {
+                Ok(credential) => secret_of(&credential),
+                Err(err) => Err(format!("`{account}` can't be read ({err})")),
+            };
+            match secret {
+                Ok(secret) => given.push((variable.clone(), secret)),
+                Err(why) => {
+                    failed = Some(format!("`{variable}`: {why}"));
+                    break;
+                }
+            }
+        }
+        if let Some(why) = failed {
+            notes.push(format!("MCP server `{}` was not started: {why}.", server.name));
+            continue;
+        }
+        let transport = match &server.transport {
+            Kind::Stdio { command, args } => {
+                Transport::Stdio { command: command.clone(), args: args.clone(), env: given }
+            }
+            Kind::Http { url } => {
+                let mut key = None;
+                for (name, secret) in given {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        key = Some(secret);
+                    } else {
+                        notes.push(format!(
+                            "MCP server `{}`: `{name}` isn't sent; an HTTP server takes only `Authorization`.",
+                            server.name
+                        ));
+                    }
+                }
+                Transport::Http { url: url.clone(), key }
+            }
+        };
+        servers.push(ServerConfig { name: server.name.clone(), transport, read_only: server.read_only });
+    }
+    (servers, notes)
+}
+
+/// The one secret a credential gives, if it is one a server can take.
+fn secret_of(credential: &Credential) -> Result<Secret, String> {
+    match credential {
+        Credential::ApiKey(secret) => Ok(secret.clone()),
+        Credential::BearerToken { token, .. } => Ok(token.clone()),
+        Credential::CloudSession(CloudSession::Bearer { token, .. }) => Ok(token.clone()),
+        Credential::CloudSession(_) => Err("an AWS cloud session has three parts, not one key".into()),
+        Credential::CloudProfile { .. } => Err("a cloud profile has no key until a session is fetched".into()),
+        Credential::Local { .. } => Err("a local server has no key".into()),
+    }
 }
 
 /// The provider id of local-model accounts.
@@ -205,8 +277,11 @@ pub(crate) struct Services {
     pub(crate) scrubber: Arc<Scrubber>,
     /// Library documentation (Stage 10); none under `--fake`, which stays off the network.
     pub(crate) docs: Option<Arc<dyn Knowledge>>,
-    /// The user's memory and vault (Stage 11), or the Stage 2 fake under `--fake`.
+    /// The user's memory and vault (Stage 11), and skills (Stage 12), or the Stage 2 fake
+    /// under `--fake`.
     pub(crate) personal: Vec<Arc<dyn Knowledge>>,
+    /// What skills add to the agent's instructions (Stage 12); empty when there are none.
+    pub(crate) instructions: String,
 }
 
 /// What the accounts screen shows.
@@ -908,6 +983,7 @@ pub(crate) mod tests {
             scrubber: test_scrubber(),
             docs: None,
             personal: vec![Arc::new(FakeKnowledge) as Arc<dyn Knowledge>],
+            instructions: String::new(),
         }
     }
     use crate::app::tests::key;
@@ -1053,6 +1129,48 @@ pub(crate) mod tests {
         task.await.unwrap();
     }
 
+    /// The user's MCP servers get their credentials from accounts; a sandboxed one is refused,
+    /// never quietly run on the host; a missing account leaves it out with a note.
+    #[tokio::test]
+    async fn mcp_servers_take_credentials_from_accounts_and_never_run_in_the_sandbox() {
+        use crate::config::{Config, Kind, McpServer, Run};
+
+        let found = replaying(&Replay::new());
+        found
+            .credentials
+            .add(AccountRef::new("github", "work"), Credential::ApiKey(Secret::new("gh-key-1234")))
+            .await
+            .unwrap();
+        let server = |name: &str, run, credentials: Vec<(&str, AccountRef)>| McpServer {
+            name: name.into(),
+            transport: Kind::Stdio { command: "npx".into(), args: vec!["-y".into()] },
+            run,
+            read_only: true,
+            credentials: credentials.into_iter().map(|(name, account)| (name.to_string(), account)).collect(),
+        };
+        let config = Config {
+            mcp: vec![
+                server("github", Run::Host, vec![("TOKEN", AccountRef::new("github", "work"))]),
+                server("boxed", Run::Sandbox, vec![]),
+                server("lost", Run::Host, vec![("KEY", AccountRef::new("github", "none"))]),
+            ],
+        };
+        let (servers, notes) = mcp_servers(&config, &found).await;
+        assert_eq!(servers.len(), 1, "{notes:?}");
+        assert_eq!(servers[0].name, "github");
+        assert!(servers[0].read_only);
+        match &servers[0].transport {
+            Transport::Stdio { env, args, .. } => {
+                assert_eq!(args, &["-y".to_string()]);
+                assert_eq!(env[0].0, "TOKEN");
+                assert_eq!(env[0].1.expose(), "gh-key-1234");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(notes.iter().any(|note| note.contains("sandbox")), "{notes:?}");
+        assert!(notes.iter().any(|note| note.contains("`lost` was not started")), "{notes:?}");
+    }
+
     /// The scripted brain, remembering every context it is given.
     #[derive(Default)]
     struct Recording {
@@ -1170,6 +1288,7 @@ pub(crate) mod tests {
                 scrubber: scrubber.clone(),
                 docs: None,
                 personal: vec![Arc::new(FakeKnowledge) as Arc<dyn Knowledge>],
+                instructions: String::new(),
             },
         );
         controller.start_session().await.unwrap();

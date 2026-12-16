@@ -17,6 +17,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nixxa_contracts::{ProjectPolicy, Sandbox, WorkspaceInfo};
 use nixxa_sandbox::checkpoint::{CheckpointConfig, DEFAULT_CAP};
@@ -234,9 +235,13 @@ fn checkpoints_root() -> Option<PathBuf> {
 
 /// A new checkpoint store for this run (the sandbox creates it, 0700), or why there is none.
 fn checkpoint_config() -> Result<CheckpointConfig, String> {
+    // The stamp alone can repeat: two stores made in one millisecond in one process (tests,
+    // above all) would share a folder, and the second would fail. A serial makes it unique.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let root = checkpoints_root().ok_or("there is no data directory to keep checkpoints in")?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    Ok(CheckpointConfig { dir: root.join(format!("{stamp}-{}", std::process::id())), cap: DEFAULT_CAP })
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    Ok(CheckpointConfig { dir: root.join(format!("{stamp}-{serial}-{}", std::process::id())), cap: DEFAULT_CAP })
 }
 
 /// Checkpoint stores older than this are left from a run that didn't end cleanly.
@@ -257,7 +262,7 @@ fn running(pid: u32) -> bool {
 
 /// Removes the stores under `root` that are old by `now`: the store and its `alive` file
 /// (rewritten at every checkpoint) both older than [`OLD_STORE`], and the Nixxa whose pid ends
-/// its name (`<millis>-<pid>`) not running.
+/// its name (`<millis>-<serial>-<pid>`) not running.
 fn remove_old_stores(root: &Path, now: std::time::SystemTime, running: &dyn Fn(u32) -> bool) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     let Some(cutoff) = now.checked_sub(OLD_STORE) else { return };

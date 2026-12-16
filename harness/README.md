@@ -167,6 +167,13 @@ Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` focus · `shi
 `j` `k` / arrows move · `end` back to newest · `ctrl-t` terminal · `ctrl-s` sessions · `ctrl-n` network ·
 `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit).
 
+**Slash commands (D-142, `commands.rs`):** `/ask`, `/plan`, `/auto` set the approval mode,
+`/net` opens the network settings, `/terminal` the terminal pane, `/undo` the undo view,
+`/index` indexes the workspace with CodeGraph, and `/help` lists them all. A Markdown file in
+`<config dir>/nixxa/commands` or `.nixxa/commands` is a command of its own (its file stem is the
+name), its `$ARGUMENTS` replaced by what you type after the name. The user's folder is read
+first, and a project command is shown and approved once per session before it runs.
+
 **The terminal (`ctrl+t`, D-066, D-067):** a shell in the same place as the agent (in the
 sandbox, a PTY job in the daemon; in This directory, your `$SHELL`), in place of the detail pane
 (the whole body under 100 columns). While you type in it every key is the shell's, `ctrl+c` and
@@ -223,6 +230,18 @@ the sandbox (which restarts to mount new paths). The hosts the project asks for 
 `stage_seven_protected_migrations_survive_a_patch_rm_and_mv` is the exit criterion in the real
 sandbox.
 
+**Your own tools (D-142 to D-144):** `commands.rs` reads Markdown templates from
+`<config dir>/nixxa/commands` and `.nixxa/commands` (`$ARGUMENTS` becomes what you type after the
+name; the user's folder comes first), and `app.rs` dispatches the built-ins (`/ask`, `/plan`,
+`/auto`, `/net`, `/terminal`, `/undo`, `/index`, `/skills`, `/help`). A project command is shown
+and approved once per session. `config.rs` reads `<config dir>/nixxa/config.toml`:
+`[mcp.<name>]` servers (`command` + `args` or `url`, `run`, `read_only`, `credentials` naming
+accounts). `wiring::mcp_servers` resolves the credentials through `accounts`, and `knowledge`
+runs the servers on the host: their tools are mutating unless the server is marked read-only,
+and a mutating one asks in Ask mode (D-145). Skills are `SKILL.md` folders from `<config dir>/nixxa/skills`,
+`.nixxa/skills` and `.claude/skills`: listed in the agent's instructions and loaded with the
+`skills` tool, and `/skills approve <name>` lets a project's be used.
+
 **Plan mode and the checks (D-085, D-087):** `shift-tab` cycles Ask → Plan → Auto and sends
 `Command::Mode`. A plan opens `plan_view.rs` (remove, edit a command, feedback, approve, reject);
 `TuiApprovals::ask_plan` never answers for Auto. `checks.rs` finds the checks (the policy's, or
@@ -238,4 +257,4 @@ kinds. Both places start servers with `LspConfig::default()`; there is no config
 the log (D-130).
 
 Not yet: LOCKED and `m` (Stage 14), "allow all" / edit in the prompt (Stage 14),
-knowledge panel (Stage 11), slash commands other than `/undo` (Stage 12), tabs and worktrees (Stage 13), accounts screen (Stage 9), help overlay.
+knowledge panel (Stage 11), MCP servers inside the sandbox (Stage 12), tabs and worktrees (Stage 13), accounts screen (Stage 9), the `?` help overlay.

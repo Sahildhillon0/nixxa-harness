@@ -56,6 +56,21 @@ pub(crate) fn policy_path() -> Option<PathBuf> {
     config_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("policy.toml"))
 }
 
+/// The user's config: `<config dir>/nixxa/config.toml` (Stage 12).
+pub(crate) fn config_file() -> Option<PathBuf> {
+    config_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("config.toml"))
+}
+
+/// The user's slash-command templates: `<config dir>/nixxa/commands`.
+pub(crate) fn commands_dir() -> Option<PathBuf> {
+    config_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("commands"))
+}
+
+/// The user's own skills: `<config dir>/nixxa/skills`.
+pub(crate) fn skills_dir() -> Option<PathBuf> {
+    config_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("skills"))
+}
+
 /// The per-user config directory:
 /// * Linux: `$XDG_CONFIG_HOME`, else `~/.config`;
 /// * macOS: `~/Library/Application Support`;

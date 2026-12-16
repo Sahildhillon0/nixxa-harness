@@ -2,7 +2,8 @@
 //!
 //! The contract lives in `nixxa-contracts`. A private MCP client (stdio and streamable HTTP)
 //! reaches the servers that sources are built on; CodeGraph and Context7 were the first (Stage
-//! 10), and claude-mem and the Obsidian vault followed in Stage 11.
+//! 10), claude-mem and the Obsidian vault followed in Stage 11, and skills and user MCP servers
+//! in Stage 12.
 
 mod claude_mem;
 mod codegraph;
@@ -11,10 +12,14 @@ pub mod fake;
 mod mcp;
 mod obsidian;
 mod paths;
+mod skills;
 mod sources;
+mod user_mcp;
 
 pub use claude_mem::ClaudeMem;
 pub use codegraph::CodeGraph;
 pub use context7::Context7;
 pub use obsidian::Obsidian;
+pub use skills::{SkillInfo, Skills};
 pub use sources::Sources;
+pub use user_mcp::{ServerConfig, Transport, UserMcp};

@@ -38,6 +38,23 @@ fn intent(intent: Intent) -> Result<BrainEvent, BrainError> {
     Ok(BrainEvent::Intent { intent })
 }
 
+/// The agent calling one of `notes`' tools.
+fn knowledge(id: &str, tool: &str) -> Intent {
+    Intent::Act {
+        request: ActionRequest {
+            id: ActionId::new(id),
+            action: Action::Knowledge {
+                action: KnowledgeAction::Call {
+                    source: SourceId::new("notes"),
+                    tool: tool.into(),
+                    args: serde_json::json!({}),
+                },
+            },
+            reason: None,
+        },
+    }
+}
+
 /// Replays scripted steps and remembers every context it was given.
 #[derive(Default)]
 struct ScriptedBrain {
@@ -372,6 +389,51 @@ impl Knowledge for FakeKnowledge {
     }
 }
 
+/// `notes` with a `write` tool that may change things, for the approval rule (D-145).
+struct ChangingKnowledge;
+
+#[async_trait]
+impl Knowledge for ChangingKnowledge {
+    async fn sources(&self) -> Vec<SourceInfo> {
+        FakeKnowledge.sources().await
+    }
+
+    async fn tools(&self) -> Vec<ToolSpec> {
+        let mut tools = FakeKnowledge.tools().await;
+        tools.push(ToolSpec {
+            source: SourceId::new("notes"),
+            name: "write".into(),
+            description: "Write a note.".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+            mutating: true,
+        });
+        tools
+    }
+
+    async fn primer(&self, workspace: &WorkspaceInfo) -> Result<Primer, KnowledgeError> {
+        FakeKnowledge.primer(workspace).await
+    }
+
+    async fn call(
+        &self,
+        id: ActionId,
+        source: &SourceId,
+        tool: &str,
+        args: serde_json::Value,
+    ) -> Result<Observation, KnowledgeError> {
+        FakeKnowledge.call(id, source, tool, args).await
+    }
+
+    async fn record(
+        &self,
+        id: ActionId,
+        source: &SourceId,
+        entry: KnowledgeEntry,
+    ) -> Result<Observation, KnowledgeError> {
+        FakeKnowledge.record(id, source, entry).await
+    }
+}
+
 /// Answers from a queue of verdicts (allowing once it runs dry), or never answers.
 #[derive(Default)]
 struct ScriptedApprovals {
@@ -524,6 +586,36 @@ impl Rig {
         store: Arc<MemoryStore>,
         resume: Option<SessionId>,
     ) -> Self {
+        Self::launch_with(brain, approvals, sandbox, max_steps, store, resume, Arc::new(FakeKnowledge)).await
+    }
+
+    /// A rig whose knowledge is `knowledge`, not the default fake.
+    async fn start_with_knowledge(
+        brain: Arc<ScriptedBrain>,
+        approvals: Arc<ScriptedApprovals>,
+        knowledge: Arc<dyn Knowledge>,
+    ) -> Self {
+        Self::launch_with(
+            brain,
+            approvals,
+            Arc::new(EchoSandbox),
+            DEFAULT_MAX_STEPS,
+            Arc::new(MemoryStore::default()),
+            None,
+            knowledge,
+        )
+        .await
+    }
+
+    async fn launch_with(
+        brain: Arc<ScriptedBrain>,
+        approvals: Arc<ScriptedApprovals>,
+        sandbox: Arc<dyn Sandbox>,
+        max_steps: u32,
+        store: Arc<MemoryStore>,
+        resume: Option<SessionId>,
+        knowledge: Arc<dyn Knowledge>,
+    ) -> Self {
         let sink = Arc::new(RecordingSink::default());
         let mut config = ControllerConfig::new(
             WorkspaceInfo { name: "demo".into(), root: std::env::temp_dir().join("nixxa-controller-test") },
@@ -533,15 +625,8 @@ impl Rig {
         );
         config.max_steps = max_steps;
         config.clock = || Timestamp(0);
-        let mut controller = Controller::new(
-            brain.clone(),
-            sandbox,
-            store.clone(),
-            Arc::new(FakeKnowledge),
-            approvals.clone(),
-            sink.clone(),
-            config,
-        );
+        let mut controller =
+            Controller::new(brain.clone(), sandbox, store.clone(), knowledge, approvals.clone(), sink.clone(), config);
         let info = match &resume {
             None => controller.start_session().await.expect("start session"),
             Some(id) => controller.resume_session(id).await.expect("resume session"),
@@ -818,6 +903,29 @@ async fn plan_mode_still_refuses_a_knowledge_write() {
         Event::ActionFinished { observation, .. }
             if matches!(&observation.outcome, Outcome::Denied { reason } if reason.contains("refused while planning"))
     )));
+}
+
+#[tokio::test]
+async fn a_knowledge_tool_that_may_change_things_asks_in_ask_mode_only() {
+    let script = || {
+        ScriptedBrain::new(vec![
+            step(vec![intent(knowledge("k-1", "write"))]),
+            step(vec![intent(knowledge("k-2", "search"))]),
+            step(vec![intent(Intent::Done { summary: "done".into() })]),
+        ])
+    };
+    let approvals = ScriptedApprovals::allowing();
+    let rig = Rig::start_with_knowledge(script(), approvals.clone(), Arc::new(ChangingKnowledge)).await;
+    rig.turn("use the notes").await;
+    let asked = approvals.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "only the write asked: {asked:?}");
+    assert!(asked[0].contains("may change something"), "{asked:?}");
+
+    let approvals = ScriptedApprovals::allowing();
+    let rig = Rig::start_with_knowledge(script(), approvals.clone(), Arc::new(ChangingKnowledge)).await;
+    rig.tx.send(Command::Mode(ApprovalMode::Auto)).await.unwrap();
+    rig.turn("use the notes").await;
+    assert!(approvals.asked.lock().unwrap().is_empty(), "Auto asks nothing");
 }
 
 #[tokio::test]

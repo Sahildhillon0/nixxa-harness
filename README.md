@@ -177,7 +177,7 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 9 | Accounts & providers | All major providers, multiple accounts per provider, cloud accounts, sign-in where permitted, account switcher, per-account usage, **local-model profiles** | done |
 | 10 | Code intelligence | **LSP diagnostics**, a **repo map**, **CodeGraph** + **Context7** | done |
 | 11 | Knowledge — personal | MCP client, **Obsidian vault** + **claude-mem**, cross-OS discovery, session write-back | **in progress** (sources, discovery, primer and write-back done; knowledge panel and per-source config pending) |
-| 12 | Extensibility | User-added **MCP servers**, **skills**, **slash commands** | planned |
+| 12 | Extensibility | User-added **MCP servers**, **skills**, **slash commands** | **in progress** (slash commands done; skills and user MCP servers next) |
 | 13 | Parallel & background agents | Tabs, **git worktrees** each in its own sandbox with a merge review, background sessions | planned |
 | 14 | Policy, replay & audit | LOCKED mode, per-source rules, budgets, **session replay**, **audit export** | planned |
 | 15 | Editor & CI | **Agent Client Protocol** for editors, **GitHub Action / CI mode** | planned |

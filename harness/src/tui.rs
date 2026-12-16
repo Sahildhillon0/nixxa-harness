@@ -73,6 +73,7 @@ struct Fixed<'a> {
     workspace: &'a WorkspaceInfo,
     store: &'a Arc<dyn Store>,
     link: &'a UiLink,
+    config: &'a crate::config::Config,
 }
 
 /// Once where the accounts are kept is settled (D-090): the stored account starts a session if
@@ -90,7 +91,7 @@ async fn settle(
     match workplace {
         Some(place) => {
             let resume = continue_target(continue_latest, &**fixed.store, fixed.workspace, app).await;
-            if let Some(services) = session_services(Some(found), fixed.workspace, app).await {
+            if let Some(services) = session_services(Some(found), fixed.workspace, fixed.config, app).await {
                 *session = Some(start_session(
                     start,
                     fixed.workspace.clone(),
@@ -267,7 +268,12 @@ fn start_session(
 /// A new session's scrubber (D-074) and library documentation (D-135), knowing every secret Nixxa holds (D-075), shared with the
 /// app to show what a message will have replaced. Without one no session starts: nothing would
 /// stand between a key and the provider.
-async fn session_services(models: Option<&Models>, workspace: &WorkspaceInfo, app: &mut App) -> Option<Services> {
+async fn session_services(
+    models: Option<&Models>,
+    workspace: &WorkspaceInfo,
+    config: &crate::config::Config,
+    app: &mut App,
+) -> Option<Services> {
     let scrubber = match Scrubber::new() {
         Ok(scrubber) => Arc::new(scrubber),
         Err(err) => {
@@ -294,13 +300,36 @@ async fn session_services(models: Option<&Models>, workspace: &WorkspaceInfo, ap
         },
         None => None,
     };
+    let mut instructions = String::new();
     let personal: Vec<Arc<dyn Knowledge>> = match models {
         // Found once per session: the user's own memory and vault, on the host. claude-mem is
         // told the project, so what a session writes is what the next one's primer finds.
-        Some(_) => vec![
-            Arc::new(ClaudeMem::discover().with_project(workspace.name.clone()).with_cwd(workspace.root.clone())),
-            Arc::new(Obsidian::discover()),
-        ],
+        Some(found) => {
+            let mut personal: Vec<Arc<dyn Knowledge>> = vec![
+                Arc::new(ClaudeMem::discover().with_project(workspace.name.clone()).with_cwd(workspace.root.clone())),
+                Arc::new(Obsidian::discover()),
+            ];
+            let folders: Vec<(std::path::PathBuf, bool)> = [
+                (crate::paths::skills_dir(), true),
+                (Some(workspace.root.join(".nixxa").join("skills")), false),
+                (Some(workspace.root.join(".claude").join("skills")), false),
+            ]
+            .into_iter()
+            .filter_map(|(path, trusted)| path.map(|path| (path, trusted)))
+            .collect();
+            let skills = Arc::new(nixxa_knowledge::Skills::discover(folders));
+            instructions = skills.listing();
+            app.skills = Some(skills.clone());
+            personal.push(skills);
+            let (servers, notes) = crate::wiring::mcp_servers(config, found).await;
+            for note in notes {
+                app.note(note);
+            }
+            if !servers.is_empty() {
+                personal.push(Arc::new(nixxa_knowledge::UserMcp::new(servers, workspace.root.clone())));
+            }
+            personal
+        }
         // The scripted demo answers from the Stage 2 fake instead.
         None => vec![Arc::new(FakeKnowledge)],
     };
@@ -318,7 +347,7 @@ async fn session_services(models: Option<&Models>, workspace: &WorkspaceInfo, ap
             app.note(format!("Not found on this machine: {}. The session starts without it.", missing.join(", ")));
         }
     }
-    Some(Services { scrubber, docs, personal })
+    Some(Services { scrubber, docs, personal, instructions })
 }
 
 /// Gives `scrubber` the fingerprints of every secret Nixxa holds now. With `--fake` it holds
@@ -523,7 +552,13 @@ async fn prepare(place: Place, workspace: WorkspaceInfo) -> Result<(Workplace, w
 pub(crate) async fn run(settings: Settings) -> io::Result<()> {
     let workspace = wiring::workspace(&std::env::current_dir()?);
     let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let (config, config_problems) = crate::config::read(crate::paths::config_file().as_deref());
     let mut app = App::new(color);
+    for problem in &config_problems {
+        app.note(format!("Config: {problem}"));
+    }
+    let project_commands = workspace.root.join(".nixxa").join("commands");
+    app.commands = crate::commands::Commands::read(crate::paths::commands_dir().as_deref(), Some(&project_commands));
     app.notifications.channels = settings.notify;
     // Asked on every launch; no session starts until it is answered.
     app.directory = workspace.root.display().to_string();
@@ -689,7 +724,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             app.setup = None;
                             app.note(note.clone());
                             if let Some(found) = models.clone() {
-                                let fixed = Fixed { workspace: &workspace, store: &store, link: &link };
+                                let fixed = Fixed { workspace: &workspace, store: &store, link: &link, config: &config };
                                 settle(&found, &mut app, workplace.as_ref(), &mut waiting, &mut session, &mut continue_latest, &fixed).await;
                             }
                             continue;
@@ -791,7 +826,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                                     None => match &workplace {
                                         Some(place) => {
                                             let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                            if let Some(services) = session_services(models.as_deref(), &workspace, &mut app).await {
+                                            if let Some(services) = session_services(models.as_deref(), &workspace, &config, &mut app).await {
                                                 session = Some(start_session((brain, account), workspace.clone(), place, store.clone(), &link, resume, services));
                                             }
                                         }
@@ -858,7 +893,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         format!("Going on without a keychain: accounts can't be saved this session.{fallback}")
                     });
                     if let Some(found) = models.clone() {
-                        let fixed = Fixed { workspace: &workspace, store: &store, link: &link };
+                        let fixed = Fixed { workspace: &workspace, store: &store, link: &link, config: &config };
                         settle(
                             &found,
                             &mut app,
@@ -1055,7 +1090,8 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             }
                             if let Some((brain, account)) = waiting.take() {
                                 let resume = continue_target(&mut continue_latest, &*store, &workspace, &mut app).await;
-                                if let Some(services) = session_services(models.as_deref(), &workspace, &mut app).await
+                                if let Some(services) =
+                                    session_services(models.as_deref(), &workspace, &config, &mut app).await
                                 {
                                     session = Some(start_session(
                                         (brain, account),
@@ -1200,7 +1236,9 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             continue_latest = false;
                             app.start_over();
                             app.note(place_note(place, &workspace));
-                            if let Some(services) = session_services(models.as_deref(), &workspace, &mut app).await {
+                            if let Some(services) =
+                                session_services(models.as_deref(), &workspace, &config, &mut app).await
+                            {
                                 session = Some(start_session(
                                     (brain, account),
                                     workspace.clone(),
@@ -1476,7 +1514,10 @@ mod tests {
         let place = crate::cloud::CloudPlace::Vertex { project: "p".into(), location: "global".into() };
         found.save_cloud("prod", place, "gemini-3.8-flash").await.unwrap();
         let mut app = App::new(false);
-        let scrubber = session_services(Some(&found), &workspace(), &mut app).await.expect("a scrubber").scrubber;
+        let scrubber = session_services(Some(&found), &workspace(), &crate::config::Config::default(), &mut app)
+            .await
+            .expect("a scrubber")
+            .scrubber;
         let output = format!("ran it: {TOKEN}");
         assert!(scrubber.scrub(&output).text.contains(TOKEN), "no cloud session yet: nothing to know");
 
