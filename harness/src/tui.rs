@@ -1076,6 +1076,13 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         Ok((chosen, (sources, protection))) => {
                             tracing::info!(place = ?chosen.place, "workplace chosen");
                             app.here = chosen.place == Place::Here;
+                            // @ mentions are the files the agent can see; the empty sandbox has none
+                            // of the user's.
+                            app.mentions_from(match chosen.place {
+                                Place::Sandbox => None,
+                                Place::SandboxCopy => chosen.copy.clone(),
+                                Place::Here | Place::SandboxHere => Some(workspace.root.clone()),
+                            });
                             app.note(place_note(&chosen, &workspace));
                             app.policy_in_force(sources, protection);
                             // Confirmed checks go to the first session; others wait for the user.

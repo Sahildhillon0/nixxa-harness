@@ -37,7 +37,8 @@ knowledge MCP client and CodeGraph; D, Context7.
   the user, the project and `.claude/skills`, listed in the instructions and loaded through the
   `skills` source, a project's approved with `/skills` first, its file shown); user-added MCP
   servers from `config.toml` (host-run stdio or HTTP, credentials from accounts, tools through
-  the gate, mutating unless marked read-only and asking in Ask mode, a failed one rested).
+  the gate, mutating unless marked read-only and asking in Ask mode, a failed one rested); the
+  input's command/file popup and grey completion text (D-146).
 - Remaining: running an MCP server inside the sandbox (needs a sandbox service), and the
   `ctrl-k` knowledge panel and per-source config from Stage 11.
 

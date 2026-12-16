@@ -174,6 +174,11 @@ Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` focus · `shi
 name), its `$ARGUMENTS` replaced by what you type after the name. The user's folder is read
 first, and a project command is shown and approved once per session before it runs.
 
+**Suggestions (D-146):** a `/` or `@` at the start of the last word opens a popup over the
+conversation: matching commands with their description, or matching files (under what the agent
+can see). ↑/↓ choose, `tab` completes, `enter` runs a command or inserts a file, `esc` hides it,
+and the rest of the chosen one shows after the cursor as grey text.
+
 **The terminal (`ctrl+t`, D-066, D-067):** a shell in the same place as the agent (in the
 sandbox, a PTY job in the daemon; in This directory, your `$SHELL`), in place of the detail pane
 (the whole body under 100 columns). While you type in it every key is the shell's, `ctrl+c` and

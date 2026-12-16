@@ -10,6 +10,26 @@ use std::path::{Path, PathBuf};
 /// The most of one template that is read; a longer file is left out.
 const TEMPLATE_MAX: u64 = 64 * 1024;
 
+/// A built-in command and what it does, for the suggestion popup and `/help`.
+pub(crate) struct Builtin {
+    pub(crate) name: &'static str,
+    pub(crate) description: &'static str,
+}
+
+/// The built-in commands, in the order they are suggested. `/agents`, `/replay` and `/export`
+/// come with their stages.
+pub(crate) const BUILTINS: [Builtin; 9] = [
+    Builtin { name: "ask", description: "Ask before every action (the default)." },
+    Builtin { name: "plan", description: "Only read, then propose one plan to approve." },
+    Builtin { name: "auto", description: "Run actions without asking." },
+    Builtin { name: "net", description: "Network settings: off, allow hosts, or open." },
+    Builtin { name: "terminal", description: "Open or leave the terminal pane." },
+    Builtin { name: "undo", description: "Go back to an earlier checkpoint." },
+    Builtin { name: "index", description: "Index this workspace with CodeGraph." },
+    Builtin { name: "skills", description: "List skills; approve a project's with /skills approve <name>." },
+    Builtin { name: "help", description: "List the commands." },
+];
+
 /// Where a command came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Origin {
@@ -29,6 +49,16 @@ pub(crate) struct Template {
 }
 
 impl Template {
+    /// What it does, for the popup: its first line that says something, cut short.
+    pub(crate) fn summary(&self) -> String {
+        let line = self.text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+        if line.chars().count() > 80 {
+            format!("{}…", line.chars().take(80).collect::<String>())
+        } else {
+            line.to_string()
+        }
+    }
+
     /// The prompt it stands for: `$ARGUMENTS` becomes `arguments`, or, when the template has
     /// no placeholder, the arguments are added after it.
     pub(crate) fn expand(&self, arguments: &str) -> String {

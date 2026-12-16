@@ -2,7 +2,7 @@
 //! unit-testable; `ui` draws it and `tui` drives it.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,35 @@ pub(crate) enum Speaker {
 pub(crate) struct Entry {
     pub(crate) speaker: Speaker,
     pub(crate) text: String,
+}
+
+/// One line of the input's suggestion popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Hint {
+    /// What completing it puts in the input.
+    pub(crate) text: String,
+    /// What it does, shown beside it.
+    pub(crate) description: String,
+}
+
+/// What the input is completing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Completing {
+    /// A slash command.
+    Slash,
+    /// A file mention, `@path`.
+    Mention,
+}
+
+/// The token at the end of the input, and what it may become.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Completion {
+    /// Where the token starts in the input.
+    pub(crate) start: usize,
+    /// The token as typed, with its `/` or `@`.
+    pub(crate) typed: String,
+    pub(crate) kind: Completing,
+    pub(crate) hints: Vec<Hint>,
 }
 
 /// Where an action is in its life.
@@ -317,6 +346,14 @@ pub(crate) struct App {
     /// Lines scrolled up from the bottom of the conversation.
     pub(crate) scroll_back: usize,
     pub(crate) input: String,
+    /// The chosen line of the suggestion popup.
+    selected_hint: usize,
+    /// `esc` hid the popup; the next change to the input shows it again.
+    hints_hidden: bool,
+    /// The workspace's files, for `@` mentions, looked at once.
+    files: Option<Vec<String>>,
+    /// Where `@` mentions are looked for: the files the agent can see, none in an empty sandbox.
+    pub(crate) mention_root: Option<PathBuf>,
     pub(crate) focus: Focus,
     approvals: VecDeque<PendingApproval>,
     /// A plan waiting for the user (plan mode, #2), and its view.
@@ -407,6 +444,10 @@ impl App {
             selected: None,
             scroll_back: 0,
             input: String::new(),
+            selected_hint: 0,
+            hints_hidden: false,
+            files: None,
+            mention_root: None,
             focus: Focus::Input,
             approvals: VecDeque::new(),
             plan: None,
@@ -1202,6 +1243,13 @@ impl App {
         }
         match key.code {
             KeyCode::Tab if self.terminal.share.is_none() => {
+                // Tab completes an open suggestion first, and moves focus only without one.
+                if self.focus == Focus::Input {
+                    if let Some(completion) = self.popup() {
+                        self.complete_hint(&completion);
+                        return Vec::new();
+                    }
+                }
                 self.focus = self.focus.next(self.terminal.shown);
                 if self.focus == Focus::Terminal {
                     self.terminal.typing = false;
@@ -1630,16 +1678,10 @@ impl App {
 
     /// Lists the built-in commands and the ones found in the user's and project's folders.
     fn help(&mut self) {
-        let mut lines = vec![
-            "Commands:".to_string(),
-            "  /ask /plan /auto  choose the approval mode (shift-tab does the same)".into(),
-            "  /net              network settings".into(),
-            "  /terminal         the terminal pane".into(),
-            "  /undo             undo back to a checkpoint".into(),
-            "  /index            index the workspace (CodeGraph)".into(),
-            "  /skills           list the skills, /skills approve <name> a project's".into(),
-            "  /help             this list".into(),
-        ];
+        let mut lines = vec!["Commands:".to_string()];
+        for builtin in crate::commands::BUILTINS {
+            lines.push(format!("  /{:<10} {}", builtin.name, builtin.description));
+        }
         if !self.commands.is_empty() {
             lines.push(String::new());
             lines.push("From your folders:".into());
@@ -1708,6 +1750,144 @@ impl App {
         if let Some(answer) = self.answer_pending_command(key) {
             return answer;
         }
+        if let Some(answer) = self.hint_key(key) {
+            return answer;
+        }
+        let before = self.input.clone();
+        let effects = self.edit_text(key);
+        if self.input != before {
+            self.selected_hint = 0;
+            self.hints_hidden = false;
+        }
+        effects
+    }
+
+    /// The popup's keys while it is open: ↑/↓ choose, `tab` completes, `enter` runs a command
+    /// (or completes a file), `esc` hides it. `None` for any other key, which is typed.
+    fn hint_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let completion = self.popup()?;
+        match key.code {
+            KeyCode::Up => {
+                self.selected_hint = self.selected_hint.saturating_sub(1);
+                Some(Vec::new())
+            }
+            KeyCode::Down => {
+                if self.selected_hint + 1 < completion.hints.len() {
+                    self.selected_hint += 1;
+                }
+                Some(Vec::new())
+            }
+            KeyCode::Esc => {
+                self.hints_hidden = true;
+                Some(Vec::new())
+            }
+            KeyCode::Enter if completion.kind == Completing::Slash => {
+                let hint = chosen(&completion.hints, self.selected_hint)?.text.clone();
+                self.input.clear();
+                Some(self.slash(&hint).unwrap_or_default())
+            }
+            KeyCode::Enter if completion.kind == Completing::Mention => {
+                self.complete_hint(&completion);
+                Some(Vec::new())
+            }
+            _ => None,
+        }
+    }
+
+    /// Puts the chosen hint in place of the token being completed.
+    fn complete_hint(&mut self, completion: &Completion) {
+        let Some(hint) = chosen(&completion.hints, self.selected_hint) else { return };
+        self.input.replace_range(completion.start.., &format!("{} ", hint.text));
+        self.selected_hint = 0;
+    }
+
+    /// The token at the end of the input being completed, with its matches: a slash command or
+    /// an `@` file mention.
+    pub(crate) fn completion(&mut self) -> Option<Completion> {
+        let start = match self.input.rfind(char::is_whitespace) {
+            Some(at) => at + self.input[at..].chars().next().map_or(1, char::len_utf8),
+            None => 0,
+        };
+        let token = self.input[start..].to_string();
+        let (kind, typed) = match token.chars().next()? {
+            '/' => (Completing::Slash, token[1..].to_string()),
+            '@' => (Completing::Mention, token[1..].to_string()),
+            _ => return None,
+        };
+        let hints = match kind {
+            Completing::Slash => self.command_hints(&typed),
+            Completing::Mention => self.file_hints(&typed),
+        };
+        Some(Completion { start, typed: token, kind, hints })
+    }
+
+    /// The rest of the chosen hint, shown after the cursor as grey text.
+    pub(crate) fn ghost(&mut self) -> Option<String> {
+        let completion = self.popup()?;
+        let hint = chosen(&completion.hints, self.selected_hint)?;
+        hint.text.strip_prefix(&completion.typed).map(str::to_string).filter(|rest| !rest.is_empty())
+    }
+
+    /// The suggestion popup to show, if any: the token being completed while the input is
+    /// focused and the user hasn't hidden it.
+    pub(crate) fn popup(&mut self) -> Option<Completion> {
+        if self.focus != Focus::Input || self.hints_hidden {
+            return None;
+        }
+        let completion = self.completion()?;
+        (!completion.hints.is_empty()).then_some(completion)
+    }
+
+    /// The chosen line of the popup.
+    pub(crate) fn selected_hint(&self) -> usize {
+        self.selected_hint
+    }
+
+    /// The slash commands matching `typed`: the built-ins, then the user's and project's files
+    /// (a name a built-in has is not repeated). A name that starts with it comes before one that
+    /// only contains it.
+    fn command_hints(&self, typed: &str) -> Vec<Hint> {
+        let wanted = typed.to_lowercase();
+        let matched = |name: &str| name.to_lowercase().contains(&wanted);
+        let mut hints: Vec<Hint> = crate::commands::BUILTINS
+            .iter()
+            .filter(|builtin| matched(builtin.name))
+            .map(|builtin| Hint { text: format!("/{}", builtin.name), description: builtin.description.to_string() })
+            .collect();
+        let builtin = |name: &str| crate::commands::BUILTINS.iter().any(|builtin| builtin.name == name);
+        hints.extend(
+            self.commands
+                .all()
+                .iter()
+                .filter(|command| matched(&command.name) && !builtin(&command.name))
+                .map(|command| Hint { text: format!("/{}", command.name), description: command.summary() }),
+        );
+        hints.sort_by_key(|hint| !hint.text[1..].to_lowercase().starts_with(&wanted));
+        hints
+    }
+
+    /// The files under the mention root matching `typed`, a path that starts with it first.
+    fn file_hints(&mut self, typed: &str) -> Vec<Hint> {
+        let Some(root) = self.mention_root.clone() else { return Vec::new() };
+        let files = self.files.get_or_insert_with(|| files_under(&root));
+        let wanted = typed.to_lowercase();
+        let mut matching: Vec<&String> = files.iter().filter(|file| file.to_lowercase().contains(&wanted)).collect();
+        matching.sort_by_key(|file| (!file.to_lowercase().starts_with(&wanted), (*file).clone()));
+        matching
+            .into_iter()
+            .take(HINTS_MAX)
+            .map(|file| Hint { text: format!("@{file}"), description: String::new() })
+            .collect()
+    }
+
+    /// Looks for `@` mentions under `root` from now on (`None` for an empty sandbox), forgetting
+    /// the files looked at before.
+    pub(crate) fn mentions_from(&mut self, root: Option<PathBuf>) {
+        self.mention_root = root;
+        self.files = None;
+    }
+
+    fn edit_text(&mut self, key: KeyEvent) -> Vec<Effect> {
         let newline = key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         match key.code {
             KeyCode::Enter if newline => self.input.push('\n'),
@@ -1779,6 +1959,53 @@ impl App {
         // Back on the newest line: follow new actions again.
         self.selected = (next != last).then_some(next);
     }
+}
+
+/// The most hints a popup holds.
+const HINTS_MAX: usize = 20;
+
+/// The chosen hint, if there is one.
+fn chosen(hints: &[Hint], selected: usize) -> Option<&Hint> {
+    hints.get(selected.min(hints.len().saturating_sub(1)))
+}
+
+/// Every file under `root`, relative and with `/`, leaving out hidden folders and build output.
+fn files_under(root: &Path) -> Vec<String> {
+    const FILES_MAX: usize = 5000;
+    const SKIP: [&str; 10] =
+        [".git", "target", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".next", ".nixxa"];
+    let mut files = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || SKIP.contains(&name.as_str()) {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file() {
+                if let Ok(relative) = path.strip_prefix(root) {
+                    files.push(
+                        relative
+                            .components()
+                            .map(|part| part.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                    );
+                }
+            }
+        }
+        if files.len() >= FILES_MAX {
+            break;
+        }
+    }
+    files.sort();
+    files.truncate(FILES_MAX);
+    files
 }
 
 #[cfg(test)]
@@ -3044,6 +3271,66 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('y')));
         assert!(skills.list()[0].approved);
         assert!(app.conversation.last().unwrap().text.contains("approved for this session"));
+    }
+
+    #[test]
+    fn the_command_popup_filters_shows_the_rest_and_completes() {
+        let mut app = App::new(false);
+        type_text(&mut app, "/pl");
+        let completion = app.completion().expect("a completion");
+        assert_eq!(completion.kind, Completing::Slash);
+        assert_eq!(completion.hints[0].text, "/plan");
+        assert_eq!(app.ghost().as_deref(), Some("an"));
+        assert!(app.handle_key(key(KeyCode::Tab)).is_empty());
+        assert_eq!(app.input, "/plan ");
+        assert!(app.completion().is_none(), "done: nothing more to complete");
+    }
+
+    #[test]
+    fn enter_runs_the_chosen_command_and_esc_hides_the_popup() {
+        let mut app = App::new(false);
+        type_text(&mut app, "/he");
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.conversation.last().unwrap().text.contains("Commands:"));
+        assert!(app.input.is_empty());
+
+        type_text(&mut app, "/");
+        assert!(app.completion().is_some());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.popup().is_none(), "hidden");
+        assert!(app.completion().is_some(), "the token is still there");
+        type_text(&mut app, "p");
+        assert!(app.popup().is_some(), "typing shows it again");
+    }
+
+    #[test]
+    fn a_users_command_is_suggested_with_its_summary() {
+        let folder = TempFolder::new("commands");
+        folder.write("review.md", "Review the change.\n$ARGUMENTS");
+        let mut app = App::new(false);
+        app.commands = crate::commands::Commands::read(Some(&folder.0), None);
+        type_text(&mut app, "/re");
+        let hints = app.completion().unwrap().hints;
+        assert!(
+            hints.iter().any(|hint| hint.text == "/review" && hint.description.contains("Review the change.")),
+            "{hints:?}"
+        );
+    }
+
+    #[test]
+    fn at_mentions_the_files_under_the_root_and_completes_one() {
+        let folder = TempFolder::new("mentions");
+        folder.write("src/main.rs", "");
+        folder.write("notes.md", "");
+        let mut app = App::new(false);
+        type_text(&mut app, "look at @src/ma");
+        assert!(app.popup().is_none(), "no root: nothing to mention");
+        app.mentions_from(Some(folder.0.clone()));
+        let completion = app.completion().expect("a completion");
+        assert_eq!(completion.kind, Completing::Mention);
+        assert_eq!(completion.hints[0].text, "@src/main.rs");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input, "look at @src/main.rs ");
     }
 
     #[test]
