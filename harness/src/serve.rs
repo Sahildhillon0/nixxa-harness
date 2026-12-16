@@ -47,9 +47,11 @@ use tokio::sync::{mpsc, watch};
 
 #[cfg(unix)]
 use crate::settings::Settings;
+use crate::wire::ServerMessage;
+#[cfg(unix)]
+use crate::wire::WireFrame;
 #[cfg(unix)]
 use crate::wire::{self, ClientMessage, WireInput};
-use crate::wire::{ServerMessage, WireFrame};
 
 /// How long a connection gets to say what it wants before it is dropped.
 #[cfg(unix)]
@@ -63,6 +65,8 @@ const START_POLL: Duration = Duration::from_millis(50);
 /// The virtual screen's size before any client has said its own.
 #[cfg(unix)]
 const FIRST_SIZE: (u16, u16) = (120, 36);
+/// The most a client's terminal size is taken as, each side: far past any real terminal.
+const MAX_SIDE: u16 = 1_000;
 
 /// The socket the service listens on: `<data dir>/nixxa/serve.sock`.
 #[cfg(unix)]
@@ -97,6 +101,28 @@ pub(crate) async fn run_service(settings: Settings) -> io::Result<()> {
     let dir = socket.parent().expect("the socket has a directory");
     std::fs::create_dir_all(dir)?;
     set_mode(dir, 0o700)?;
+    // One service per data directory, even when two start at once: a lock file made
+    // atomically, holding its owner's pid. A dead owner's file is taken over.
+    let lock_path = dir.join("serve.lock");
+    let _lock = loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = writeln!(file, "{}", std::process::id());
+                break file;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let owner: Option<u32> =
+                    std::fs::read_to_string(&lock_path).ok().and_then(|text| text.trim().parse().ok());
+                if owner.is_some_and(pid_alive) {
+                    eprintln!("nixxa: a Nixxa service is already running (or starting) for this data directory");
+                    return Ok(());
+                }
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            Err(err) => return Err(err),
+        }
+    };
     if UnixStream::connect(&socket).await.is_ok() {
         eprintln!("nixxa: a Nixxa service is already running for this data directory");
         return Ok(());
@@ -116,6 +142,7 @@ pub(crate) async fn run_service(settings: Settings) -> io::Result<()> {
         events,
         stop,
         next_client: AtomicU64::new(1),
+        directory: std::env::current_dir().map(|dir| dir.display().to_string()).unwrap_or_default(),
     });
     let side =
         Side { screen: ServiceScreen::new(state.clone()), events: events_rx, stop: stop_rx, state: state.clone() };
@@ -126,7 +153,21 @@ pub(crate) async fn run_service(settings: Settings) -> io::Result<()> {
     accepting.abort();
     signals.abort();
     let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(&lock_path);
     result
+}
+
+/// Whether a process is alive (`kill -0`, which is a builtin of the shell, so ask the shell).
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -0 {pid} 2>/dev/null"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(not(unix))]
@@ -146,7 +187,7 @@ pub(crate) async fn attach(settings: &Settings) -> io::Result<()> {
             connect_waiting(&socket).await?
         }
     };
-    run_client(stream).await
+    run_client(stream, settings.attach).await
 }
 
 #[cfg(not(unix))]
@@ -234,6 +275,9 @@ pub(crate) struct ServiceState {
     /// Ends the engine (and the service) gracefully.
     stop: mpsc::UnboundedSender<()>,
     next_client: AtomicU64,
+    /// Where the service works, told to clients so one launched elsewhere doesn't join it
+    /// by accident.
+    directory: String,
 }
 
 /// The screen as the engine last drew it, ready to become a [`WireFrame`] for a client.
@@ -257,7 +301,8 @@ impl ServiceState {
         if columns == 0 || rows == 0 {
             return;
         }
-        *self.size.lock().unwrap() = (columns, rows);
+        // Bounded: a client asking for 65535×65535 would want a 4-billion-cell buffer.
+        *self.size.lock().unwrap() = (columns.min(MAX_SIDE), rows.min(MAX_SIDE));
     }
 
     fn size(&self) -> (u16, u16) {
@@ -425,7 +470,8 @@ async fn handle_client(stream: UnixStream, state: Arc<ServiceState>) {
         return;
     }
     // Hello first; the writer then sends the screen as it is at attach, and the latest after.
-    if write_message(&mut write, &ServerMessage::Hello { protocol: wire::PROTOCOL }).await.is_err() {
+    let hello = ServerMessage::Hello { protocol: wire::PROTOCOL, directory: state.directory.clone() };
+    if write_message(&mut write, &hello).await.is_err() {
         state.clear_client(id);
         return;
     }
@@ -526,8 +572,12 @@ async fn watch_signals(state: Arc<ServiceState>) {
 }
 
 /// The client: draws the service's screen in this terminal and sends it this terminal's input.
+///
+/// Unless the user asked for it (`--attach`), it refuses a service working in another
+/// directory: joining it would show another project's sessions, and a place picked there
+/// would be that project's, not this directory's (D-151).
 #[cfg(unix)]
-async fn run_client(stream: UnixStream) -> io::Result<()> {
+async fn run_client(stream: UnixStream, explicit: bool) -> io::Result<()> {
     let (read, write) = stream.into_split();
     let (outgoing, outgoing_rx) = mpsc::unbounded_channel::<ClientMessage>();
     let writer = tokio::spawn(write_inputs(write, outgoing_rx));
@@ -541,14 +591,28 @@ async fn run_client(stream: UnixStream) -> io::Result<()> {
     let _ = outgoing.send(ClientMessage::Hello { protocol: wire::PROTOCOL });
     let _ = outgoing.send(ClientMessage::Input(WireInput::Resize { columns, rows }));
     let mut keys = EventStream::new();
+    // Said once the terminal is restored, never over the screen.
+    let mut note: Option<String> = None;
     let result = loop {
         tokio::select! {
             message = incoming.recv() => match message {
-                Some(ServerMessage::Hello { protocol }) if protocol != wire::PROTOCOL => {
+                Some(ServerMessage::Hello { protocol, .. }) if protocol != wire::PROTOCOL => {
                     break Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("the Nixxa service speaks version {protocol}, this Nixxa version {}", wire::PROTOCOL),
                     ));
+                }
+                Some(ServerMessage::Hello { directory, .. }) => {
+                    let here = std::env::current_dir().map(|dir| dir.display().to_string()).unwrap_or_default();
+                    if directory != here {
+                        if !explicit {
+                            note = Some(format!(
+                                "a Nixxa service is running for {directory}, not for this directory: not joining it (nixxa --attach joins it on purpose)"
+                            ));
+                            break Ok(());
+                        }
+                        note = Some(format!("joining the Nixxa service for {directory}"));
+                    }
                 }
                 Some(ServerMessage::Incompatible { protocol }) => {
                     break Err(io::Error::new(
@@ -568,7 +632,7 @@ async fn run_client(stream: UnixStream) -> io::Result<()> {
                         break Err(err);
                     }
                 }
-                Some(ServerMessage::Hello { .. }) => {}
+
             },
             event = keys.next() => match event {
                 Some(Ok(event)) => {
@@ -584,6 +648,9 @@ async fn run_client(stream: UnixStream) -> io::Result<()> {
     let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     writer.abort();
+    if let Some(note) = note {
+        eprintln!("nixxa: {note}");
+    }
     result
 }
 
@@ -649,6 +716,7 @@ mod tests {
             events,
             stop,
             next_client: AtomicU64::new(1),
+            directory: "/somewhere".into(),
         });
         (state, events_rx, stop_rx)
     }

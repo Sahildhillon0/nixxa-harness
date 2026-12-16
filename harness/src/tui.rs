@@ -1117,7 +1117,9 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                             Vec::new()
                         }
                         (false, Some(TabKey::Close)) => {
-                            if tabs.len() == 1 {
+                            if !tabs.active_mut().app.may_close_tab(std::time::Instant::now()) {
+                                Vec::new()
+                            } else if tabs.len() == 1 {
                                 // The last tab: closing it quits.
                                 vec![(tabs.active_id(), Effect::Quit)]
                             } else {

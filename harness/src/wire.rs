@@ -6,6 +6,10 @@
 //! The screen is sent whole (not as diffs): a client that attaches late gets the current screen
 //! in one message, and there is no state to resynchronise.
 
+// The service speaks over a Unix socket; until Stage 16 gives Windows one, what only it uses
+// is dead code there (but still tested).
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
@@ -30,7 +34,12 @@ pub(crate) enum ClientMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ServerMessage {
     /// The first message of an attached client's stream.
-    Hello { protocol: u32 },
+    Hello {
+        protocol: u32,
+        /// The directory the service works in, so a launch elsewhere knows it would join
+        /// another project's sessions (D-151).
+        directory: String,
+    },
     /// The service speaks another version: nothing more will be sent.
     Incompatible { protocol: u32 },
     /// Another client is attached already: nothing more will be sent.

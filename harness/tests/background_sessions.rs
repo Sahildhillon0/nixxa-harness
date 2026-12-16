@@ -132,8 +132,9 @@ impl Client {
         loop {
             let mut client = Self::attach(socket);
             match client.next(WAIT) {
-                Some(ServerMessage::Hello { protocol }) => {
+                Some(ServerMessage::Hello { protocol, directory }) => {
                     assert_eq!(protocol, wire::PROTOCOL);
+                    assert!(!directory.is_empty(), "the service says where it works");
                     return client;
                 }
                 Some(ServerMessage::Busy) if Instant::now() < deadline => {

@@ -379,6 +379,8 @@ pub(crate) struct App {
     last_ctrl_c: Option<Instant>,
     /// An `/auto` in This directory waiting for a second one.
     auto_again: bool,
+    /// A busy tab's `ctrl-w` waiting for a second press.
+    confirm_close_until: Option<Instant>,
     /// The setup screen, when open.
     pub(crate) setup: Option<Setup>,
     /// Whether the setup form can be opened (not with `--fake`).
@@ -478,6 +480,7 @@ impl App {
             ended: false,
             last_ctrl_c: None,
             auto_again: false,
+            confirm_close_until: None,
             setup: None,
             setup_available: false,
             place: None,
@@ -534,6 +537,20 @@ impl App {
     /// can't be picked.
     pub(crate) fn ask_place(&mut self, blocked: Vec<(Place, String)>) {
         self.place = Some(PlacePicker::new(blocked));
+    }
+
+    /// Whether `ctrl-w` may close this tab now: a busy tab needs a second press within
+    /// [`CONFIRM_AUTO_WINDOW`], since its turn is interrupted and its sandbox goes.
+    pub(crate) fn may_close_tab(&mut self, now: Instant) -> bool {
+        if !self.busy {
+            return true;
+        }
+        if self.confirm_close_until.is_some_and(|until| now < until) {
+            return true;
+        }
+        self.confirm_close_until = Some(now + CONFIRM_AUTO_WINDOW);
+        self.notice = Some("This tab is busy: press ctrl-w again to close it (its turn is interrupted).".into());
+        false
     }
 
     /// Whether a second shift-tab now would switch to Auto in This directory.
@@ -2941,6 +2958,21 @@ pub(crate) mod tests {
         assert!(!app.network.open);
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.input, "x");
+    }
+
+    #[test]
+    fn closing_a_busy_tab_needs_a_second_press() {
+        let mut app = App::new(false);
+        let now = Instant::now();
+        assert!(app.may_close_tab(now), "an idle tab closes at once");
+        app.busy = true;
+        assert!(!app.may_close_tab(now), "a busy tab asks first");
+        assert!(app.notice.as_deref().unwrap_or("").contains("ctrl-w again"), "{:?}", app.notice);
+        assert!(app.may_close_tab(now + Duration::from_secs(1)), "a second press within the window closes");
+        assert!(
+            !app.may_close_tab(now + CONFIRM_AUTO_WINDOW + Duration::from_secs(1)),
+            "after the window it asks again"
+        );
     }
 
     #[test]

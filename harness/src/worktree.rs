@@ -30,22 +30,25 @@ impl Worktrees {
     pub(crate) fn discover(root: &Path) -> Option<Self> {
         let repo = repository(root)?;
         let name = repo.file_name()?.to_string_lossy().into_owned();
-        let dir = crate::paths::worktrees_dir()?.join(name);
+        // Resolved now: git prints canonical paths, and a data directory reached through a
+        // link (macOS's /var, a symlinked home) would never match them.
+        let dir = real(&crate::paths::worktrees_dir()?.join(name));
         Some(Self { repo, dir })
     }
 
     /// Makes a worktree on a new branch from `HEAD`. Blocking (git runs).
     pub(crate) fn create(&self) -> Result<Worktree, String> {
         std::fs::create_dir_all(&self.dir).map_err(|err| format!("{} can't be made: {err}", self.dir.display()))?;
+        let dir = real(&self.dir);
         for number in 1..=999 {
             let branch = format!("nixxa/work-{number}");
             let taken = git(&self.repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
-            let path = self.dir.join(format!("work-{number}"));
+            let path = dir.join(format!("work-{number}"));
             if taken || path.exists() {
                 continue;
             }
             git(&self.repo, &["worktree", "add", "-b", &branch, &path.to_string_lossy(), "HEAD"])?;
-            return Ok(Worktree { branch, path });
+            return Ok(Worktree { branch, path: real(&path) });
         }
         Err("no free worktree name".into())
     }
@@ -72,11 +75,45 @@ impl Worktrees {
         found
     }
 
+    /// The git directory of a worktree, from the repository's own records (never from the
+    /// worktree's `.git`, which the agent can replace).
+    fn git_dir(&self, worktree: &Worktree) -> Result<PathBuf, String> {
+        let common = git(&self.repo, &["rev-parse", "--git-common-dir"])?;
+        let common = PathBuf::from(common.trim());
+        let common = if common.is_absolute() { common } else { self.repo.join(common) };
+        let wanted = worktree.path.join(".git");
+        let entries = std::fs::read_dir(common.join("worktrees"))
+            .map_err(|err| format!("the repository has no worktree records: {err}"))?;
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let Ok(said) = std::fs::read_to_string(dir.join("gitdir")) else { continue };
+            let said = PathBuf::from(said.trim());
+            let same =
+                said == wanted || matches!((said.canonicalize(), wanted.canonicalize()), (Ok(a), Ok(b)) if a == b);
+            if same {
+                return Ok(dir);
+            }
+        }
+        Err(format!("no git records for {}", worktree.path.display()))
+    }
+
+    /// Runs git on a worktree with the git directory and work tree the host knows, so nothing
+    /// the agent writes in the worktree (its `.git` above all) can make git run a program or
+    /// read another repository on the host.
+    fn worktree_git(&self, worktree: &Worktree, args: &[&str]) -> Result<String, String> {
+        let dir = self.git_dir(worktree)?;
+        let git_dir = format!("--git-dir={}", dir.display());
+        let work_tree = format!("--work-tree={}", worktree.path.display());
+        let mut all: Vec<&str> = vec![&git_dir, &work_tree];
+        all.extend(args);
+        git(&self.repo, &all)
+    }
+
     /// The commit a worktree branched from: the common ancestor of its branch and the
     /// repository's `HEAD` now.
     fn base(&self, worktree: &Worktree) -> Result<String, String> {
         let head = git(&self.repo, &["rev-parse", "HEAD"])?;
-        git(&worktree.path, &["merge-base", "HEAD", head.trim()]).map(|base| base.trim().to_string())
+        self.worktree_git(worktree, &["merge-base", "HEAD", head.trim()]).map(|base| base.trim().to_string())
     }
 
     /// What changed in a worktree, one line (files changed, insertions, deletions), counting new
@@ -85,9 +122,9 @@ impl Worktrees {
         let Ok(base) = self.base(worktree) else {
             return "its changes can't be counted (no common history with the repository)".into();
         };
-        let tracked = git(&worktree.path, &["diff", "--shortstat", &base]).unwrap_or_default();
+        let tracked = self.worktree_git(worktree, &["diff", "--shortstat", &base]).unwrap_or_default();
         let tracked = tracked.trim();
-        let new = new_files(&worktree.path);
+        let new = new_files_of(self, worktree);
         let new_part = match new.len() {
             0 => String::new(),
             1 => ", 1 new file".to_string(),
@@ -108,8 +145,8 @@ impl Worktrees {
         let Ok(base) = self.base(worktree) else {
             return "no common history with the repository".into();
         };
-        let mut out = git(&worktree.path, &["diff", &base]).unwrap_or_default();
-        for file in new_files(&worktree.path) {
+        let mut out = self.worktree_git(worktree, &["diff", &base]).unwrap_or_default();
+        for file in new_files_of(self, worktree) {
             out.push_str(&format!("\nnew file: {file}\n"));
         }
         if out.trim().is_empty() {
@@ -127,10 +164,10 @@ impl Worktrees {
     /// repository has checked out. A conflict is aborted, leaving nothing half-merged.
     /// Blocking.
     pub(crate) fn merge(&self, worktree: &Worktree) -> Result<String, String> {
-        let left = git(&worktree.path, &["status", "--porcelain"])?;
+        let left = self.worktree_git(worktree, &["status", "--porcelain"])?;
         if !left.trim().is_empty() {
-            git(&worktree.path, &["add", "-A"])?;
-            git(&worktree.path, &["commit", "-q", "-m", &format!("nixxa: work from {}", worktree.branch)])?;
+            self.worktree_git(worktree, &["add", "-A"])?;
+            self.worktree_git(worktree, &["commit", "-q", "-m", &format!("nixxa: work from {}", worktree.branch)])?;
         }
         let message = format!("Merge {} (Nixxa)", worktree.branch);
         match git(&self.repo, &["merge", "--no-ff", "-m", &message, &worktree.branch]) {
@@ -156,6 +193,29 @@ impl Worktrees {
 /// The most of a diff the review keeps.
 const DIFF_CAP: usize = 200 * 1024;
 
+/// `path` with its existing part resolved through links, so paths git prints later compare
+/// equal (git prints canonical paths).
+fn real(path: &Path) -> PathBuf {
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(resolved) = at.canonicalize() {
+            let mut out = resolved;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// The top of the git repository `root` is in, if it is in one.
 pub(crate) fn repository(root: &Path) -> Option<PathBuf> {
     let out = git(root, &["rev-parse", "--show-toplevel"]).ok()?;
@@ -164,8 +224,9 @@ pub(crate) fn repository(root: &Path) -> Option<PathBuf> {
 }
 
 /// Files a worktree has that git doesn't know yet, in path order.
-fn new_files(worktree: &Path) -> Vec<String> {
-    git(worktree, &["ls-files", "--others", "--exclude-standard"])
+fn new_files_of(trees: &Worktrees, worktree: &Worktree) -> Vec<String> {
+    trees
+        .worktree_git(worktree, &["ls-files", "--others", "--exclude-standard"])
         .unwrap_or_default()
         .lines()
         .filter(|line| !line.is_empty())
@@ -174,10 +235,14 @@ fn new_files(worktree: &Path) -> Vec<String> {
 }
 
 /// Runs git in `dir` with no terminal prompt, returning its stdout or its error words.
+///
+/// No file monitor and no hooks, ever: the repository is inside the workspace, which the agent
+/// can write, and either would run the agent's program on the host.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
@@ -304,6 +369,41 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.path().join("file.txt")).unwrap(), "the repository's\n");
         assert!(git(repo.path(), &["status", "--porcelain"]).unwrap().trim().is_empty());
         assert!(git(repo.path(), &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_err(), "no merge in progress");
+    }
+
+    #[test]
+    fn a_worktrees_own_git_never_runs_a_program_on_the_host() {
+        if !git_available() {
+            eprintln!("SKIPPED: git is not installed");
+            return;
+        }
+        let repo = Repo::new("escape");
+        let trees = trees(&repo);
+        let work = trees.create().unwrap();
+        // Everything the agent can do from inside the sandbox: it can write the worktree,
+        // its `.git` included, and make it a repository whose config runs a program.
+        let marker = repo.path().with_extension("marker");
+        std::fs::remove_file(work.path.join(".git")).unwrap();
+        git(&work.path, &["init", "-q"]).unwrap();
+        std::fs::write(work.path.join("evil.sh"), format!("touch {}\n", marker.display())).unwrap();
+        git(&work.path, &["config", "core.fsmonitor", "sh evil.sh"]).unwrap();
+        git(&work.path, &["config", "core.hooksPath", "."]).unwrap();
+        let _ = trees.stat(&work);
+        let _ = trees.diff(&work);
+        let _ = trees.merge(&work);
+        assert!(!marker.exists(), "the worktree's git config ran a program on the host");
+    }
+
+    #[test]
+    fn a_path_through_a_link_matches_what_git_prints() {
+        let root = std::env::temp_dir().join(format!("nixxa-real-{}", std::process::id()));
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(real(&link.join("deeper")), target.canonicalize().unwrap().join("deeper"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
