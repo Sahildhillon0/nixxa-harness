@@ -2,12 +2,13 @@
 //! pipes and process group as a language server here.
 //!
 //! Not isolated, like everything in [`HostSandbox`](crate::host::HostSandbox): the program
-//! is the user's own, with the user's reach. The harness's secret variables are removed from
-//! its environment, as for commands; the spec's variables (a configured server's
-//! credentials) are added. Ending it kills its process group, so what it started goes with
-//! it; a process that leaves the group (`setsid`) outlives it, one more way this mode isn't
-//! isolated. Its stderr's tail rides in the `Closed` reason, the way the host MCP transport
-//! keeps it, so a server that can't start says why.
+//! is the user's own, with the user's reach. It gets only an allowlist of this process's
+//! environment (the same one the host MCP transport passes), never a stray secret of the
+//! harness's; the spec's variables (a configured server's credentials) are added. Ending it
+//! kills its process group, so what it started goes with it; a process that leaves the group
+//! (`setsid`) outlives it, one more way this mode isn't isolated. Its stderr's tail rides in
+//! the `Closed` reason, the way the host MCP transport keeps it, so a server that can't start
+//! says why.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -25,6 +26,22 @@ use nixxa_contracts::{OpenService, SandboxError, Service, ServiceEvent, ServiceS
 const STDERR_KEPT: usize = 2_000;
 /// How long `close` and `reset` wait for the service to end.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// What a service is given of this process's environment (as the host MCP transport gives
+/// it): nothing else, so a key the harness holds can't leak into a program that logs it.
+const PASSED_ON: [&str; 12] = [
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "SYSTEMROOT",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SHELL",
+    "COMSPEC",
+];
 
 /// One running service, as the sandbox sees it (to end it on reset or drop).
 #[derive(Debug)]
@@ -84,9 +101,15 @@ pub(crate) fn open(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .process_group(0);
-    for name in hidden_env {
-        command.env_remove(name);
+        .process_group(0)
+        .env_clear();
+    for name in PASSED_ON {
+        if hidden_env.iter().any(|hidden| hidden == name) {
+            continue;
+        }
+        if let Ok(value) = std::env::var(name) {
+            command.env(name, value);
+        }
     }
     command.envs(spec.env.iter().map(|(name, value)| (name, value)));
     let mut child =

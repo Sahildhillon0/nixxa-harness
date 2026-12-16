@@ -143,8 +143,8 @@ supervisor with a socket for its stdin and stdout, exactly as it runs a language
 Landlock, network proxy), not the agent's job, several at once, flow-controlled output
 (64 KiB ahead of the acknowledgements), its stderr's tail in the closed reason. Its
 environment is the daemon's own plus the spec's variables, never the host process's.
-`HostSandbox` runs it directly (`src/host_service.rs`, Unix), without the hidden variables,
-in a process group killed on close. `FakeSandbox` scripts `cat` (echoes) and ends any other
+`HostSandbox` runs it directly (`src/host_service.rs`, Unix), with an allowlist of the
+environment like the host MCP transport's, in a process group killed on close. `FakeSandbox` scripts `cat` (echoes) and ends any other
 program. Without Landlock the bwrap backend has no service.
 
 Tests: `src/lsp/tests.rs` (a fake server: positions in the agent's terms, a changed file asked
