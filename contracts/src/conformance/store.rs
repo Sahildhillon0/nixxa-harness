@@ -2,8 +2,8 @@
 
 use super::{T0, account, id, workspace};
 use crate::{
-    AccountRef, AccountUsage, Action, ActionRecord, ActionRequest, Content, Message, NewSession, Observation, Outcome,
-    Role, SandboxAction, SessionId, Store, StoreError, Timestamp, Usage, UsageRecord, Verdict,
+    AccountRef, AccountUsage, Action, ActionRecord, ActionRequest, ApprovedBy, Content, Message, NewSession,
+    Observation, Outcome, Role, SandboxAction, SessionId, Store, StoreError, Timestamp, Usage, UsageRecord, Verdict,
 };
 
 fn new_session(at: Timestamp) -> NewSession {
@@ -51,6 +51,7 @@ async fn appends_keep_order(store: &dyn Store) {
     let record = ActionRecord {
         request,
         verdict: Verdict::Allow,
+        approved_by: Some(ApprovedBy::User),
         observation: Some(observation),
         checkpoint: Some(crate::CheckpointId::new("c1")),
         at: Timestamp(3),

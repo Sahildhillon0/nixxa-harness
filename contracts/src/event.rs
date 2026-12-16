@@ -106,6 +106,12 @@ pub enum Event {
         /// The account.
         account: AccountRef,
     },
+    /// What is left of the configured budgets (sent at a session's start and after each step,
+    /// Stage 14).
+    Budget {
+        /// The left amounts.
+        left: crate::project::BudgetLeft,
+    },
     /// Something went wrong. Never contains secrets.
     Error {
         /// The turn, if any.

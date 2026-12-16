@@ -35,6 +35,22 @@ pub struct SessionInfo {
     pub first_message: Option<String>,
 }
 
+/// Who or what let an allowed action run (Stage 14): the audit says who approved each action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", content = "detail", rename_all = "snake_case")]
+pub enum ApprovedBy {
+    /// The user answered an approval prompt.
+    User,
+    /// Auto mode approved it without asking (D-052).
+    Auto,
+    /// A step of a plan the user approved as a whole (D-084).
+    Plan,
+    /// A policy rule allowed it without asking (what the rule is, in words).
+    Policy(String),
+    /// A non-interactive front-end (CI mode) approved it.
+    Ci,
+}
+
 /// One action as it went through the loop.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionRecord {
@@ -42,6 +58,10 @@ pub struct ActionRecord {
     pub request: ActionRequest,
     /// What the policy gate (or the human) decided.
     pub verdict: Verdict,
+    /// Who or what approved it, for an action that was allowed (Stage 14). `None` for a
+    /// refusal, and in records written before Stage 14.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<ApprovedBy>,
     /// The result, if it ran.
     pub observation: Option<Observation>,
     /// The checkpoint taken just before it ran, for an action that can change files: undoing
