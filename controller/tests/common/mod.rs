@@ -279,6 +279,7 @@ impl Sandbox for FakeSandbox {
             terminal: false,
             checkpoints: true,
             lsp: self.lsp,
+            services: false,
             actions: SandboxActionKind::ALL
                 .into_iter()
                 .filter(|kind| {

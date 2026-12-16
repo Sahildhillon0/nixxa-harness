@@ -135,6 +135,18 @@ by seccomp. Without Landlock there is no terminal. `HostSandbox` runs the user's
 Unix only; Windows says it needs ConPTY), without the hidden variables, killed in `Drop`.
 `FakeSandbox` has a scripted one.
 
+**Services (D-147):** `Sandbox::start_service(ServiceSpec { program, args, env })` → a `Service`
+handle (`write`, `close`) and a stream of output then `Closed { reason }`, for a long-lived
+program (a user-added MCP server). In `BwrapSandbox` the daemon runs it under its own
+supervisor with a socket for its stdin and stdout, exactly as it runs a language server
+(`src/bin/nixxa-sandboxd/service.rs`, protocol version 8): confined like one (rlimits,
+Landlock, network proxy), not the agent's job, several at once, flow-controlled output
+(64 KiB ahead of the acknowledgements), its stderr's tail in the closed reason. Its
+environment is the daemon's own plus the spec's variables, never the host process's.
+`HostSandbox` runs it directly (`src/host_service.rs`, Unix), with an allowlist of the
+environment like the host MCP transport's, in a process group killed on close. `FakeSandbox` scripts `cat` (echoes) and ends any other
+program. Without Landlock the bwrap backend has no service.
+
 Tests: `src/lsp/tests.rs` (a fake server: positions in the agent's terms, a changed file asked
 again, work that never ends reported as not settled, no server as an answer, bad arguments
 refused before any server starts, a request with no answer failing in time, a server that keeps
@@ -148,6 +160,8 @@ hard links, locked directories, the cap, metadata put back, and the 10,000-file 
 its whole tree at once and nothing else, exit / reset / daemon death with reasons, one at a time,
 invisible to the agent's job actions and events, its requests attributed to it, no secret
 environment or host files, unreachable from the agent's commands, TIOCSTI refused),
+`tests/service.rs` (a service in the sandbox sees only its own environment, several at once
+closing independently, a missing program ending with a reason, closing killing its whole tree),
 `tests/network.rs` (blocked and allowed hosts, private addresses, IP literals, ports, raw
 TCP and UDP, Off, the mount, job attribution; two `needs_internet_` tests run with `--ignored`),
 the proxy's own tests (`src/proxy/tests.rs`), `tests/bwrap_conformance.rs` (the contract suite), `tests/bwrap.rs` (cancellation, reset,

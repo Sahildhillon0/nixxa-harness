@@ -49,6 +49,14 @@ Replace one, and the rest never notice.
 > and a library's current docs come from **Context7**. Language servers run inside the sandbox;
 > CodeGraph and Context7 run on the host.
 >
+> **Stages 11 and 12 — Knowledge and extensibility: done.** claude-mem and your **Obsidian
+> vault** are real sources, primed at a session's start and written back when it ends, beside
+> CodeGraph and Context7. **`ctrl-k`** is the knowledge panel: each source's status, where it
+> lives, and on/off for the session (`[knowledge.<id>]` in `config.toml` sets a default or a
+> path). User-added **MCP servers** (`[mcp.<name>]`) run on the host, or for stdio ones inside
+> the sandbox; **skills** (`SKILL.md` folders) and **slash commands** (Markdown templates)
+> extend the agent per user or project.
+>
 > **Stage 8 — Plan mode and the verify loop: done.** `shift-tab` now cycles Ask → **Plan**
 > → Auto. In Plan the agent only reads, then proposes the whole change as one **plan**: each edit
 > as its diff, each command as its text. You approve it once, take steps out, edit a command, or
@@ -176,8 +184,8 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 8 | Plan mode & verify loop | Approve a whole **plan** (dry run) instead of each step; the **test/lint loop** within a budget | **done** |
 | 9 | Accounts & providers | All major providers, multiple accounts per provider, cloud accounts, sign-in where permitted, account switcher, per-account usage, **local-model profiles** | done |
 | 10 | Code intelligence | **LSP diagnostics**, a **repo map**, **CodeGraph** + **Context7** | done |
-| 11 | Knowledge — personal | MCP client, **Obsidian vault** + **claude-mem**, cross-OS discovery, session write-back | **in progress** (sources, discovery, primer and write-back done; knowledge panel and per-source config pending) |
-| 12 | Extensibility | User-added **MCP servers**, **skills**, **slash commands** | **in progress** (slash commands done; skills and user MCP servers next) |
+| 11 | Knowledge — personal | MCP client, **Obsidian vault** + **claude-mem**, cross-OS discovery, session write-back | done |
+| 12 | Extensibility | User-added **MCP servers** (host or sandbox), **skills**, **slash commands**, the **`ctrl-k` knowledge panel** and per-source config | done |
 | 13 | Parallel & background agents | Tabs, **git worktrees** each in its own sandbox with a merge review, background sessions | planned |
 | 14 | Policy, replay & audit | LOCKED mode, per-source rules, budgets, **session replay**, **audit export** | planned |
 | 15 | Editor & CI | **Agent Client Protocol** for editors, **GitHub Action / CI mode** | planned |

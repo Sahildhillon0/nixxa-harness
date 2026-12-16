@@ -26,7 +26,7 @@ use nixxa_db::SqliteStore;
 use nixxa_db::memory::MemoryStore;
 #[cfg(test)]
 use nixxa_knowledge::fake::FakeKnowledge;
-use nixxa_knowledge::{CodeGraph, ServerConfig, Sources, Transport};
+use nixxa_knowledge::{ServerConfig, Sources, Transport};
 
 use crate::cloud::{CLOUDS, CloudKind, CloudPlace, place_setting};
 use crate::pins::Pins;
@@ -102,14 +102,7 @@ pub(crate) fn controller(
         brain,
         workplace.sandbox.clone(),
         store,
-        Arc::new(Sources::new(
-            services
-                .personal
-                .into_iter()
-                .chain([Arc::new(CodeGraph::discover(workspace.root.clone())) as Arc<dyn Knowledge>])
-                .chain(services.docs)
-                .collect(),
-        )),
+        services.sources.clone() as Arc<dyn Knowledge>,
         Arc::new(TuiApprovals::new(ui.tx.clone(), ui.auto.clone())),
         Arc::new(ChannelSink::new(ui.tx.clone(), ui.generation.clone())),
         {
@@ -133,19 +126,45 @@ pub(crate) fn controller(
 }
 
 /// The user's MCP servers for a session, their credentials taken from `accounts`. A server that
-/// can't be set up is left out, and a note says why (never quietly moved to the host).
-pub(crate) async fn mcp_servers(config: &crate::config::Config, models: &Models) -> (Vec<ServerConfig>, Vec<String>) {
+/// can't be set up is left out, and a note says why (never quietly moved between host and
+/// sandbox). One set to run in the sandbox runs there (D-147), when this sandbox can start
+/// services.
+pub(crate) async fn mcp_servers(
+    config: &crate::config::Config,
+    models: &Models,
+    sandbox: &Arc<dyn nixxa_contracts::Sandbox>,
+) -> (Vec<ServerConfig>, Vec<String>) {
     use crate::config::{Kind, Run};
 
     let mut servers = Vec::new();
     let mut notes = Vec::new();
     for server in &config.mcp {
         if server.run == Run::Sandbox {
-            notes.push(format!(
-                "MCP server `{}` is set to run in the sandbox, which isn't supported yet: it was not started.",
-                server.name
-            ));
-            continue;
+            let capabilities = sandbox.capabilities();
+            match &server.transport {
+                // Only an isolated sandbox is a sandbox: in This directory the server would
+                // run on the real host with the host's environment, worse than `run = "host"`.
+                Kind::Stdio { .. } if !capabilities.services => {
+                    notes.push(format!(
+                        "MCP server `{}` is set to run in the sandbox, but this sandbox can't start a service: it was not started (use run = \"host\" to run it on the host).",
+                        server.name
+                    ));
+                    continue;
+                }
+                Kind::Stdio { .. } if !capabilities.isolated => {
+                    notes.push(format!(
+                        "MCP server `{}` is set to run in the sandbox, but this sandbox isn't isolated (This directory): it was not started, never run on the host instead (use run = \"host\" if you mean that).",
+                        server.name
+                    ));
+                    continue;
+                }
+                // A remote endpoint has nothing to run locally: the client reaches it from the host.
+                Kind::Http { .. } => notes.push(format!(
+                    "MCP server `{}` is a remote HTTP endpoint: it is reached from the host, not run in the sandbox.",
+                    server.name
+                )),
+                _ => {}
+            }
         }
         let mut given: Vec<(String, Secret)> = Vec::new();
         let mut failed = None;
@@ -167,6 +186,12 @@ pub(crate) async fn mcp_servers(config: &crate::config::Config, models: &Models)
             continue;
         }
         let transport = match &server.transport {
+            Kind::Stdio { command, args } if server.run == Run::Sandbox => Transport::Sandbox {
+                sandbox: Arc::clone(sandbox),
+                command: command.clone(),
+                args: args.clone(),
+                env: given,
+            },
             Kind::Stdio { command, args } => {
                 Transport::Stdio { command: command.clone(), args: args.clone(), env: given }
             }
@@ -275,10 +300,11 @@ const DOCS_PROVIDER: &str = "context7";
 pub(crate) struct Services {
     /// Scrubs what leaves for the model (D-074).
     pub(crate) scrubber: Arc<Scrubber>,
-    /// Library documentation (Stage 10); none under `--fake`, which stays off the network.
-    pub(crate) docs: Option<Arc<dyn Knowledge>>,
+    /// Every source of the session as one set, built by the caller so the knowledge panel
+    /// (`ctrl-k`, D-148) holds the same handle the controller reads.
+    pub(crate) sources: Arc<Sources>,
     /// The user's memory and vault (Stage 11), and skills (Stage 12), or the Stage 2 fake
-    /// under `--fake`.
+    /// under `--fake`. Kept for the write-back at the end of a session (D-141).
     pub(crate) personal: Vec<Arc<dyn Knowledge>>,
     /// What skills add to the agent's instructions (Stage 12); empty when there are none.
     pub(crate) instructions: String,
@@ -981,7 +1007,7 @@ pub(crate) mod tests {
     fn test_services() -> Services {
         Services {
             scrubber: test_scrubber(),
-            docs: None,
+            sources: Arc::new(Sources::new(vec![Arc::new(FakeKnowledge) as Arc<dyn Knowledge>])),
             personal: vec![Arc::new(FakeKnowledge) as Arc<dyn Knowledge>],
             instructions: String::new(),
         }
@@ -1129,10 +1155,50 @@ pub(crate) mod tests {
         task.await.unwrap();
     }
 
-    /// The user's MCP servers get their credentials from accounts; a sandboxed one is refused,
-    /// never quietly run on the host; a missing account leaves it out with a note.
+    /// A sandbox that is isolated or not, starts services or not: for the choices below.
+    struct Stub {
+        isolated: bool,
+        services: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl nixxa_contracts::Sandbox for Stub {
+        fn capabilities(&self) -> nixxa_contracts::SandboxCapabilities {
+            nixxa_contracts::SandboxCapabilities {
+                backend: "stub".into(),
+                isolated: self.isolated,
+                network: nixxa_contracts::NetworkAccess::Unrestricted,
+                jobs: false,
+                terminal: false,
+                checkpoints: false,
+                lsp: false,
+                services: self.services,
+                actions: vec![],
+            }
+        }
+
+        async fn execute(
+            &self,
+            _id: nixxa_contracts::ActionId,
+            _action: nixxa_contracts::SandboxAction,
+        ) -> Result<nixxa_contracts::Observation, nixxa_contracts::SandboxError> {
+            Err(nixxa_contracts::SandboxError::Unsupported("nothing".into()))
+        }
+
+        async fn health(&self) -> Result<(), nixxa_contracts::SandboxError> {
+            Ok(())
+        }
+
+        async fn reset(&self) -> Result<(), nixxa_contracts::SandboxError> {
+            Ok(())
+        }
+    }
+
+    /// The user's MCP servers get their credentials from accounts; a sandboxed one runs in
+    /// the sandbox when it can (D-147), is refused with a note when it can't, and is never
+    /// quietly run on the host; a missing account leaves a server out with a note.
     #[tokio::test]
-    async fn mcp_servers_take_credentials_from_accounts_and_never_run_in_the_sandbox() {
+    async fn mcp_servers_take_credentials_from_accounts_and_run_sandboxed_where_they_can() {
         use crate::config::{Config, Kind, McpServer, Run};
 
         let found = replaying(&Replay::new());
@@ -1151,12 +1217,14 @@ pub(crate) mod tests {
         let config = Config {
             mcp: vec![
                 server("github", Run::Host, vec![("TOKEN", AccountRef::new("github", "work"))]),
-                server("boxed", Run::Sandbox, vec![]),
+                server("boxed", Run::Sandbox, vec![("TOKEN", AccountRef::new("github", "work"))]),
                 server("lost", Run::Host, vec![("KEY", AccountRef::new("github", "none"))]),
             ],
+            knowledge: vec![],
         };
-        let (servers, notes) = mcp_servers(&config, &found).await;
-        assert_eq!(servers.len(), 1, "{notes:?}");
+        let real: Arc<dyn nixxa_contracts::Sandbox> = Arc::new(Stub { isolated: true, services: true });
+        let (servers, notes) = mcp_servers(&config, &found, &real).await;
+        assert_eq!(servers.len(), 2, "{notes:?}");
         assert_eq!(servers[0].name, "github");
         assert!(servers[0].read_only);
         match &servers[0].transport {
@@ -1167,8 +1235,32 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(notes.iter().any(|note| note.contains("sandbox")), "{notes:?}");
+        assert_eq!(servers[1].name, "boxed");
+        match &servers[1].transport {
+            Transport::Sandbox { sandbox, command, env, .. } => {
+                assert!(std::sync::Arc::ptr_eq(sandbox, &real), "the session's sandbox");
+                assert_eq!(command, "npx");
+                assert_eq!(env[0].1.expose(), "gh-key-1234");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!notes.iter().any(|note| note.contains("sandbox")), "{notes:?}");
         assert!(notes.iter().any(|note| note.contains("`lost` was not started")), "{notes:?}");
+
+        // A sandbox that can't start services: the sandboxed server is left out with a note,
+        // never run on the host instead.
+        let none: Arc<dyn nixxa_contracts::Sandbox> = Arc::new(Stub { isolated: true, services: false });
+        let (servers, notes) = mcp_servers(&config, &found, &none).await;
+        assert_eq!(servers.len(), 1, "{notes:?}");
+        assert!(notes.iter().any(|note| note.contains("`boxed`") && note.contains("sandbox")), "{notes:?}");
+
+        // This directory isn't isolated, so a server set to the sandbox is refused too: running
+        // it there would be no sandbox at all, with the host's whole environment.
+        let here: Arc<dyn nixxa_contracts::Sandbox> = Arc::new(Stub { isolated: false, services: true });
+        let (servers, notes) = mcp_servers(&config, &found, &here).await;
+        assert_eq!(servers.len(), 1, "{notes:?}");
+        assert_eq!(servers[0].name, "github");
+        assert!(notes.iter().any(|note| note.contains("`boxed`") && note.contains("isn't isolated")), "{notes:?}");
     }
 
     /// The scripted brain, remembering every context it is given.
@@ -1286,7 +1378,7 @@ pub(crate) mod tests {
             &link,
             Services {
                 scrubber: scrubber.clone(),
-                docs: None,
+                sources: Arc::new(Sources::new(vec![Arc::new(FakeKnowledge) as Arc<dyn Knowledge>])),
                 personal: vec![Arc::new(FakeKnowledge) as Arc<dyn Knowledge>],
                 instructions: String::new(),
             },

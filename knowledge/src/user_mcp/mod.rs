@@ -14,10 +14,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use nixxa_contracts::{
-    ActionId, Knowledge, KnowledgeEntry, KnowledgeError, Observation, Outcome, Primer, Secret, SourceId, SourceInfo,
-    SourceStatus, ToolSpec, WorkspaceInfo,
+    ActionId, Knowledge, KnowledgeEntry, KnowledgeError, Observation, OpenService, Outcome, Primer, Sandbox, Secret,
+    ServiceEvent, ServiceSpec, SourceId, SourceInfo, SourceStatus, ToolSpec, WorkspaceInfo,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use crate::codegraph::find_on_path;
@@ -45,7 +47,7 @@ const PASSED_ON: [&str; 12] = [
 ];
 
 /// How a server is reached.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Transport {
     /// A program on this machine, spoken to over its stdin and stdout.
     Stdio {
@@ -61,6 +63,58 @@ pub enum Transport {
         /// The account's key, sent as a bearer token.
         key: Option<Secret>,
     },
+    /// A program the sandbox runs for us, in the same place as the agent's commands
+    /// (D-147). Its environment is the sandbox's own scrubbed one plus these credentials;
+    /// nothing of this process's environment crosses into the sandbox.
+    Sandbox {
+        /// The sandbox that runs it.
+        sandbox: std::sync::Arc<dyn Sandbox>,
+        /// The program, found on the sandbox's `PATH` (or as given when it is a path).
+        command: String,
+        args: Vec<String>,
+        /// Credentials from `accounts`, passed as environment variables.
+        env: Vec<(String, Secret)>,
+    },
+}
+
+impl std::fmt::Debug for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdio { command, args, env } => {
+                f.debug_struct("Stdio").field("command", command).field("args", args).field("env", &names(env)).finish()
+            }
+            Self::Http { url, key } => f.debug_struct("Http").field("url", url).field("key", &key.is_some()).finish(),
+            Self::Sandbox { command, args, env, .. } => f
+                .debug_struct("Sandbox")
+                .field("command", command)
+                .field("args", args)
+                .field("env", &names(env))
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for Transport {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Stdio { command: a, args: args_a, env: env_a },
+                Self::Stdio { command: b, args: args_b, env: env_b },
+            ) => a == b && args_a == args_b && env_a == env_b,
+            (Self::Http { url: a, key: key_a }, Self::Http { url: b, key: key_b }) => a == b && key_a == key_b,
+            (
+                Self::Sandbox { sandbox: sand_a, command: a, args: args_a, env: env_a },
+                Self::Sandbox { sandbox: sand_b, command: b, args: args_b, env: env_b },
+            ) => std::sync::Arc::ptr_eq(sand_a, sand_b) && a == b && args_a == args_b && env_a == env_b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Transport {}
+
+fn names(env: &[(String, Secret)]) -> Vec<&str> {
+    env.iter().map(|(name, _)| name.as_str()).collect()
 }
 
 /// One user-added server, as the harness configured it.
@@ -112,7 +166,7 @@ impl UserMcp {
             .map(|config| {
                 let program = match &config.transport {
                     Transport::Stdio { command, .. } => find_on_path(command),
-                    Transport::Http { .. } => None,
+                    Transport::Http { .. } | Transport::Sandbox { .. } => None,
                 };
                 Server { config, program, link: Mutex::new(Link::default()) }
             })
@@ -139,6 +193,15 @@ impl UserMcp {
                 let spawn = Spawn { program, args: args.clone(), cwd: self.cwd.clone(), env: passed };
                 let stdio = Stdio::spawn(&spawn, REQUEST_TIMEOUT).map_err(|err| err.to_string())?;
                 Client::connect(stdio).await.map_err(|err| err.to_string())?
+            }
+            Transport::Sandbox { sandbox, command, args, env } => {
+                let spec = ServiceSpec {
+                    program: command.clone(),
+                    args: args.clone(),
+                    env: env.iter().map(|(name, secret)| (name.clone(), secret.expose().to_string())).collect(),
+                };
+                let open = sandbox.start_service(spec).await.map_err(|err| err.to_string())?;
+                Client::connect(over_service(open)).await.map_err(|err| err.to_string())?
             }
             Transport::Http { url, key } => {
                 // A key never goes over plain http to another machine (where the server runs is
@@ -263,6 +326,55 @@ impl Knowledge for UserMcp {
         self.server(source)?;
         Err(KnowledgeError::Unsupported("an MCP server takes no records".into()))
     }
+}
+
+/// A sandboxed service as an MCP stdio transport: two pumps over a duplex stream, one each
+/// way, so the client's line reading and the sandbox's credit window bound everything in
+/// between. When the service ends, its closed reason (with its stderr's tail) is what a
+/// failed request says.
+fn over_service(open: OpenService) -> Stdio {
+    use std::sync::Mutex as StdMutex;
+    let OpenService { service, mut events } = open;
+    let said = std::sync::Arc::new(StdMutex::new(String::new()));
+    let (client_side, service_side) = tokio::io::duplex(64 * 1024);
+    let (mut service_read, mut service_write) = tokio::io::split(service_side);
+    let (client_read, client_write) = tokio::io::split(client_side);
+    let said_out = std::sync::Arc::clone(&said);
+    tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+            match event {
+                ServiceEvent::Output(data) => {
+                    if service_write.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                ServiceEvent::Closed { reason } => {
+                    if let Ok(mut said) = said_out.lock() {
+                        *said = reason;
+                    }
+                    break;
+                }
+            }
+        }
+        // Ends the reader's stream (the split halves share the stream, so dropping this one
+        // isn't enough): a request in flight fails at once with the closed reason, instead of
+        // waiting for its timeout.
+        let _ = service_write.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let mut buf = [0u8; 8192];
+        loop {
+            match service_read.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if service.write(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Stdio::over_with_reason(client_read, client_write, REQUEST_TIMEOUT, said)
 }
 
 /// `text` cut to what may reach the model, with a note when it was.

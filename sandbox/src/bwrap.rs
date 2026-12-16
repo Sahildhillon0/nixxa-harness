@@ -48,9 +48,9 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
 use nixxa_contracts::{
-    ActionId, CheckpointId, JobId, NetworkAccess, NetworkPolicy, Observation, OpenTerminal, Outcome, Protection,
-    ProtectionKind, Sandbox, SandboxAction, SandboxActionKind, SandboxCapabilities, SandboxError, SandboxEvent,
-    Terminal, TerminalEvent, TerminalSize, WorkspaceDiff,
+    ActionId, CheckpointId, JobId, NetworkAccess, NetworkPolicy, Observation, OpenService, OpenTerminal, Outcome,
+    Protection, ProtectionKind, Sandbox, SandboxAction, SandboxActionKind, SandboxCapabilities, SandboxError,
+    SandboxEvent, Service, ServiceEvent, ServiceSpec, Terminal, TerminalEvent, TerminalSize, WorkspaceDiff,
 };
 
 use crate::JobLimits;
@@ -232,6 +232,8 @@ struct Inner {
     generation: AtomicU64,
     /// The last id given to a terminal.
     terminals: AtomicU64,
+    /// The last id given to a service.
+    services: AtomicU64,
     /// The protected-path rules, and the paths they kept read-only when given (#5).
     protected: StdMutex<(crate::protect::Rules, Vec<(String, PathBuf)>)>,
 }
@@ -240,6 +242,8 @@ type Jobs = Arc<StdMutex<HashMap<JobId, Instant>>>;
 type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Reply>>>>;
 /// The open terminals' streams, by id.
 type Terminals = Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<TerminalEvent>>>>;
+/// The open services' streams, by id.
+type Services = Arc<StdMutex<HashMap<u64, mpsc::UnboundedSender<ServiceEvent>>>>;
 
 /// One running daemon.
 struct Conn {
@@ -251,6 +255,8 @@ struct Conn {
     pending: Pending,
     /// Where each open terminal's output goes.
     terminals: Terminals,
+    /// Where each open service's output goes.
+    services: Services,
     next_id: AtomicU64,
     /// False once either pipe has failed.
     alive: Arc<AtomicBool>,
@@ -307,6 +313,7 @@ impl BwrapSandbox {
                 proxy,
                 generation: AtomicU64::new(0),
                 terminals: AtomicU64::new(0),
+                services: AtomicU64::new(0),
                 protected: StdMutex::default(),
             }),
         })
@@ -537,6 +544,7 @@ impl Inner {
 
         let pending = Pending::default();
         let terminals = Terminals::default();
+        let services = Services::default();
         let alive = Arc::new(AtomicBool::new(true));
         let (frames, outgoing) = mpsc::unbounded_channel();
         let writer = tokio::spawn(write_frames(stdin, outgoing, Arc::clone(&alive)));
@@ -547,12 +555,14 @@ impl Inner {
             self.events.clone(),
             Arc::clone(&self.jobs),
             Arc::clone(&terminals),
+            Arc::clone(&services),
         ));
         Ok(Conn {
             child: StdMutex::new(child),
             frames,
             pending,
             terminals,
+            services,
             next_id: AtomicU64::new(1),
             alive,
             tasks: [writer.abort_handle(), reader.abort_handle()],
@@ -697,6 +707,7 @@ async fn read_frames(
     events: broadcast::Sender<SandboxEvent>,
     jobs: Jobs,
     terminals: Terminals,
+    services: Services,
 ) {
     loop {
         match read_frame::<_, FromDaemon>(&mut stdout).await {
@@ -731,6 +742,16 @@ async fn read_frames(
                     let _ = tx.send(TerminalEvent::Closed { reason });
                 }
             }
+            Ok(FromDaemon::ServiceOutput { service, data }) => {
+                if let Some(tx) = services.lock().ok().and_then(|open| open.get(&service).cloned()) {
+                    let _ = tx.send(ServiceEvent::Output(data));
+                }
+            }
+            Ok(FromDaemon::ServiceClosed { service, reason }) => {
+                if let Some(tx) = services.lock().ok().and_then(|mut open| open.remove(&service)) {
+                    let _ = tx.send(ServiceEvent::Closed { reason });
+                }
+            }
             Ok(FromDaemon::Hello { .. }) => {}
             Err(err) => {
                 tracing::debug!(target: "nixxa_sandbox", "the sandbox daemon's output ended: {err}");
@@ -747,6 +768,11 @@ async fn read_frames(
     let open: Vec<_> = terminals.lock().map(|mut open| open.drain().collect()).unwrap_or_default();
     for (_, tx) in open {
         let _ = tx.send(TerminalEvent::Closed { reason: "the sandbox stopped".into() });
+    }
+    // Neither can a service.
+    let open: Vec<_> = services.lock().map(|mut open| open.drain().collect()).unwrap_or_default();
+    for (_, tx) in open {
+        let _ = tx.send(ServiceEvent::Closed { reason: "the sandbox stopped".into() });
     }
 }
 
@@ -832,6 +858,84 @@ fn terminal_events(
     }))
 }
 
+/// A service in the daemon (D-147).
+struct BwrapService {
+    /// The daemon it runs in. Weak: an open service doesn't keep a discarded daemon alive.
+    conn: Weak<Conn>,
+    id: u64,
+    /// Set once `close` was called, so dropping it doesn't ask again.
+    closed: AtomicBool,
+}
+
+impl BwrapService {
+    /// Sends `op` and waits for the answer (up to `limit`). A service that doesn't answer
+    /// in time isn't a reason to discard the daemon.
+    async fn ask(&self, op: Op, limit: Option<Duration>) -> Result<(), SandboxError> {
+        let ended = || SandboxError::Unavailable("the service has ended".into());
+        let conn = self.conn.upgrade().ok_or_else(ended)?;
+        let mut call = conn.call(op)?;
+        let reply = match limit {
+            Some(limit) => tokio::time::timeout(limit, &mut call.reply)
+                .await
+                .map_err(|_| SandboxError::Unavailable("the service didn't answer".into()))?,
+            None => (&mut call.reply).await,
+        };
+        call.answered = true;
+        match reply.map_err(|_| ended())? {
+            Reply::Done => Ok(()),
+            Reply::Error { message } => Err(SandboxError::Unavailable(message)),
+            other => Err(SandboxError::Unavailable(format!("unexpected answer: {other:?}"))),
+        }
+    }
+}
+
+#[async_trait]
+impl Service for BwrapService {
+    async fn write(&self, bytes: &[u8]) -> Result<(), SandboxError> {
+        // Answered once the service took it, which waits while it isn't reading.
+        self.ask(Op::ServiceInput { service: self.id, data: bytes.to_vec() }, None).await
+    }
+
+    async fn close(&self) -> Result<(), SandboxError> {
+        self.closed.store(true, Ordering::Relaxed);
+        match self.ask(Op::ServiceClose { service: self.id }, Some(QUICK_TIMEOUT)).await {
+            // Gone with its daemon: nothing left to end.
+            Err(SandboxError::Unavailable(why)) if why == "the service has ended" => Ok(()),
+            other => other,
+        }
+    }
+}
+
+impl Drop for BwrapService {
+    /// Asks the daemon to end it, without waiting (no runtime needed).
+    fn drop(&mut self) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(conn) = self.conn.upgrade() {
+            conn.send_only(Op::ServiceClose { service: self.id });
+        }
+    }
+}
+
+/// A service's events, acknowledging each chunk of output to the daemon as it is consumed.
+fn service_events(
+    rx: mpsc::UnboundedReceiver<ServiceEvent>,
+    frames: mpsc::UnboundedSender<Vec<u8>>,
+    service: u64,
+) -> BoxStream<'static, ServiceEvent> {
+    Box::pin(futures::stream::unfold((rx, frames), move |(mut rx, frames)| async move {
+        let event = rx.recv().await?;
+        if let ServiceEvent::Output(data) = &event {
+            let bytes = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            if let Ok(frame) = encode(&ToDaemon::ServiceAck { service, bytes }) {
+                let _ = frames.send(frame);
+            }
+        }
+        Some((event, (rx, frames)))
+    }))
+}
+
 /// Reports every job still running as finished (killed): their daemon is gone.
 fn report_lost(jobs: &Jobs, events: &broadcast::Sender<SandboxEvent>) {
     let lost: Vec<(JobId, Instant)> = jobs.lock().map(|mut jobs| jobs.drain().collect()).unwrap_or_default();
@@ -894,6 +998,7 @@ impl Sandbox for BwrapSandbox {
             terminal: landlock || !self.inner.started.load(Ordering::Relaxed),
             checkpoints: self.inner.checkpoints.is_some(),
             lsp: true,
+            services: landlock || !self.inner.started.load(Ordering::Relaxed),
             actions: SandboxActionKind::ALL.to_vec(),
         }
     }
@@ -1052,5 +1157,31 @@ impl Sandbox for BwrapSandbox {
         }
         let events = terminal_events(rx, conn.frames.clone(), id);
         Ok(OpenTerminal { terminal: Box::new(terminal), events })
+    }
+
+    async fn start_service(&self, spec: ServiceSpec) -> Result<OpenService, SandboxError> {
+        spec.validate().map_err(|why| SandboxError::Unavailable(format!("the service can't start: {why}")))?;
+        let conn = self.inner.connect().await?;
+        if !self.inner.landlock.load(Ordering::Relaxed) {
+            return Err(SandboxError::Unsupported(
+                "no service without Landlock: the agent's commands couldn't be kept away from it".into(),
+            ));
+        }
+        let id = self.inner.services.fetch_add(1, Ordering::Relaxed) + 1;
+        // Registered first, so no output can arrive before its stream exists.
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Ok(mut open) = conn.services.lock() {
+            open.insert(id, tx);
+        }
+        let service = BwrapService { conn: Arc::downgrade(&conn), id, closed: AtomicBool::new(false) };
+        if let Err(err) = service.ask(Op::ServiceOpen { service: id, spec }, Some(QUICK_TIMEOUT)).await {
+            service.closed.store(true, Ordering::Relaxed);
+            if let Ok(mut open) = conn.services.lock() {
+                open.remove(&id);
+            }
+            return Err(err);
+        }
+        let events = service_events(rx, conn.frames.clone(), id);
+        Ok(OpenService { service: Box::new(service), events })
     }
 }

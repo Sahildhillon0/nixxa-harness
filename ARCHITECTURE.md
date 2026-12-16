@@ -133,8 +133,10 @@ internal is `pub(crate)`.
   a private MCP client (stdio + HTTP), cross-OS discovery of each source, health checks,
   result shaping and truncation.
 - **Does not own:** deciding when to query or write (controller), Nixxa's own transcripts (db).
-- **Runs on the host, never in the sandbox.** Details in §5.
-- **Planned (§11):** user-added MCP servers and skills as sources (#10).
+- **Runs on the host, never in the sandbox** (a user's MCP server it talks to may run in the
+  sandbox, D-147). Details in §5.
+- **Done (§11, #10):** user-added MCP servers and skills as sources, and the set the knowledge
+  panel turns sources on and off in (D-143, D-144, D-148).
 
 ### `accounts/` — holds the keys
 - **Job:** store every account and credential the user adds, for any model provider or
@@ -196,8 +198,9 @@ internal is `pub(crate)`.
 | Trait | Implemented by | Core operations |
 |---|---|---|
 | `Brain` | `brain` | think(context) → stream of brain events; describe() |
-| `Sandbox` | `sandbox` | execute(action) → observation; capabilities(); health(); reset(); set_network(policy); subscribe() → `SandboxEvent`s (job finished, network request); open_terminal(size) → `OpenTerminal` (the user's `ctrl+t` shell); checkpoint() → `CheckpointId`; restore(id) → what it undid; diff(from, to or now) → `WorkspaceDiff` |
+| `Sandbox` | `sandbox` | execute(action) → observation; capabilities(); health(); reset(); set_network(policy); subscribe() → `SandboxEvent`s (job finished, network request); open_terminal(size) → `OpenTerminal` (the user's `ctrl+t` shell); start_service(spec) → `OpenService` (a long-lived program, D-147); checkpoint() → `CheckpointId`; restore(id) → what it undid; diff(from, to or now) → `WorkspaceDiff` |
 | `Terminal` | `sandbox` | write(input); resize(size); close(). Dropping it closes the terminal |
+| `Service` | `sandbox` | write(bytes); close(). Dropping it closes the service |
 | `Store` | `db` | create/load session; append message; append action record; list sessions (each with its first user message); search transcripts |
 | `Credentials` | `accounts` | list(provider) → accounts; get(account_ref) → `Credential` (renewed if needed, never expired, never its refresh token); add / rename / remove (→ `Revocation`) / set_default / validate / sign_in(provider, method); fingerprints() → `SecretFingerprints` of every secret held |
 | `Knowledge` | `knowledge` | sources() → status of each; tools() → tool specs of ready sources; primer(workspace) → `Primer`; call(id, source, tool, args) → observation; record(id, source, entry) → observation |
@@ -245,6 +248,10 @@ backend (the next call works). For a backend with a terminal: input echoes, `stt
 the size before and after a resize, the terminal outlives a command and a background job,
 `close`, a dropped handle and `reset` each end it (`Closed`, then the end of the stream), and a
 closed terminal refuses input; without one, `open_terminal` is `Unsupported`.
+For a backend with services: what is written comes back as output, `close` ends it
+(`Closed`, then the end of the stream), a closed service refuses input, a missing program
+ends or fails at once rather than hanging, `reset` ends it, and it outlives the agent's
+commands; without them, `start_service` is `Unsupported`.
 For files and patches: a read carries the SHA-256 of the file's bytes; a patch applies, fails on
 no match or several matches (saying which edit), fails on a stale hash with the current one,
 applies all its edits or none, and refuses a missing file and a symlink. For checkpoints: a
@@ -379,6 +386,22 @@ removes what was created since; an older checkpoint restores after a newer one; 
   did. It is for the user's own command only, never an agent tool. The default is for sources
   that keep none: `Unsupported` for a known source, `SourceUnavailable` for an unknown one, which
   is what the suite checks (it never indexes a real source).
+
+### Contract changes made in Stage 12
+- **Services (D-147):** `Sandbox::start_service(ServiceSpec) → OpenService { service, events }`:
+  a `Service` handle (`write`, `close`; dropping it closes it) and a stream of
+  `ServiceEvent::Output(bytes)`, then one `ServiceEvent::Closed { reason }`;
+  `SandboxCapabilities.services` says whether a backend has them (without it `start_service` is
+  `Unsupported`, with the reason). `ServiceSpec { program, args, env }` is what to run: a
+  program (never a shell line), its arguments, and environment variables added to the
+  backend's own scrubbed environment. Its `Debug` names the variables and shows no values,
+  since they may hold credentials. The service runs where the agent's commands run, isn't a
+  job of the agent's, and ends with `close`, a dropped handle or `reset`; several run at once.
+  The suite checks a service echoes what it is given, ends on close, refuses input once
+  closed, ends on reset, outlives a command, and that a missing program ends or fails at once
+  rather than hanging. The protocol between `BwrapSandbox` and
+  `nixxa-sandboxd` is version 8 (`ServiceOpen`/`ServiceInput`/`ServiceClose`, output frames
+  with credit-based flow control, like the terminal's).
 
 ### Planned contract changes (§11)
 These aren't in `contracts` yet. Each lands with the stage that needs it, as its own
@@ -1259,7 +1282,7 @@ Every stage ends with something that runs and a checklist that must be true befo
   - in an indexed repo, "who calls X" goes through CodeGraph;
   - a named library's docs come from Context7.
 
-### Stage 11 — Knowledge: personal (Obsidian + claude-mem) *(in progress)*
+### Stage 11 — Knowledge: personal (Obsidian + claude-mem) *(done)*
 - `knowledge` crate with its MCP client (stdio + HTTP) and source-status reporting.
 - Obsidian: cross-OS vault discovery, search/read/links, project-note primer, session-note
   write-back.
@@ -1268,25 +1291,27 @@ Every stage ends with something that runs and a checklist that must be true befo
   `get_observations`; the recent-context primer; a session saved at `/api/memory/save`), the
   vault (cross-OS discovery, `search`/`read`/`links`, the project-note primer, the session
   note), both in real sessions in place of the fake, and the session written back when the TUI
-  quits. Remaining: the `ctrl-k` knowledge panel and per-source config (enable/disable, path
-  overrides).
+  quits. The `ctrl-k` knowledge panel and per-source config (enable/disable, path overrides)
+  came with Stage 12 (D-148), so the stage is closed.
 - **Exit:** on a fresh machine with Obsidian and claude-mem installed, Nixxa finds both with
   zero config on Linux, macOS and Windows; a session starts primed with memory and the
   project note, and ends with a note in the vault and a session in claude-mem that Claude
   Code can then find. With neither installed, Nixxa starts normally and says so.
 
-### Stage 12 — Extensibility: MCP servers, skills, slash commands *(in progress)*
+### Stage 12 — Extensibility: MCP servers, skills, slash commands *(done)*
 - User-added MCP servers (#10), on the host or in the sandbox.
 - Skills (user and project).
 - Built-in and user slash commands.
-- Done so far (D-142 to D-144): slash commands in the harness (the built-ins whose features
+- Done (D-142 to D-148): slash commands in the harness (the built-ins whose features
   exist, and Markdown templates from the user's and the project's folders, expanded with
   `$ARGUMENTS`, a project's approved once per session); skills (`SKILL.md` folders from the
   user's, the project's and `.claude/skills`, listed in the instructions and loaded through the
   `skills` source, a project's approved with `/skills` first); user-added MCP servers from
-  `config.toml`, run on the host (stdio or HTTP) with credentials from accounts, their tools
-  through the gate and mutating unless marked read-only (a mutating one asks in Ask mode,
-  D-145; a sandboxed one is refused until the sandbox can start a service).
+  `config.toml` with credentials from accounts, their tools through the gate and mutating
+  unless marked read-only (a mutating one asks in Ask mode, D-145) — on the host (stdio or
+  HTTP), or inside the sandbox for a stdio server set to `run = "sandbox"`, through the
+  sandbox service (D-147); the `ctrl-k` knowledge panel and `[knowledge.<id>]` settings
+  (D-148), which also close Stage 11's remainder; and the input's suggestions (D-146).
 - **Exit:**
   - a user-added stdio MCP server's tool is called through the policy gate;
   - a skill is loaded on demand;

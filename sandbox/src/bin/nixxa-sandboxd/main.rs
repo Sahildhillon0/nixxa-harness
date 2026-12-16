@@ -37,6 +37,8 @@ mod repomap;
 #[cfg(target_os = "linux")]
 mod seccomp;
 #[cfg(target_os = "linux")]
+mod service;
+#[cfg(target_os = "linux")]
 mod terminal;
 
 #[cfg(not(target_os = "linux"))]
@@ -91,7 +93,7 @@ mod daemon {
     use tokio::sync::{mpsc, oneshot};
     use tokio::task::JoinHandle;
 
-    use nixxa_contracts::{Outcome, SandboxAction, TerminalSize};
+    use nixxa_contracts::{Outcome, SandboxAction, ServiceSpec, TerminalSize};
 
     use crate::files;
     use crate::job::{End, Table, Tail, no_such_job};
@@ -102,10 +104,13 @@ mod daemon {
         FrameError, FromDaemon, Limits, Op, Reply, Rlimits, ToDaemon, VERSION, read_frame, write_frame,
     };
     use crate::repomap;
+    use crate::service::{self, Service as DaemonService};
     use crate::terminal::{self, Terminal};
 
     /// How often orphans of a dead supervisor are looked for.
     const SWEEP_EVERY: Duration = Duration::from_millis(200);
+    /// The most services running at once (a session's configured servers, with room).
+    const MAX_SERVICES: usize = 8;
 
     fn log(line: std::fmt::Arguments<'_>) {
         eprintln!("nixxa-sandboxd: {line}");
@@ -208,6 +213,7 @@ mod daemon {
             forwarder,
             confine: landlock_ok,
             terminal: None,
+            services: std::collections::HashMap::new(),
         };
         let output = daemon.out.clone();
         let mut sweep = tokio::time::interval(SWEEP_EVERY);
@@ -218,6 +224,11 @@ mod daemon {
                     Some(Ok(ToDaemon::Cancel { id })) => daemon.cancel(id),
                     Some(Ok(ToDaemon::TerminalAck { terminal, bytes })) => {
                         if let Some(open) = daemon.terminal.as_ref().filter(|open| open.id == terminal) {
+                            open.acknowledge(bytes);
+                        }
+                    }
+                    Some(Ok(ToDaemon::ServiceAck { service, bytes })) => {
+                        if let Some(open) = daemon.services.get(&service) {
                             open.acknowledge(bytes);
                         }
                     }
@@ -391,6 +402,8 @@ mod daemon {
         confine: bool,
         /// The user's terminal, if open (D-066). Not one of the agent's jobs.
         terminal: Option<Terminal>,
+        /// The open services, by the client's id (D-147). Not the agent's jobs either.
+        services: std::collections::HashMap<u64, DaemonService>,
     }
 
     struct Foreground {
@@ -442,6 +455,10 @@ mod daemon {
             }
             for job in self.background.stop_all() {
                 job.wait().await;
+            }
+            let services: Vec<DaemonService> = self.services.drain().map(|(_, open)| open).collect();
+            for open in services {
+                open.close(why).await;
             }
             self.lsp.stop().await;
         }
@@ -497,6 +514,27 @@ mod daemon {
                     }
                     None => self.reply(id, Reply::Done),
                 },
+                Op::ServiceOpen { service, spec } => self.open_service(id, service, spec).await,
+                Op::ServiceInput { service, data } => match self.live_service(service) {
+                    // Answered by the service once written.
+                    Some(open) => {
+                        if open.write(id, data).is_err() {
+                            self.reply(id, Reply::Error { message: "the service has ended".into() });
+                        }
+                    }
+                    None => self.reply(id, Reply::Error { message: "the service has ended".into() }),
+                },
+                Op::ServiceClose { service } => match self.services.remove(&service) {
+                    // Answered once its whole tree is gone.
+                    Some(open) => {
+                        let out = self.out.clone();
+                        tokio::spawn(async move {
+                            open.close("it was closed").await;
+                            let _ = out.send(FromDaemon::Reply { id, reply: Reply::Done });
+                        });
+                    }
+                    None => self.reply(id, Reply::Done),
+                },
             }
         }
 
@@ -527,6 +565,47 @@ mod daemon {
                 }
                 Err(message) => {
                     self.reply(id, Reply::Error { message: format!("the terminal couldn't open: {message}") })
+                }
+            }
+        }
+
+        /// The service with the client's id `service`, if it is still running.
+        fn live_service(&self, service: u64) -> Option<&DaemonService> {
+            self.services.get(&service).filter(|open| !open.is_finished())
+        }
+
+        /// Opens a service: a program under its own supervisor, several at once (D-147).
+        /// Only the client can ask: no command of the agent's can reach this protocol, and
+        /// the service itself is confined like a language server, so the agent's jobs and
+        /// the service are in separate Landlock domains.
+        async fn open_service(&mut self, id: u64, service: u64, spec: ServiceSpec) {
+            if !self.confine {
+                let message = "no service without Landlock: the agent's commands couldn't be kept away from it".into();
+                return self.reply(id, Reply::Error { message });
+            }
+            if let Err(why) = spec.validate() {
+                let message = format!("the service can't start: {why}");
+                return self.reply(id, Reply::Error { message });
+            }
+            if self.services.len() >= MAX_SERVICES {
+                return self.reply(id, Reply::Error { message: "too many services are running".into() });
+            }
+            let mut env = self.network_env();
+            env.extend(spec.env.iter().cloned());
+            let mut command = vec![spec.program];
+            command.extend(spec.args.iter().cloned());
+            // Its CPU time isn't limited to a foreground command's.
+            let mut rlimits = self.limits.rlimits;
+            rlimits.cpu_secs = rlimits.cpu_secs.max(self.limits.background_max_timeout_ms / 1000);
+            let setup = service::Setup { self_exe: self.self_exe.clone(), rlimits, env, confine: self.confine };
+            match DaemonService::open(service, command, setup, &self.supervisors, &self.out).await {
+                Ok(open) => {
+                    log(format_args!("service {service} opened"));
+                    self.services.insert(service, open);
+                    self.reply(id, Reply::Done);
+                }
+                Err(message) => {
+                    self.reply(id, Reply::Error { message: format!("the service couldn't start: {message}") })
                 }
             }
         }

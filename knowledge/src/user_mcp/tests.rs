@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nixxa_contracts::conformance::knowledge::run;
-use nixxa_contracts::{ActionId, Knowledge, KnowledgeError, Outcome, Secret, SourceId, SourceStatus};
+use nixxa_contracts::{
+    ActionId, Knowledge, KnowledgeError, NetworkAccess, OpenService, Outcome, Sandbox, SandboxAction,
+    SandboxCapabilities, SandboxError, Secret, Service, ServiceEvent, ServiceSpec, SourceId, SourceStatus,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
@@ -196,6 +199,190 @@ async fn a_key_never_goes_over_plain_http_to_another_machine() {
         "{:?}",
         sources[0].status
     );
+}
+
+/// A sandbox whose service is a stand-in MCP server on the far end of two channels: what
+/// the service is given (program, credentials) is recorded for the test to see.
+struct StubSandbox {
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+    /// Whether the stand-in server dies on `tools/call` (sending `Closed`) instead of answering.
+    crash_on_call: bool,
+}
+
+struct StubService {
+    input: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    events: tokio::sync::mpsc::UnboundedSender<ServiceEvent>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StubService {
+    fn end(&self) {
+        if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.events.send(ServiceEvent::Closed { reason: "it was closed".into() });
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Service for StubService {
+    async fn write(&self, bytes: &[u8]) -> Result<(), SandboxError> {
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(SandboxError::Unavailable("the service has ended".into()));
+        }
+        self.input.send(bytes.to_vec()).map_err(|_| SandboxError::Unavailable("the service has ended".into()))
+    }
+
+    async fn close(&self) -> Result<(), SandboxError> {
+        self.end();
+        Ok(())
+    }
+}
+
+impl Drop for StubService {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+#[async_trait::async_trait]
+impl Sandbox for StubSandbox {
+    fn capabilities(&self) -> SandboxCapabilities {
+        SandboxCapabilities {
+            backend: "stub".into(),
+            isolated: true,
+            network: NetworkAccess::Unrestricted,
+            jobs: false,
+            terminal: false,
+            checkpoints: false,
+            lsp: false,
+            services: true,
+            actions: vec![],
+        }
+    }
+
+    async fn execute(
+        &self,
+        _id: ActionId,
+        _action: SandboxAction,
+    ) -> Result<nixxa_contracts::Observation, SandboxError> {
+        Err(SandboxError::Unsupported("the stub runs no actions".into()))
+    }
+
+    async fn health(&self) -> Result<(), SandboxError> {
+        Ok(())
+    }
+
+    async fn reset(&self) -> Result<(), SandboxError> {
+        Ok(())
+    }
+
+    async fn start_service(&self, spec: ServiceSpec) -> Result<OpenService, SandboxError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((spec.program, spec.env.iter().map(|(n, v)| format!("{n}={v}")).collect::<Vec<_>>().join(",")));
+        let (input_tx, mut input) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ServiceEvent>();
+        let program_events = events_tx.clone();
+        let crash_on_call = self.crash_on_call;
+        tokio::spawn(async move {
+            let mut buffered = String::new();
+            while let Some(chunk) = input.recv().await {
+                buffered.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(at) = buffered.find('\n') {
+                    let line: String = buffered.drain(..=at).collect();
+                    let Ok(message) = serde_json::from_str::<serde_json::Value>(line.trim()) else { continue };
+                    let Some(id) = message.get("id").cloned() else { continue };
+                    let method = message.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
+                    if crash_on_call && method == "tools/call" {
+                        let _ = program_events.send(ServiceEvent::Closed {
+                            reason: "the service exited with code 1 (boom: out of memory)".into(),
+                        });
+                        return;
+                    }
+                    let result = match method {
+                        "initialize" => serde_json::json!({
+                            "protocolVersion": "2025-06-18", "capabilities": {},
+                            "serverInfo": { "name": "stub", "version": "1" }
+                        }),
+                        "tools/list" => serde_json::json!({ "tools": [{
+                            "name": "echo", "description": "Say it back.",
+                            "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } } }
+                        }]}),
+                        "tools/call" => serde_json::json!({ "content": [{ "type": "text", "text": format!(
+                            "echo: {}",
+                            message.pointer("/params/arguments/text").and_then(serde_json::Value::as_str).unwrap_or("")
+                        )}]}),
+                        _ => serde_json::json!({}),
+                    };
+                    let answer = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                    let _ = program_events.send(ServiceEvent::Output(format!("{answer}\n").into_bytes()));
+                }
+            }
+        });
+        let service = StubService {
+            input: input_tx,
+            events: events_tx,
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let events =
+            futures::stream::unfold(events_rx, |mut rx| async move { rx.recv().await.map(|event| (event, rx)) });
+        Ok(OpenService { service: Box::new(service), events: Box::pin(events) })
+    }
+}
+
+#[tokio::test]
+async fn a_sandboxed_server_is_started_in_the_sandbox_with_its_credentials() {
+    let started = Arc::new(Mutex::new(Vec::new()));
+    let sandbox: Arc<dyn Sandbox> = Arc::new(StubSandbox { seen: Arc::clone(&started), crash_on_call: false });
+    let config = ServerConfig {
+        name: "boxed".into(),
+        transport: Transport::Sandbox {
+            sandbox,
+            command: "stand-in".into(),
+            args: vec!["--serve".into()],
+            env: vec![("TOKEN".into(), Secret::new("sekret-1234"))],
+        },
+        read_only: false,
+    };
+    assert!(!format!("{config:?}").contains("sekret-1234"), "a key is never printed");
+    let mcp = UserMcp::new(vec![config], PathBuf::from("/nowhere"));
+    let tools = mcp.tools().await;
+    assert_eq!(tools.len(), 1, "{tools:?}");
+    assert!(tools[0].mutating);
+    let seen = mcp
+        .call(ActionId::new("a"), &SourceId::new("boxed"), "echo", serde_json::json!({ "text": "hi" }))
+        .await
+        .unwrap();
+    assert!(matches!(seen.outcome, Outcome::Text { content } if content == "echo: hi"));
+    assert_eq!(
+        started.lock().unwrap().clone(),
+        [("stand-in".to_string(), "TOKEN=sekret-1234".to_string())],
+        "the sandbox got the program and its credential, and nothing else"
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_dies_mid_request_fails_the_call_at_once_with_its_reason() {
+    let sandbox: Arc<dyn Sandbox> =
+        Arc::new(StubSandbox { seen: Arc::new(Mutex::new(Vec::new())), crash_on_call: true });
+    let config = ServerConfig {
+        name: "crashy".into(),
+        transport: Transport::Sandbox { sandbox, command: "stand-in".into(), args: vec![], env: vec![] },
+        read_only: false,
+    };
+    let mcp = UserMcp::new(vec![config], PathBuf::from("/nowhere"));
+    assert_eq!(mcp.tools().await.len(), 1, "the handshake and tool list worked");
+    let started = std::time::Instant::now();
+    let err = mcp
+        .call(ActionId::new("a"), &SourceId::new("crashy"), "echo", serde_json::json!({ "text": "hi" }))
+        .await
+        .unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "a dead server must fail the call at once, not after the request timeout"
+    );
+    assert!(err.to_string().contains("boom"), "the reason carries the server's last words: {err}");
 }
 
 #[test]

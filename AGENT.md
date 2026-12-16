@@ -31,16 +31,19 @@ knowledge MCP client and CodeGraph; D, Context7.
 - PR D, Context7 (merged, PR #44): asked only a library's name, id, topic and language, and its key an
   account's (D-135).
 
-**Stage 12, extensibility (MCP servers, skills, slash commands): in progress.**
-- Done (D-142 to D-145): slash commands (built-ins and user/project Markdown templates,
-  `$ARGUMENTS`, a project command approved once per session); skills (`SKILL.md` folders from
-  the user, the project and `.claude/skills`, listed in the instructions and loaded through the
-  `skills` source, a project's approved with `/skills` first, its file shown); user-added MCP
-  servers from `config.toml` (host-run stdio or HTTP, credentials from accounts, tools through
-  the gate, mutating unless marked read-only and asking in Ask mode, a failed one rested); the
-  input's command/file popup and grey completion text (D-146).
-- Remaining: running an MCP server inside the sandbox (needs a sandbox service), and the
-  `ctrl-k` knowledge panel and per-source config from Stage 11.
+**Stage 12, extensibility (MCP servers, skills, slash commands): done**, and with it Stage 11
+(the knowledge panel was its last piece).
+- D-142 to D-146: slash commands (built-ins and user/project Markdown templates, `$ARGUMENTS`,
+  a project command approved once per session); skills (`SKILL.md` folders from the user, the
+  project and `.claude/skills`, listed in the instructions and loaded through the `skills`
+  source, a project's approved with `/skills` first, its file shown); user-added MCP servers
+  from `config.toml` (credentials from accounts, tools through the gate, mutating unless marked
+  read-only and asking in Ask mode, a failed one rested); the input's command/file popup and
+  grey completion text.
+- D-147: a sandbox service (`Sandbox::start_service`, a supervised program over a byte
+  stream), and a stdio MCP server set to `run = "sandbox"` runs inside the sandbox through it.
+- D-148: the `ctrl-k` knowledge panel (status, where each source lives, on/off for the
+  session) and `[knowledge.<id>]` in `config.toml` (`enabled`, `path` for mem and vault).
 
 **After Stage 10:** Anthropic sign-in (a Claude subscription or a Console-created API key) was added at the user's request, superseding D-091 (D-136).
 
