@@ -692,9 +692,8 @@ cloud accounts.
 - **Stage 7:** checkpoints are taken and restored on the host, over the directory the sandbox
   mounts, through descriptor-relative calls that never follow a link (D-071). The store is
   never mounted into the sandbox. Patches stay in the daemon (protocol version 5).
-- **Stage 13:** background sessions. A long-running `nixxa` service hosts the controllers, and
-  the TUI becomes a client that can detach and re-attach. Until then, background work lives
-  inside a running TUI.
+- **Stage 13:** background sessions. *Done (D-151):* a long-running `nixxa` service hosts the
+  controllers, and the TUI is a client that can detach and re-attach.
 - **Stage 16:** backends for macOS (Seatbelt profile) and Windows (AppContainer or
   WSL2/container — see open questions). Until an OS has a backend, Nixxa runs there with
   sandbox actions **disabled** (chat and knowledge still work) unless a container runtime
@@ -843,8 +842,9 @@ their stage.
 - **Notifications** (desktop notification where available, the terminal bell, a status-bar
   badge) fire when a job, a turn or a test loop finishes while the user is away from the pane.
   *Done for jobs and turns (D-069); the test loop (Stage 8) adds a `Finished` kind.*
-- **Background sessions (Stage 13)** keep whole agent runs going without the TUI open. This
-  needs the long-running `nixxa` service (§7).
+- **Background sessions (Stage 13)** keep whole agent runs going without the TUI open: the
+  long-running `nixxa` service (§7) hosts the engine, and a TUI attaches to it as a client.
+  *Done (D-151).*
 
 ### #15 Patch action and undo (contracts + sandbox + controller + harness)
 - **`SandboxAction::Patch`:** search/replace hunks against the file's hash at proposal time, so
@@ -1319,12 +1319,14 @@ Every stage ends with something that runs and a checklist that must be true befo
   - a user command expands its template;
   - a project skill asks before its first use.
 
-### Stage 13 — Parallel and background agents *(in progress)*
+### Stage 13 — Parallel and background agents *(done)*
 - **Tabs:** several sessions at once. *(Done, D-149.)*
 - **Worktrees:** one per agent, each in its own sandbox, with the merge review screen (#6).
   *(Done, D-150: the review merges or removes; conflicts are aborted and reported.)*
 - **Background sessions:** the long-running `nixxa` service, a detachable TUI, and
-  notifications (#9). *(Next.)*
+  notifications (#9). *(Done, D-151: `nixxa --serve` hosts the engine on a Unix socket,
+  `nixxa --attach` joins it (starting one if needed), plain `nixxa` joins a running one,
+  `ctrl-q` detaches, and `nixxa --stop` ends it.)*
 - **Exit:**
   - two agents work on two branches of one repo at once, each in its own sandbox;
   - the user reviews both diffs and merges one;
