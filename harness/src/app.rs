@@ -580,6 +580,19 @@ impl App {
         self.enter_mode(next);
     }
 
+    /// `m`: Ask → Plan → Auto → LOCKED → Ask (Stage 14). Unlike shift-tab, it enters and
+    /// leaves LOCKED; it is the mode key when the input isn't where the keys go.
+    pub(crate) fn cycle_mode(&mut self) -> Vec<Effect> {
+        let next = match self.mode {
+            ApprovalMode::Ask => ApprovalMode::Plan,
+            ApprovalMode::Plan => ApprovalMode::Auto,
+            ApprovalMode::Auto => ApprovalMode::Locked,
+            ApprovalMode::Locked => ApprovalMode::Ask,
+        };
+        self.enter_mode(next);
+        vec![Effect::Send(nixxa_controller::Command::Mode(next))]
+    }
+
     /// Enters `mode` and says what it means; Auto also approves any prompt already open.
     fn enter_mode(&mut self, mode: ApprovalMode) {
         self.set_mode(mode);
@@ -599,7 +612,9 @@ impl App {
                     self.auto_approved(&id);
                 }
             }
-            ApprovalMode::Locked => self.notice = Some("LOCKED can't be changed here.".into()),
+            ApprovalMode::Locked => {
+                self.notice = Some("LOCKED mode: the agent may only talk and read. m changes mode.".into());
+            }
         }
     }
 
@@ -1311,6 +1326,11 @@ impl App {
                 }
             }
             return Vec::new();
+        }
+        // `m` cycles the mode, LOCKED included (Stage 14), unless the input is where the key
+        // would be typed.
+        if key.code == KeyCode::Char('m') && key.modifiers.is_empty() && self.focus != Focus::Input {
+            return self.cycle_mode();
         }
         if self.approval().is_some() {
             if key.code == KeyCode::BackTab {
@@ -2958,6 +2978,30 @@ pub(crate) mod tests {
         assert!(!app.network.open);
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.input, "x");
+    }
+
+    #[test]
+    fn m_cycles_every_mode_and_leaves_locked() {
+        let mut app = App::new(false);
+        app.focus = Focus::Conversation;
+        assert_eq!(app.mode, ApprovalMode::Ask);
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char('m'))),
+            vec![Effect::Send(nixxa_controller::Command::Mode(ApprovalMode::Plan))]
+        );
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.mode, ApprovalMode::Locked);
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.mode, ApprovalMode::Ask, "m leaves LOCKED too");
+        // Shift-tab can't.
+        app.mode = ApprovalMode::Locked;
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.mode, ApprovalMode::Locked);
+        // In the input, m is a letter.
+        app.focus = Focus::Input;
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.input, "m");
     }
 
     #[test]

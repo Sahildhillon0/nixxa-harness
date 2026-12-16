@@ -907,6 +907,33 @@ async fn plan_mode_still_refuses_a_knowledge_write() {
 }
 
 #[tokio::test]
+async fn locked_mode_denies_a_command_and_a_knowledge_write_without_asking() {
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(Intent::Act { request: exec_request("x-1", "echo hi") })]),
+        step(vec![intent(Intent::Act { request: record_request("w-1") })]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let approvals = ScriptedApprovals::allowing();
+    let rig = Rig::start(brain, approvals.clone(), Arc::new(EchoSandbox), DEFAULT_MAX_STEPS).await;
+    rig.tx.send(Command::Mode(ApprovalMode::Locked)).await.unwrap();
+    let events = rig.turn("do things").await;
+
+    let denied: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ActionFinished { observation, .. } => match &observation.outcome {
+                Outcome::Denied { reason } => Some(reason.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(denied.len(), 2, "{events:#?}");
+    assert!(denied.iter().all(|reason| reason.contains("LOCKED")), "{denied:?}");
+    assert!(approvals.asked.lock().unwrap().is_empty(), "LOCKED denies: it never asks");
+}
+
+#[tokio::test]
 async fn a_knowledge_tool_that_may_change_things_asks_in_ask_mode_only() {
     let script = || {
         ScriptedBrain::new(vec![

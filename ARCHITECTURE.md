@@ -1332,8 +1332,8 @@ Every stage ends with something that runs and a checklist that must be true befo
   - the user reviews both diffs and merges one;
   - a session keeps running after the TUI quits, and re-attaches.
 
-### Stage 14 — Policy, replay and audit
-- Approval modes (adds LOCKED), per-action and per-source rules (including "never send this
+### Stage 14 — Policy, replay and audit *(in progress)*
+- Approval modes (adds LOCKED *(done)*), per-action and per-source rules (including "never send this
   source to the provider"), budgets (steps, tokens, time, cost — per session and per account),
   interrupt, user and project policy layering.
 - Session replay and the audit export (JSONL hash chain, Markdown/HTML) (#4).

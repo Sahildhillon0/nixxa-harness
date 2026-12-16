@@ -31,6 +31,13 @@ knowledge MCP client and CodeGraph; D, Context7.
 - PR D, Context7 (merged, PR #44): asked only a library's name, id, topic and language, and its key an
   account's (D-135).
 
+**Stage 14, policy, replay and audit: in progress.**
+- Done: LOCKED mode (`m` cycles it; the controller denies every write or exec and every mutating
+  knowledge tool without asking, reads still go by the gate) and the user's choice of no default
+  budgets (DESIGN §6: only configured budgets will limit a run).
+- Remaining: per-action and per-source rules ("never send this source"), configured budgets
+  (steps, tokens, time, cost), session replay, the audit export.
+
 **Stage 13, parallel and background agents: done.**
 - Done (D-149): tabs (`ctrl+g` new, `ctrl+w` close, `ctrl+1`…`ctrl+9`, `ctrl+pgup`/`ctrl+pgdn`),
   each a whole Nixxa with its own app, workplace and sandbox, terminal and controller, sharing

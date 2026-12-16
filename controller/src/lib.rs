@@ -1591,6 +1591,16 @@ impl Controller {
                 }
             }
         }
+        // LOCKED (Stage 14): talk and read only; anything that writes or runs is denied, not
+        // asked. Reads still go by the gate (a file that holds secrets asks).
+        if self.mode() == ApprovalMode::Locked && !matches!(verdict, Verdict::Deny(_)) {
+            if !plan::reads_only(&request.action, &self.knowledge.tools().await) {
+                return (
+                    Verdict::Deny("LOCKED mode: only talking and reading are allowed; press m to change mode".into()),
+                    Asking::ByMode,
+                );
+            }
+        }
         // An allowed action is let through unless it is Plan mode and it writes (a knowledge write
         // is free in the other modes, D-132).
         if matches!(verdict, Verdict::Deny(_)) || (matches!(verdict, Verdict::Allow) && !planning) {

@@ -130,7 +130,7 @@ The mode is always shown in the hint bar and changeable with one key.
 `mode: AUTO` and each action it approves is marked `auto` in the activity pane. In **This
 directory** (no isolation), switching to Auto takes a second `shift-tab` within 5 seconds. Today
 Ask prompts for every action; in Auto, reading a file that usually holds secrets still asks
-(D-076). **Since Stage 8 (D-083):** `shift-tab` cycles Ask → **Plan** → Auto. In Plan the agent only reads until it proposes one plan, which the user approves once (D-084); it is shown as `mode: plan`. The finer Ask rules, LOCKED and budgets come with Stage 14 (D-060).
+(D-076). **Since Stage 8 (D-083):** `shift-tab` cycles Ask → **Plan** → Auto. In Plan the agent only reads until it proposes one plan, which the user approves once (D-084); it is shown as `mode: plan`. **Since Stage 14:** `m` cycles Ask → Plan → Auto → **LOCKED** → Ask (the only way in or out of LOCKED; `shift-tab` says it can't change there). In LOCKED the controller denies every write or exec, and every knowledge write or mutating tool, without asking; reads still go by the gate (a file that usually holds secrets asks). The finer Ask rules and budgets are still to come in Stage 14 (D-060).
 
 ### Keybindings (initial)
 
@@ -141,7 +141,7 @@ Ask prompts for every action; in Auto, reading a file that usually holds secrets
 | `shift-tab` | switch approval mode: Ask → Plan → Auto (D-052, D-083) |
 | `j` `k` / arrows | move within focused pane |
 | `ctrl-c` | interrupt the agent (twice: quit) |
-| `m` | cycle approval mode, LOCKED included (Stage 14) |
+| `m` | cycle approval mode, LOCKED included (Stage 14); in the input it types `m` |
 | `y` / `n` | approve / deny in a prompt |
 | `ctrl-s` | session list: type to search, `enter` resume, `esc` close (Stage 5, D-059) |
 | `ctrl-n` | network settings: off / allow (presets, hosts) / open, and the recent requests (Stage 6, D-065); the hosts the project's `AGENTS.md` asks for, `r` to add them (Stage 7, D-079) |
