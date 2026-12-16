@@ -855,8 +855,121 @@ async fn prepare(place: Place, workspace: WorkspaceInfo) -> Result<(Workplace, w
     Ok((chosen, read))
 }
 
-/// Runs the TUI until the user quits.
+/// Runs the TUI: attached to the background service when one is running (or asked for), else
+/// as the terminal in this process, exactly as before the service existed (Stage 13, D-151).
 pub(crate) async fn run(settings: Settings) -> io::Result<()> {
+    if settings.serve {
+        return crate::serve::run_service(settings).await;
+    }
+    if settings.stop {
+        return crate::serve::stop().await;
+    }
+    if settings.attach || crate::serve::is_running().await {
+        return crate::serve::attach(&settings).await;
+    }
+    run_engine(settings, Frontend::local()).await
+}
+
+/// The run loop's two ends: this process's terminal, or the background service's virtual
+/// screen with an attached client's input (Stage 13, D-151).
+pub(crate) struct Frontend {
+    display: Display,
+    input: Input,
+    /// Set in the service: the way to leave an attached client while the engine goes on.
+    service: Option<Arc<crate::serve::ServiceState>>,
+}
+
+enum Display {
+    Local(ratatui::Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>),
+    Service(ratatui::Terminal<crate::serve::ServiceScreen>),
+}
+
+enum Input {
+    Local(EventStream),
+    Service { events: mpsc::UnboundedReceiver<TermEvent>, stop: mpsc::UnboundedReceiver<()> },
+}
+
+impl Frontend {
+    /// The terminal in this process: the TUI as it was before the service existed.
+    fn local() -> Self {
+        // `init` enters raw mode and the alternate screen and restores them on panic.
+        let terminal = ratatui::init();
+        // Focus reporting tells whether the user is looking (D-069); terminals without it never
+        // say they lost focus, and then only the idle time counts.
+        let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
+        Self { display: Display::Local(terminal), input: Input::Local(EventStream::new()), service: None }
+    }
+
+    /// The service's engine: a virtual screen sent to the client, and the client's input.
+    pub(crate) fn service(side: crate::serve::Side) -> io::Result<Self> {
+        Ok(Self {
+            display: Display::Service(ratatui::Terminal::new(side.screen)?),
+            input: Input::Service { events: side.events, stop: side.stop },
+            service: Some(side.state),
+        })
+    }
+
+    fn draw(&mut self, app: &mut App, titles: &[String], active: usize) -> io::Result<()> {
+        match &mut self.display {
+            Display::Local(terminal) => draw_on(terminal, app, titles, active),
+            Display::Service(terminal) => draw_on(terminal, app, titles, active),
+        }
+    }
+
+    /// The attached client's terminal changed size: the service's screen follows it.
+    fn resize(&mut self, columns: u16, rows: u16) {
+        if let Some(service) = &self.service {
+            service.resize(columns, rows);
+        }
+    }
+
+    /// Whether this engine has a client that can be detached.
+    fn can_detach(&self) -> bool {
+        self.service.is_some()
+    }
+
+    /// Leaves the attached client, keeping the service and its sessions. Whether there was one.
+    fn detach(&self) -> bool {
+        match &self.service {
+            Some(service) => {
+                service.detach();
+                true
+            }
+            None => false,
+        }
+    }
+
+    async fn next_event(&mut self) -> Option<io::Result<TermEvent>> {
+        match &mut self.input {
+            Input::Local(stream) => stream.next().await,
+            // The events' sender is held by the service itself: this waits, never ends, until
+            // a stop request ends the engine.
+            Input::Service { events, stop } => tokio::select! {
+                event = events.recv() => event.map(Ok),
+                _ = stop.recv() => None,
+            },
+        }
+    }
+
+    fn restore(&mut self) {
+        if matches!(self.display, Display::Local(_)) {
+            let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
+            ratatui::restore();
+        }
+    }
+}
+
+fn draw_on<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+    app: &mut App,
+    titles: &[String],
+    active: usize,
+) -> io::Result<()> {
+    terminal.draw(|frame| ui::draw_with_tabs(frame, app, titles, active)).map(|_| ())
+}
+
+/// Runs the engine until it quits (or, in the service, until it is stopped).
+pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io::Result<()> {
     let workspace = wiring::workspace(&std::env::current_dir()?);
     let color = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let (config, config_problems) = crate::config::read(crate::paths::config_file().as_deref());
@@ -956,18 +1069,11 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
         }
     }
 
-    // `init` enters raw mode and the alternate screen and restores them on panic.
-    let mut terminal = ratatui::init();
-    // Focus reporting tells whether the user is looking (D-069); terminals without it never say
-    // they lost focus, and then only the idle time counts.
-    let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
     let mut notifier = crate::notify::SystemNotifier;
-    let mut keys = EventStream::new();
     let result = loop {
         let titles: Vec<String> = tabs.tabs.iter().map(tab_title).collect();
         let active = tabs.active;
-        if let Err(err) = terminal.draw(|frame| ui::draw_with_tabs(frame, &mut tabs.active_mut().app, &titles, active))
-        {
+        if let Err(err) = frontend.draw(&mut tabs.active_mut().app, &titles, active) {
             break Err(err);
         }
         // The terminal pane's size follows the layout; its shell is told of every change.
@@ -976,24 +1082,30 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
             let _ = link.ops.send(TermOp::Resize(size));
         }
         let effects: Vec<(TabId, Effect)> = tokio::select! {
-            input = keys.next() => match input {
+            input = frontend.next_event() => match input {
                 Some(Ok(TermEvent::Key(key))) => {
                     // In the terminal, every key is the shell's (ctrl+c and ctrl+t too).
                     let typing = tabs.active().app.typing_in_terminal();
-                    match tab_key(key).filter(|_| !typing) {
-                        Some(TabKey::Switch(number)) => {
+                    // ctrl-q leaves the attached client; the service and its sessions go on (D-151).
+                    let detaching = !typing && frontend.can_detach() && crate::serve::is_detach_key(key);
+                    match (detaching, tab_key(key).filter(|_| !typing)) {
+                        (true, _) => {
+                            frontend.detach();
+                            Vec::new()
+                        }
+                        (false, Some(TabKey::Switch(number))) => {
                             tabs.switch(number);
                             Vec::new()
                         }
-                        Some(TabKey::Next) => {
+                        (false, Some(TabKey::Next)) => {
                             tabs.next();
                             Vec::new()
                         }
-                        Some(TabKey::Previous) => {
+                        (false, Some(TabKey::Previous)) => {
                             tabs.previous();
                             Vec::new()
                         }
-                        Some(TabKey::New) => {
+                        (false, Some(TabKey::New)) => {
                             let id = tabs.new_id();
                             tabs.add(new_tab(id, color, &workspace, &commands, &blocked, settings.notify, &ui_tx, &term_tx));
                             if settings.fake {
@@ -1004,7 +1116,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                             }
                             Vec::new()
                         }
-                        Some(TabKey::Close) => {
+                        (false, Some(TabKey::Close)) => {
                             if tabs.len() == 1 {
                                 // The last tab: closing it quits.
                                 vec![(tabs.active_id(), Effect::Quit)]
@@ -1015,7 +1127,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                                 Vec::new()
                             }
                         }
-                        None => {
+                        (false, None) => {
                             let id = tabs.active_id();
                             tabs.active_mut()
                                 .app
@@ -1040,6 +1152,10 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                     for tab in tabs.iter_mut() {
                         tab.app.focus_changed(false);
                     }
+                    Vec::new()
+                }
+                Some(Ok(TermEvent::Resize(columns, rows))) => {
+                    frontend.resize(columns, rows);
                     Vec::new()
                 }
                 Some(Ok(_)) => Vec::new(),
@@ -1510,7 +1626,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
                         } else {
                             "Starting the sandbox…"
                         });
-                        let _ = terminal.draw(|frame| ui::draw_with_tabs(frame, &mut tab.app, &titles, active));
+                        let _ = frontend.draw(&mut tab.app, &titles, active);
                     }
                     let ready = if demo {
                         let fake = Workplace::fake();
@@ -1861,6 +1977,11 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
             }
         }
         if quit {
+            // In the service, quitting the TUI only leaves it: the sessions go on, and the
+            // next client re-attaches (Stage 13, D-151).
+            if frontend.detach() {
+                continue;
+            }
             break Ok(());
         }
     };
@@ -1893,8 +2014,7 @@ pub(crate) async fn run(settings: Settings) -> io::Result<()> {
             logging::event(&event);
         }
     }
-    let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
-    ratatui::restore();
+    frontend.restore();
     for (personal, sources, _, entry) in ended {
         if !personal.is_empty() {
             leave(entry, &personal, &sources).await;

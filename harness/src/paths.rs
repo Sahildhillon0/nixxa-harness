@@ -56,6 +56,11 @@ pub(crate) fn worktrees_dir() -> Option<PathBuf> {
     data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("worktrees"))
 }
 
+/// The background service's socket (Stage 13, D-151): `<data dir>/nixxa/serve.sock`.
+pub(crate) fn serve_socket() -> Option<PathBuf> {
+    data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("serve.sock"))
+}
+
 /// The user's own policy (#5, D-079): `<config dir>/nixxa/policy.toml`.
 pub(crate) fn policy_path() -> Option<PathBuf> {
     config_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("policy.toml"))
