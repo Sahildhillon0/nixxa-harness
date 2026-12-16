@@ -33,11 +33,11 @@ struct Service {
 
 impl Service {
     fn start() -> Self {
-        let data = std::env::temp_dir().join(format!(
-            "nixxa-serve-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        ));
+        // A short base on macOS: its temporary directory is long, the data directory adds
+        // `Library/Application Support`, and a socket's path can't pass 104 bytes there.
+        let base = if cfg!(target_os = "macos") { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let data =
+            base.join(format!("nixxa-serve-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir_all(&data).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_nixxa"))
             .args(["--serve", "--fake"])
@@ -60,7 +60,13 @@ impl Service {
     }
 
     fn socket(&self) -> PathBuf {
-        self.data.join("nixxa").join("serve.sock")
+        // Where Nixxa keeps its data with HOME (and XDG_DATA_HOME) set to `data`.
+        let dir = if cfg!(target_os = "macos") {
+            self.data.join("Library").join("Application Support")
+        } else {
+            self.data.clone()
+        };
+        dir.join("nixxa").join("serve.sock")
     }
 
     fn wait_ready(&self) {
