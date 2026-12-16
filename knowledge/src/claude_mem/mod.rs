@@ -57,6 +57,19 @@ impl ClaudeMem {
         Self::from_env(Platform::current(), &|name| std::env::var_os(name))
     }
 
+    /// claude-mem at `data`, the folder the user configured (`[knowledge.mem]`, D-148):
+    /// reached at the address its settings name, and missing when there is no such folder.
+    #[must_use]
+    pub fn in_dir(data: PathBuf) -> Self {
+        if data.is_dir() { Self::found(data, &|name| std::env::var_os(name)) } else { Self::missing() }
+    }
+
+    /// The data folder found, for the knowledge panel to show.
+    #[must_use]
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data.as_deref()
+    }
+
     /// The notes saved as `project` (default: the worker's active checkout).
     #[must_use]
     pub fn with_project(mut self, project: impl Into<String>) -> Self {
@@ -76,10 +89,18 @@ impl ClaudeMem {
         Self { data: Some(data), base: Some(base), project: None, cwd: None, problem: None, failed: Mutex::new(None) }
     }
 
+    fn missing() -> Self {
+        Self { data: None, base: None, project: None, cwd: None, problem: None, failed: Mutex::new(None) }
+    }
+
     fn from_env(os: Platform, env: Env<'_>) -> Self {
         let Some(data) = claude_mem_data(os, env).filter(|dir| dir.is_dir()) else {
-            return Self { data: None, base: None, project: None, cwd: None, problem: None, failed: Mutex::new(None) };
+            return Self::missing();
         };
+        Self::found(data, env)
+    }
+
+    fn found(data: PathBuf, env: Env<'_>) -> Self {
         match worker_base(&data, env) {
             Ok(base) => Self {
                 data: Some(data),

@@ -64,6 +64,12 @@ impl Obsidian {
         Self::at(Some(vault))
     }
 
+    /// The vault found, for the knowledge panel to show.
+    #[must_use]
+    pub fn vault_path(&self) -> Option<&Path> {
+        self.vault.as_deref()
+    }
+
     /// The folder session notes are written to, relative to the vault's root.
     #[must_use]
     pub fn with_sessions(mut self, folder: impl Into<String>) -> Self {

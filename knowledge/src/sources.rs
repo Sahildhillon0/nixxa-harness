@@ -1,7 +1,8 @@
 //! Several knowledge sets behind the one contract: what each lists is listed together, and a
 //! call, a record or an index goes to the set that owns the source it names.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use nixxa_contracts::{
@@ -9,16 +10,46 @@ use nixxa_contracts::{
     WorkspaceInfo,
 };
 
-/// Knowledge sets used as one.
+/// Knowledge sets used as one, with sources the user turned off for this session (the
+/// `ctrl-k` panel, D-148): a disabled source keeps its place in [`sources`](Knowledge::sources)
+/// so it can be seen and turned back on, but offers no tools, primes nothing, and refuses
+/// calls, records and indexing as unavailable.
 pub struct Sources {
     parts: Vec<Arc<dyn Knowledge>>,
+    disabled: Mutex<HashSet<SourceId>>,
 }
 
 impl Sources {
     /// The sets, in the order their sources are listed.
     #[must_use]
     pub fn new(parts: Vec<Arc<dyn Knowledge>>) -> Self {
-        Self { parts }
+        Self { parts, disabled: Mutex::new(HashSet::new()) }
+    }
+
+    /// Turns a source on or off for this session.
+    pub fn set_enabled(&self, source: &SourceId, enabled: bool) {
+        if let Ok(mut disabled) = self.disabled.lock() {
+            if enabled {
+                disabled.remove(source);
+            } else {
+                disabled.insert(source.clone());
+            }
+        }
+    }
+
+    /// Whether a source is on (every source starts on, unless configured off).
+    #[must_use]
+    pub fn is_enabled(&self, source: &SourceId) -> bool {
+        self.disabled.lock().is_ok_and(|disabled| !disabled.contains(source))
+    }
+
+    /// Whether a set has at least one source turned on.
+    async fn any_enabled(&self, part: &dyn Knowledge) -> bool {
+        part.sources().await.iter().any(|info| self.is_enabled(&info.id))
+    }
+
+    fn refused(&self, source: &SourceId) -> Result<(), KnowledgeError> {
+        if self.is_enabled(source) { Ok(()) } else { Err(KnowledgeError::SourceUnavailable(source.clone())) }
     }
 
     async fn owner(&self, source: &SourceId) -> Result<&dyn Knowledge, KnowledgeError> {
@@ -44,16 +75,25 @@ impl Knowledge for Sources {
     async fn tools(&self) -> Vec<ToolSpec> {
         let mut all = Vec::new();
         for part in &self.parts {
+            // A set with every source off isn't even asked: that could start a server (D-147).
+            if !self.any_enabled(part.as_ref()).await {
+                continue;
+            }
             all.extend(part.tools().await);
         }
+        all.retain(|tool| self.is_enabled(&tool.source));
         all
     }
 
     async fn primer(&self, workspace: &WorkspaceInfo) -> Result<Primer, KnowledgeError> {
         let mut sections = Vec::new();
         for part in &self.parts {
+            if !self.any_enabled(part.as_ref()).await {
+                continue;
+            }
             sections.extend(part.primer(workspace).await?.sections);
         }
+        sections.retain(|section| self.is_enabled(&section.source));
         Ok(Primer { sections })
     }
 
@@ -64,6 +104,7 @@ impl Knowledge for Sources {
         tool: &str,
         args: serde_json::Value,
     ) -> Result<Observation, KnowledgeError> {
+        self.refused(source)?;
         self.owner(source).await?.call(id, source, tool, args).await
     }
 
@@ -73,10 +114,12 @@ impl Knowledge for Sources {
         source: &SourceId,
         entry: KnowledgeEntry,
     ) -> Result<Observation, KnowledgeError> {
+        self.refused(source)?;
         self.owner(source).await?.record(id, source, entry).await
     }
 
     async fn index(&self, source: &SourceId, workspace: &WorkspaceInfo) -> Result<String, KnowledgeError> {
+        self.refused(source)?;
         self.owner(source).await?.index(source, workspace).await
     }
 }
@@ -123,6 +166,22 @@ mod tests {
             matches!(&graph, KnowledgeError::Other(why) if why.contains("codegraph")),
             "CodeGraph's answer: {graph:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_disabled_source_is_listed_but_offers_and_takes_nothing() {
+        let sources = both();
+        sources.set_enabled(&SourceId::new("notes"), false);
+        assert!(!sources.is_enabled(&SourceId::new("notes")));
+        assert!(sources.is_enabled(&SourceId::new("vault")));
+        // Still listed (so the panel can turn it back on), but off.
+        assert!(sources.sources().await.iter().any(|known| known.id.as_str() == "notes"));
+        assert!(sources.tools().await.iter().all(|tool| tool.source.as_str() != "notes"));
+        assert!(sources.primer(&workspace()).await.unwrap().sections.iter().all(|s| s.source.as_str() != "notes"));
+        let err = sources.call(ActionId::new("a1"), &SourceId::new("notes"), "search", json!({})).await.unwrap_err();
+        assert_eq!(err, KnowledgeError::SourceUnavailable(SourceId::new("notes")));
+        sources.set_enabled(&SourceId::new("notes"), true);
+        assert!(sources.tools().await.iter().any(|tool| tool.source.as_str() == "notes"));
     }
 
     #[tokio::test]

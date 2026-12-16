@@ -74,8 +74,9 @@ impl Stdio {
         else {
             return Err(McpError::Spawn { program, why: "its streams could not be piped".into() });
         };
-        let mut stdio = Self::over(stdout, stdin, timeout);
-        let tail = Arc::clone(&stdio.stderr);
+        let said = Arc::new(Mutex::new(String::new()));
+        let mut stdio = Self::over_with_reason(stdout, stdin, timeout, Arc::clone(&said));
+        let tail = said;
         stdio.tasks.push(tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -94,23 +95,43 @@ impl Stdio {
     }
 
     /// A server that reads requests from `writer`'s other end and answers on `reader`'s.
+    #[cfg(test)]
     pub(crate) fn over(
         reader: impl AsyncRead + Send + Unpin + 'static,
         writer: impl AsyncWrite + Send + Unpin + 'static,
         timeout: Duration,
     ) -> Self {
+        Self::over_with_reason(reader, writer, timeout, Arc::new(Mutex::new(String::new())))
+    }
+
+    /// As [`Stdio::over`], but what `said` holds is what closed the connection is said with:
+    /// a spawned server's stderr tail, or a sandboxed one's closed reason (D-147).
+    pub(crate) fn over_with_reason(
+        reader: impl AsyncRead + Send + Unpin + 'static,
+        writer: impl AsyncWrite + Send + Unpin + 'static,
+        timeout: Duration,
+        said: Arc<Mutex<String>>,
+    ) -> Self {
         let writer: Writer = Arc::new(AsyncMutex::new(Box::new(writer)));
         let pending = Pending::default();
         let closed = Arc::new(AtomicBool::new(false));
-        let stderr = Arc::new(Mutex::new(String::new()));
         let read = tokio::spawn(read_loop(
             reader,
             Arc::clone(&writer),
             Arc::clone(&pending),
             Arc::clone(&closed),
-            Arc::clone(&stderr),
+            Arc::clone(&said),
         ));
-        Self { writer, pending, next: AtomicU64::new(1), closed, stderr, timeout, tasks: vec![read], _child: None }
+        Self {
+            writer,
+            pending,
+            next: AtomicU64::new(1),
+            closed,
+            stderr: said,
+            timeout,
+            tasks: vec![read],
+            _child: None,
+        }
     }
 
     fn closed_error(&self) -> McpError {
