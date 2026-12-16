@@ -37,9 +37,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 
 use nixxa_contracts::{
-    ActionId, CheckpointId, DirEntry, Edit, JobId, NetworkAccess, Observation, OpenTerminal, Outcome, Protection,
-    ProtectionKind, Sandbox, SandboxAction, SandboxActionKind, SandboxCapabilities, SandboxError, SandboxEvent,
-    TerminalSize, WorkspaceDiff,
+    ActionId, CheckpointId, DirEntry, Edit, JobId, NetworkAccess, Observation, OpenService, OpenTerminal, Outcome,
+    Protection, ProtectionKind, Sandbox, SandboxAction, SandboxActionKind, SandboxCapabilities, SandboxError,
+    SandboxEvent, ServiceSpec, TerminalSize, WorkspaceDiff,
 };
 
 use crate::JobLimits;
@@ -96,6 +96,9 @@ pub struct HostSandbox {
     /// The open terminal, if any.
     #[cfg(unix)]
     terminal: crate::host_terminal::Slot,
+    /// The open services.
+    #[cfg(unix)]
+    services: crate::host_service::Slot,
     checkpoints: Option<Checkpoints>,
     /// Numbers temporary files.
     temp: std::sync::atomic::AtomicU64,
@@ -121,6 +124,8 @@ impl Drop for HostSandbox {
         pids.into_iter().for_each(kill_group);
         #[cfg(unix)]
         crate::host_terminal::end_now(&self.terminal);
+        #[cfg(unix)]
+        crate::host_service::end_now(&self.services);
     }
 }
 
@@ -148,6 +153,8 @@ impl HostSandbox {
             shell: config.shell,
             #[cfg(unix)]
             terminal: crate::host_terminal::Slot::default(),
+            #[cfg(unix)]
+            services: crate::host_service::Slot::default(),
             checkpoints,
             temp: std::sync::atomic::AtomicU64::new(0),
             protected: Mutex::default(),
@@ -611,6 +618,7 @@ impl Sandbox for HostSandbox {
             terminal: cfg!(unix),
             checkpoints: self.checkpoints.is_some(),
             lsp: true,
+            services: cfg!(unix),
             actions: SandboxActionKind::ALL.to_vec(),
         }
     }
@@ -638,6 +646,19 @@ impl Sandbox for HostSandbox {
         let _ = size;
         Err(SandboxError::Unsupported(
             "the terminal isn't available on Windows yet: it needs ConPTY, which comes with Stage 16".into(),
+        ))
+    }
+
+    #[cfg(unix)]
+    async fn start_service(&self, spec: ServiceSpec) -> Result<OpenService, SandboxError> {
+        crate::host_service::open(&self.services, &self.root, &self.hidden_env, spec)
+    }
+
+    #[cfg(not(unix))]
+    async fn start_service(&self, spec: ServiceSpec) -> Result<OpenService, SandboxError> {
+        let _ = spec;
+        Err(SandboxError::Unsupported(
+            "services aren't available on Windows yet: they come with the host backend's Stage 16 work".into(),
         ))
     }
 
@@ -727,6 +748,8 @@ impl Sandbox for HostSandbox {
         }
         #[cfg(unix)]
         crate::host_terminal::end(&self.terminal, "the sandbox was reset").await;
+        #[cfg(unix)]
+        crate::host_service::end(&self.services, "the sandbox was reset").await;
         self.lsp.stop().await;
         // A running foreground command is killed when its future is dropped.
         Ok(())

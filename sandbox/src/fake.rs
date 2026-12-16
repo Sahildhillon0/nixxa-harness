@@ -9,9 +9,10 @@ use futures::stream::BoxStream;
 use tokio::sync::{broadcast, mpsc};
 
 use nixxa_contracts::{
-    ActionId, CheckpointId, EntryState, FileChange, JobId, NetworkAccess, NetworkPolicy, Observation, OpenTerminal,
-    Outcome, Protection, ProtectionKind, Sandbox, SandboxAction, SandboxActionKind, SandboxCapabilities, SandboxError,
-    SandboxEvent, Terminal, TerminalEvent, TerminalSize, WorkspaceDiff, glob_matches,
+    ActionId, CheckpointId, EntryState, FileChange, JobId, NetworkAccess, NetworkPolicy, Observation, OpenService,
+    OpenTerminal, Outcome, Protection, ProtectionKind, Sandbox, SandboxAction, SandboxActionKind, SandboxCapabilities,
+    SandboxError, SandboxEvent, Service, ServiceEvent, ServiceSpec, Terminal, TerminalEvent, TerminalSize,
+    WorkspaceDiff, glob_matches,
 };
 
 use crate::job::{End, Table};
@@ -23,7 +24,8 @@ use crate::job::{End, Table};
 /// exit code, so a demo, and the contract's scenarios, can tell jobs apart.
 ///
 /// Its terminal is scripted too: it echoes what is typed and runs nothing; `stty size` answers
-/// the terminal's size and `exit` ends it.
+/// the terminal's size and `exit` ends it. Its services are scripted the same way: `cat`
+/// echoes its input, and any other program ends at once, saying it was not found.
 ///
 /// Patches and checkpoints work on its files (a checkpoint is a copy of them), so undo can be
 /// shown with `--fake`.
@@ -36,6 +38,8 @@ pub struct FakeSandbox {
     /// The policy set, reported back; the fake has no network to apply it to.
     network: Mutex<NetworkPolicy>,
     terminal: Arc<Mutex<Scripted>>,
+    /// The open services, by number.
+    services: Arc<Mutex<ScriptedServices>>,
     /// Paths file actions must not change (#5).
     protected: Mutex<crate::protect::Rules>,
 }
@@ -49,6 +53,7 @@ impl Default for FakeSandbox {
             events: broadcast::channel(crate::events::CAPACITY).0,
             network: Mutex::default(),
             terminal: Arc::default(),
+            services: Arc::default(),
             protected: Mutex::default(),
         }
     }
@@ -176,6 +181,56 @@ impl Drop for ScriptedTerminal {
     }
 }
 
+/// The scripted services: `cat` echoes, anything else ends at once.
+#[derive(Debug, Default)]
+struct ScriptedServices {
+    open: HashMap<u64, mpsc::UnboundedSender<ServiceEvent>>,
+    opened: u64,
+}
+
+impl ScriptedServices {
+    fn end(&mut self, number: u64, reason: &str) {
+        if let Some(tx) = self.open.remove(&number) {
+            let _ = tx.send(ServiceEvent::Closed { reason: reason.into() });
+        }
+    }
+}
+
+/// The scripted service's handle.
+struct ScriptedService {
+    state: Arc<Mutex<ScriptedServices>>,
+    number: u64,
+}
+
+#[async_trait]
+impl Service for ScriptedService {
+    async fn write(&self, bytes: &[u8]) -> Result<(), SandboxError> {
+        let state = self.state.lock().map_err(|_| SandboxError::Unavailable("the service broke".into()))?;
+        let tx = state
+            .open
+            .get(&self.number)
+            .cloned()
+            .ok_or_else(|| SandboxError::Unavailable("the service has ended".into()))?;
+        let _ = tx.send(ServiceEvent::Output(bytes.to_vec()));
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<(), SandboxError> {
+        if let Ok(mut state) = self.state.lock() {
+            state.end(self.number, "it was closed");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScriptedService {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.end(self.number, "it was closed");
+        }
+    }
+}
+
 /// What differs between two sets of the fake's files.
 fn diff_files(before: &HashMap<String, String>, after: &HashMap<String, String>) -> WorkspaceDiff {
     let state = |content: &String| EntryState::File {
@@ -269,6 +324,7 @@ impl Sandbox for FakeSandbox {
             terminal: true,
             checkpoints: true,
             lsp: false,
+            services: true,
             actions: SandboxActionKind::ALL.into_iter().filter(|kind| !kind.is_lsp()).collect(),
         }
     }
@@ -424,7 +480,29 @@ impl Sandbox for FakeSandbox {
             let number = terminal.opened;
             terminal.end(number, "the sandbox was reset");
         }
+        if let Ok(mut services) = self.services.lock() {
+            let open: Vec<u64> = services.open.keys().copied().collect();
+            for number in open {
+                services.end(number, "the sandbox was reset");
+            }
+        }
         Ok(())
+    }
+
+    async fn start_service(&self, spec: ServiceSpec) -> Result<OpenService, SandboxError> {
+        spec.validate().map_err(|why| SandboxError::Unavailable(format!("the service can't start: {why}")))?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let events = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|event| (event, rx)) });
+        let mut state = self.services.lock().map_err(|_| SandboxError::Unavailable("the service broke".into()))?;
+        state.opened += 1;
+        let number = state.opened;
+        if spec.program == "cat" {
+            state.open.insert(number, tx);
+        } else {
+            let _ = tx.send(ServiceEvent::Closed { reason: format!("`{}` was not found", spec.program) });
+        }
+        let service = ScriptedService { state: Arc::clone(&self.services), number };
+        Ok(OpenService { service: Box::new(service), events: Box::pin(events) })
     }
 
     async fn open_terminal(&self, size: TerminalSize) -> Result<OpenTerminal, SandboxError> {

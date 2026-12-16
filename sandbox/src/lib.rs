@@ -5,7 +5,8 @@
 //! [`bwrap::BwrapSandbox`] (`nixxa-sandboxd` out of process under bubblewrap). All three run
 //! background jobs under [`JobLimits`], and open the user's terminal (`ctrl+t`) in the same
 //! place as the agent's commands: a PTY job in the daemon, the user's shell on the host (Unix),
-//! a scripted one in the fake.
+//! a scripted one in the fake. A service (D-147) runs in that same place too, spoken to over
+//! a byte stream: a supervised program in the daemon (Unix host, scripted echo in the fake).
 
 #[cfg(target_os = "linux")]
 pub mod bwrap;
@@ -14,6 +15,8 @@ mod cut;
 mod events;
 pub mod fake;
 pub mod host;
+#[cfg(unix)]
+mod host_service;
 #[cfg(unix)]
 mod host_terminal;
 mod job;

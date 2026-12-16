@@ -18,19 +18,26 @@
 //! ([`ToDaemon::TerminalAck`], sent as the output is consumed), and stops reading the PTY until
 //! more is acknowledged: a slow reader makes the shell wait, and nothing is dropped.
 //!
+//! A service (version 8) is the same shape without a PTY: [`Op::ServiceOpen`] starts a
+//! program under its own supervisor with a socket for its stdin and stdout (as a language
+//! server's), its output comes as [`FromDaemon::ServiceOutput`] frames with the same credit
+//! window ([`ToDaemon::ServiceAck`]), then one [`FromDaemon::ServiceClosed`]. Several
+//! services may run at once, each under its client's id.
+//!
 //! This file is compiled into both the library and the daemon binary.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use nixxa_contracts::{Outcome, SandboxAction, SandboxEvent, TerminalSize};
+use nixxa_contracts::{Outcome, SandboxAction, SandboxEvent, ServiceSpec, TerminalSize};
 
 use crate::lsp::LspConfig;
 
-/// The protocol version both ends must agree on. 6: language servers (`Limits::lsp`, and the
-/// language-server actions); 5: `Patch`, and reads carry the file's hash.
-pub(crate) const VERSION: u32 = 7;
+/// The protocol version both ends must agree on. 8: services (`Op::ServiceOpen` and friends);
+/// 6: language servers (`Limits::lsp`, and the language-server actions); 5: `Patch`, and reads
+/// carry the file's hash.
+pub(crate) const VERSION: u32 = 8;
 
 /// The largest frame either end sends or accepts, in bytes (the JSON body, without the prefix).
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -94,6 +101,8 @@ pub(crate) enum ToDaemon {
     /// The client has consumed this many bytes of the terminal's output: the daemon may send
     /// that much more. Not answered.
     TerminalAck { terminal: u64, bytes: u32 },
+    /// The client has consumed this many bytes of a service's output. Not answered.
+    ServiceAck { service: u64, bytes: u32 },
 }
 
 /// What a [`ToDaemon::Request`] asks for.
@@ -120,6 +129,17 @@ pub(crate) enum Op {
     TerminalResize { terminal: u64, size: TerminalSize },
     /// End the terminal and everything it started. Answered once they are gone.
     TerminalClose { terminal: u64 },
+    /// Start a service (a program and its arguments, in `/workspace`), with the client's id
+    /// for it. Answered once it has started.
+    ServiceOpen { service: u64, spec: ServiceSpec },
+    /// Bytes for the service's stdin. Answered once the service has taken them.
+    ServiceInput {
+        service: u64,
+        #[serde(with = "base64")]
+        data: Vec<u8>,
+    },
+    /// End the service and everything it started. Answered once they are gone.
+    ServiceClose { service: u64 },
 }
 
 /// The isolation layers the daemon applied to itself at start-up.
@@ -149,6 +169,14 @@ pub(crate) enum FromDaemon {
     },
     /// The user's terminal has ended; nothing more comes from it.
     TerminalClosed { terminal: u64, reason: String },
+    /// Output of a service.
+    ServiceOutput {
+        service: u64,
+        #[serde(with = "base64")]
+        data: Vec<u8>,
+    },
+    /// A service has ended; nothing more comes from it.
+    ServiceClosed { service: u64, reason: String },
 }
 
 /// The result of one request.
@@ -351,8 +379,22 @@ mod tests {
                 op: Op::TerminalResize { terminal: 1, size: TerminalSize { cols: 1, rows: 2 } },
             },
             ToDaemon::Request { id: 14, op: Op::TerminalClose { terminal: 1 } },
+            ToDaemon::Request {
+                id: 15,
+                op: Op::ServiceOpen {
+                    service: 2,
+                    spec: nixxa_contracts::ServiceSpec {
+                        program: "npx".into(),
+                        args: vec!["-y".into(), "server".into()],
+                        env: vec![("TOKEN".into(), "s3cr3t".into())],
+                    },
+                },
+            },
+            ToDaemon::Request { id: 16, op: Op::ServiceInput { service: 2, data: b"{\"jsonrpc\":2}\n".to_vec() } },
+            ToDaemon::Request { id: 17, op: Op::ServiceClose { service: 2 } },
             ToDaemon::Cancel { id: 7 },
             ToDaemon::TerminalAck { terminal: 1, bytes: 4096 },
+            ToDaemon::ServiceAck { service: 2, bytes: 8192 },
         ];
         for msg in to {
             assert_eq!(round_trip(&msg).await, msg);
@@ -369,6 +411,8 @@ mod tests {
             FromDaemon::Reply { id: 5, reply: Reply::Error { message: "busy".into() } },
             FromDaemon::TerminalOutput { terminal: 1, data: b"\x1b]52;c;aGk=\x07".to_vec() },
             FromDaemon::TerminalClosed { terminal: 1, reason: "the shell exited".into() },
+            FromDaemon::ServiceOutput { service: 2, data: b"{\"jsonrpc\":2}\n".to_vec() },
+            FromDaemon::ServiceClosed { service: 2, reason: "the service exited with code 127 (not found)".into() },
         ];
         for msg in from {
             assert_eq!(round_trip(&msg).await, msg);
