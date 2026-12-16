@@ -47,7 +47,8 @@ pub enum ApprovedBy {
     Plan,
     /// A policy rule allowed it without asking (what the rule is, in words).
     Policy(String),
-    /// A non-interactive front-end (CI mode) approved it.
+    /// A non-interactive front-end (CI mode) approved it. Reserved for the CI front-end: nothing
+    /// records it yet.
     Ci,
 }
 
@@ -162,9 +163,30 @@ pub trait Store: Send + Sync {
 
     /// What each account has used, over every session.
     async fn usage_by_account(&self) -> Result<Vec<AccountUsage>, StoreError>;
+
+    /// What each account used in one session (Stage 14: a resumed session's budgets count what
+    /// it had already spent). An unknown session has used nothing.
+    async fn usage_of_session(&self, id: &SessionId) -> Result<Vec<AccountUsage>, StoreError>;
 }
 
 impl AccountUsage {
+    /// `records` added up per account, sorted by account.
+    pub fn per_account<'a>(records: impl IntoIterator<Item = &'a UsageRecord>) -> Vec<Self> {
+        let mut rows: Vec<Self> = Vec::new();
+        for record in records {
+            let i = match rows.iter().position(|r| r.account == record.account) {
+                Some(i) => i,
+                None => {
+                    rows.push(Self::new(record.account.clone()));
+                    rows.len() - 1
+                }
+            };
+            rows[i].add(record.usage.as_ref());
+        }
+        rows.sort_by_cached_key(|row| row.account.to_string());
+        rows
+    }
+
     /// Nothing used yet.
     pub fn new(account: AccountRef) -> Self {
         Self {

@@ -89,6 +89,32 @@ async fn a_token_budget_stops_the_session() {
 }
 
 #[tokio::test]
+async fn resuming_never_resets_the_session_budgets() {
+    let budgets = Budgets { tokens_per_session: limit(25), cost_per_session: limit(1_000), ..Budgets::default() };
+    let first = Rig::start(with_budgets(budgets, 10, Some(10))).await;
+    first.turn("go", 1).await;
+    assert_eq!(steps_taken(&first), 3, "30 tokens spent");
+
+    // Quit and resume the same session: it had already spent 30 of its 25 tokens.
+    let id = first.store.record().info.id;
+    let resumed =
+        Rig::start(Setup { store: Some(first.store.clone()), resume: Some(id), ..with_budgets(budgets, 10, Some(10)) })
+            .await;
+    resumed.turn("go on", 1).await;
+    assert_eq!(steps_taken(&resumed), 0, "no step: the budget was already used up");
+    let stopped = stopped(&resumed).expect("it says it stopped");
+    assert!(stopped.contains("session budget of 25 tokens"), "{stopped}");
+    assert!(
+        resumed
+            .sink
+            .all()
+            .iter()
+            .any(|event| matches!(event, Event::Budget { left } if left.cost_micro_usd == Some(970))),
+        "the cost goes on from 30 too"
+    );
+}
+
+#[tokio::test]
 async fn a_cost_budget_stops_the_session() {
     let budgets = Budgets { cost_per_session: limit(25), ..Budgets::default() };
     let rig = Rig::start(with_budgets(budgets, 0, Some(10))).await;

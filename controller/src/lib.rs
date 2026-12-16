@@ -51,6 +51,8 @@ use nixxa_contracts::{
 pub use checks::CheckBudget;
 use scrub::Scrubber;
 
+/// Why LOCKED refused an action (Stage 14).
+const LOCKED: &str = "LOCKED mode: only talking and reading are allowed; press m to change mode";
 /// The default cap on turns the controller starts in a row without a user message.
 pub const DEFAULT_MAX_WAKES: u32 = 3;
 /// How long the controller waits, once a job it should wake the agent for has ended, for others
@@ -509,8 +511,19 @@ impl Controller {
         self.warn(None, &found, &RedactionSource::ResumedHistory, &[]);
         self.next_turn = turns;
         self.session = Some(Session { id: record.info.id.clone(), primer, conversation });
-        // Budgets count from the resume: the stored session's past spend belongs to its past.
-        self.spent = budget::Spent::start();
+        // Tokens and cost go on from what the session had spent (resuming never resets them);
+        // the time counts from the resume.
+        let used = match self.store.usage_of_session(&record.info.id).await {
+            Ok(rows) => Some(rows),
+            Err(err) => {
+                self.emit(Event::Error {
+                    turn: None,
+                    message: format!("could not read what this session had spent: {err}"),
+                });
+                None
+            }
+        };
+        self.spent = budget::Spent::resume(used.as_deref());
         for request in unanswered {
             let observation = Observation::failed(request.id.clone(), QUIT_MID_ACTION);
             self.finish_action(&turn, request, Verdict::Deny(QUIT_MID_ACTION.into()), None, observation, None).await;
@@ -1558,14 +1571,25 @@ impl Controller {
         let (verdict, asking) = policy::gate(&request, &self.config.policy, &self.config.workspace.root);
         let (verdict, asking) = if approved {
             match verdict {
+                // LOCKED is entered at any time, a running plan included: a step that writes or
+                // runs is refused then, which stops the plan (Stage 14).
+                Verdict::Ask(_) | Verdict::Allow
+                    if self.mode() == ApprovalMode::Locked
+                        && !plan::reads_only(&request.action, &self.knowledge.tools().await) =>
+                {
+                    (Verdict::Deny(LOCKED.into()), Asking::ByMode)
+                }
                 Verdict::Ask(_) => (Verdict::Allow, asking),
                 verdict => (verdict, asking),
             }
         } else {
             self.mode_rule(&request, verdict, asking).await
         };
-        // Whether the human was asked: then their answer is the approval.
+        // Whether the human was asked: then their answer is the approval. The mode is taken
+        // as the question is put, so a switch while the prompt is open doesn't change who
+        // answered; a switch into Auto answers the open prompts, so that is Auto's too.
         let mut asked = false;
+        let mode_asked = self.mode();
         let verdict = match verdict {
             Verdict::Ask(reason) => {
                 asked = true;
@@ -1593,11 +1617,13 @@ impl Controller {
         // whole, the human, Auto mode, or the policy that allowed it without asking.
         let approved_by = match &verdict {
             Verdict::Allow if approved => Some(ApprovedBy::Plan),
-            Verdict::Allow if asked => Some(if self.mode() == ApprovalMode::Auto && asking == Asking::ByMode {
-                ApprovedBy::Auto
-            } else {
-                ApprovedBy::User
-            }),
+            Verdict::Allow if asked => Some(
+                if asking == Asking::ByMode && (mode_asked == ApprovalMode::Auto || self.mode() == ApprovalMode::Auto) {
+                    ApprovedBy::Auto
+                } else {
+                    ApprovedBy::User
+                },
+            ),
             Verdict::Allow => Some(ApprovedBy::Policy(free_rule(&request, self.mode()))),
             _ => None,
         };
@@ -1692,10 +1718,7 @@ impl Controller {
             && !matches!(verdict, Verdict::Deny(_))
             && !plan::reads_only(&request.action, &self.knowledge.tools().await)
         {
-            return (
-                Verdict::Deny("LOCKED mode: only talking and reading are allowed; press m to change mode".into()),
-                Asking::ByMode,
-            );
+            return (Verdict::Deny(LOCKED.into()), Asking::ByMode);
         }
         // An allowed action is let through unless it is Plan mode and it writes (a knowledge write
         // is free in the other modes, D-132).

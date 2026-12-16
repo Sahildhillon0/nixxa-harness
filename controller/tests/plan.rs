@@ -325,6 +325,36 @@ async fn an_interrupt_stops_the_plan_and_no_later_step_runs() {
 }
 
 #[tokio::test]
+async fn entering_locked_stops_a_running_plan_before_its_next_write() {
+    let sandbox = FakeSandbox::new();
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    sandbox.held.lock().unwrap().insert("cargo build".into(), gate.clone());
+    let rig = Rig::start(Setup {
+        sandbox: sandbox.clone(),
+        ..planning(vec![vec![plan(vec![
+            exec_step("s1", "cargo build", false),
+            exec_step("s2", "rm -rf build", false),
+            patch_step("s3", "a.rs", "h1"),
+        ])]])
+    })
+    .await;
+    rig.say("go").await;
+    rig.sink.wait("the first step", |events| events.iter().any(|e| matches!(e, Event::PlanStepStarted { .. }))).await;
+    // The user presses m into LOCKED while the first step runs.
+    rig.tx.send(Command::Mode(ApprovalMode::Locked)).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    gate.notify_one();
+    rig.sink.wait_turns(1).await;
+    assert_eq!(rig.sandbox.execs(), ["cargo build"], "nothing after it ran");
+    assert!(!rig.sandbox.ran().iter().any(|a| matches!(a, SandboxAction::Patch { .. })), "nor the edit");
+    assert!(
+        matches!(&ended(&rig)[..], [PlanOutcome::Stopped { step, why }] if step == "s2" && why.contains("LOCKED")),
+        "{:?}",
+        ended(&rig)
+    );
+}
+
+#[tokio::test]
 async fn actions_beside_a_plan_get_results_and_dont_run() {
     let rig = Rig::start(planning(vec![vec![act("r1", read("a.rs")), plan(vec![exec_step("s1", "ls", false)])]])).await;
     rig.turn("go", 1).await;

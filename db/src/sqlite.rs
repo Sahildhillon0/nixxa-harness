@@ -451,6 +451,20 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn usage_of_session(&self, id: &SessionId) -> Result<Vec<AccountUsage>, StoreError> {
+        let id = id.clone();
+        self.call(move |conn| {
+            let mut query =
+                conn.prepare("SELECT body FROM usage WHERE session_id = ?1 ORDER BY seq").map_err(backend)?;
+            let mut records: Vec<UsageRecord> = Vec::new();
+            for body in query.query_map(params![id.as_str()], |row| row.get::<_, String>(0)).map_err(backend)? {
+                records.push(serde_json::from_str(&body.map_err(backend)?).map_err(json_err)?);
+            }
+            Ok(AccountUsage::per_account(&records))
+        })
+        .await
+    }
+
     /// Best match first, one hit per session (its best-matching message).
     async fn search(&self, query: &str) -> Result<Vec<SearchHit>, StoreError> {
         let Some(query) = fts_query(query) else { return Ok(Vec::new()) };

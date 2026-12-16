@@ -59,6 +59,27 @@ impl Spent {
         Self { started: Some(Instant::now()), ..Self::default() }
     }
 
+    /// A stored session resuming now: its tokens and cost go on from what it had already spent
+    /// (`used`, per account, from the store), so quitting and resuming never resets them; only
+    /// the time counts from the resume. `None`: what it spent can't be told, so the cost is a
+    /// floor.
+    pub(crate) fn resume(used: Option<&[nixxa_contracts::AccountUsage]>) -> Self {
+        let mut spent = Self::start();
+        match used {
+            Some(rows) => {
+                for row in rows {
+                    spent.tokens = spent.tokens.saturating_add(row.input_tokens).saturating_add(row.output_tokens);
+                    spent.cost_micro_usd = spent.cost_micro_usd.saturating_add(row.cost_micro_usd);
+                    if row.unpriced_steps > 0 || row.unknown_steps > 0 {
+                        spent.cost_unknown = true;
+                    }
+                }
+            }
+            None => spent.cost_unknown = true,
+        }
+        spent
+    }
+
     /// Adds one think step's usage.
     pub(crate) fn add(&mut self, usage: &Usage) {
         self.tokens = self.tokens.saturating_add(usage.input_tokens).saturating_add(usage.output_tokens);
@@ -133,6 +154,24 @@ mod tests {
 
     fn usage(input: u64, output: u64, cost: Option<u64>) -> Usage {
         Usage { input_tokens: input, output_tokens: output, cost_micro_usd: cost }
+    }
+
+    #[test]
+    fn a_resumed_session_goes_on_from_what_it_had_spent() {
+        let mut row = nixxa_contracts::AccountUsage::new(nixxa_contracts::AccountRef::new("anthropic", "default"));
+        row.add(Some(&usage(600, 100, Some(1_500_000))));
+        let budgets =
+            Budgets { tokens_per_session: limit(1_000), cost_per_session: limit(2_000_000), ..Budgets::default() };
+        let spent = Spent::resume(Some(&[row.clone()]));
+        assert_eq!(spent.left(&budgets, None, None).tokens, Some(300), "700 already spent");
+        assert_eq!(spent.left(&budgets, None, None).cost_micro_usd, Some(500_000));
+        assert!(!spent.left(&budgets, None, None).cost_unknown);
+        let mut more = spent;
+        more.add(&usage(300, 0, Some(0)));
+        assert_eq!(more.stop(&budgets, None), Some(Stop::Tokens(1_000)), "resuming never resets it");
+        row.add(None);
+        assert!(Spent::resume(Some(&[row])).left(&budgets, None, None).cost_unknown, "an unknown step: a floor");
+        assert!(Spent::resume(None).left(&budgets, None, None).cost_unknown, "unreadable: a floor");
     }
 
     #[test]

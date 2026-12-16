@@ -193,6 +193,16 @@ impl Store for MemoryStore {
         }
         Ok(rows)
     }
+
+    async fn usage_of_session(
+        &self,
+        id: &nixxa_contracts::SessionId,
+    ) -> Result<Vec<nixxa_contracts::AccountUsage>, StoreError> {
+        let usage = self.usage.lock().unwrap();
+        Ok(nixxa_contracts::AccountUsage::per_account(
+            usage.iter().filter(|(session, _)| session == id).map(|(_, record)| record),
+        ))
+    }
 }
 
 struct NoKnowledge;

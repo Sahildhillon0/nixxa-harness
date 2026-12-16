@@ -12,7 +12,7 @@ use nixxa_contracts::{
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     sessions: Mutex<Vec<SessionRecord>>,
-    usage: Mutex<Vec<UsageRecord>>,
+    usage: Mutex<Vec<(nixxa_contracts::SessionId, UsageRecord)>>,
 }
 
 #[async_trait]
@@ -83,13 +83,13 @@ impl Store for MemoryStore {
         if !self.sessions.lock().unwrap().iter().any(|s| &s.info.id == id) {
             return Err(StoreError::NotFound(id.clone()));
         }
-        self.usage.lock().unwrap().push(record);
+        self.usage.lock().unwrap().push((id.clone(), record));
         Ok(())
     }
 
     async fn usage_by_account(&self) -> Result<Vec<AccountUsage>, StoreError> {
         let mut rows: Vec<AccountUsage> = Vec::new();
-        for record in self.usage.lock().unwrap().iter() {
+        for (_, record) in self.usage.lock().unwrap().iter() {
             let i = match rows.iter().position(|r| r.account == record.account) {
                 Some(i) => i,
                 None => {
@@ -101,6 +101,16 @@ impl Store for MemoryStore {
         }
         rows.sort_by_cached_key(|row| row.account.to_string());
         Ok(rows)
+    }
+
+    async fn usage_of_session(
+        &self,
+        id: &nixxa_contracts::SessionId,
+    ) -> Result<Vec<nixxa_contracts::AccountUsage>, StoreError> {
+        let usage = self.usage.lock().unwrap();
+        Ok(nixxa_contracts::AccountUsage::per_account(
+            usage.iter().filter(|(session, _)| session == id).map(|(_, record)| record),
+        ))
     }
 }
 

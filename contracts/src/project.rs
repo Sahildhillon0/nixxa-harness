@@ -351,17 +351,17 @@ mod tests {
     #[test]
     fn sources_and_tools_match_by_pattern() {
         let policy = ProjectPolicy {
-            never_send: vec![rule("vault"), rule("mcp.*")],
-            deny_tools: vec![rule("mcp.github.*"), rule("notes.write")],
+            never_send: vec![rule("vault"), rule("git*")],
+            deny_tools: vec![rule("github.*"), rule("notes.write")],
             ..ProjectPolicy::default()
         };
         let source = |id: &str| crate::ids::SourceId::new(id);
         assert!(policy.never_sending(&source("vault")).is_some());
-        assert!(policy.never_sending(&source("mcp.github")).is_some(), "a wildcard source");
+        assert!(policy.never_sending(&source("github")).is_some(), "a wildcard source");
         assert!(policy.never_sending(&source("mem")).is_none());
-        assert!(policy.denying_tool(&source("mcp.github"), "create_issue").is_some());
+        assert!(policy.denying_tool(&source("github"), "create_issue").is_some());
         assert!(policy.denying_tool(&source("notes"), "write").is_some());
         assert!(policy.denying_tool(&source("notes"), "search").is_none());
-        assert!(policy.denying_tool(&source("mcp.gitlab"), "create_issue").is_none());
+        assert!(policy.denying_tool(&source("gitlab"), "create_issue").is_none());
     }
 }

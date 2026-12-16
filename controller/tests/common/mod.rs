@@ -151,6 +151,8 @@ pub struct FakeSandbox {
     pub commands: Mutex<HashMap<String, (VecDeque<i32>, String)>>,
     /// Commands that block until the interrupt is sent (for interrupting a plan).
     pub slow: Mutex<Vec<String>>,
+    /// Commands that wait until their gate is opened (`notify_one`), as a real command takes time.
+    pub held: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// Workspace versions, by checkpoint.
     checkpoints: Mutex<Vec<u32>>,
     /// Runs language servers: `Diagnostics` reports an error for each line holding `ERROR`.
@@ -180,6 +182,7 @@ impl FakeSandbox {
             files: Mutex::new(HashMap::from([("a.rs".to_string(), 1)])),
             commands: Mutex::default(),
             slow: Mutex::default(),
+            held: Mutex::default(),
             checkpoints: Mutex::default(),
             lsp: false,
             hang_diagnostics: false,
@@ -355,6 +358,10 @@ impl Sandbox for FakeSandbox {
                     // Until the controller drops this call (an interrupt).
                     std::future::pending::<()>().await;
                 }
+                let gate = self.held.lock().unwrap().get(&command).cloned();
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 // `touch <path>` changes a file, as a command can.
                 if let Some(path) = command.strip_prefix("touch ") {
                     self.changed(path);
@@ -507,6 +514,16 @@ impl Store for MemoryStore {
             rows[i].add(record.usage.as_ref());
         }
         Ok(rows)
+    }
+
+    async fn usage_of_session(
+        &self,
+        id: &nixxa_contracts::SessionId,
+    ) -> Result<Vec<nixxa_contracts::AccountUsage>, StoreError> {
+        let usage = self.usage.lock().unwrap();
+        Ok(nixxa_contracts::AccountUsage::per_account(
+            usage.iter().filter(|(session, _)| session == id).map(|(_, record)| record),
+        ))
     }
 }
 
@@ -685,6 +702,10 @@ pub struct Setup {
     pub cost: Option<u64>,
     pub configure: Box<dyn FnOnce(&mut ControllerConfig)>,
     pub mode: Option<nixxa_contracts::ApprovalMode>,
+    /// The store to use (a fresh one when `None`), and a session in it to resume rather than
+    /// start one.
+    pub store: Option<Arc<MemoryStore>>,
+    pub resume: Option<nixxa_contracts::SessionId>,
 }
 
 impl Default for Setup {
@@ -697,6 +718,8 @@ impl Default for Setup {
             cost: None,
             configure: Box::new(|_| {}),
             mode: None,
+            store: None,
+            resume: None,
         }
     }
 }
@@ -712,7 +735,7 @@ impl Rig {
         let notes = Arc::new(Notes { calls: Mutex::default() });
         let approvals = Arc::new(setup.approvals);
         let sink = Arc::new(Sink::default());
-        let store = Arc::new(MemoryStore::default());
+        let store = setup.store.unwrap_or_default();
         let mut config = ControllerConfig::new(
             WorkspaceInfo { name: "demo".into(), root: "/home/u/proj".into() },
             AccountRef::new("scripted", "default"),
@@ -731,7 +754,10 @@ impl Rig {
             sink.clone(),
             config,
         );
-        controller.start_session().await.unwrap();
+        match &setup.resume {
+            Some(id) => drop(controller.resume_session(id).await.unwrap()),
+            None => drop(controller.start_session().await.unwrap()),
+        }
         let (tx, rx) = mpsc::channel(16);
         if let Some(mode) = setup.mode {
             tx.send(Command::Mode(mode)).await.unwrap();
