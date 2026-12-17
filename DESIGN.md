@@ -483,6 +483,7 @@ run failures. A budget stop still leaves a verified audit and patch for review.
 | D-159 | **Ephemeral CI accounts and history.** Fingerprint environment credentials, omit personal sources and partial deltas, export the verified Stage 14 chain, a scrubbed Git patch and a counts-only summary. | No interactive setup, keychain, personal history or agent-controlled Markdown on the runner. A limit is a distinct outcome, not a crash. | 15 |
 | D-160 | **Publish only from trusted manual dispatches.** Require the clean default-branch SHA, refuse PR events before secrets, run with bubblewrap, and publish a nonempty successful patch only after audit upload. | Fork code must never see a secret; the provider and GitHub tokens belong in different steps. | 15 |
 | D-161 | **CI uses D-102 read-only environment accounts.** Use the only configured provider key or require an explicit matching `--provider` when several exist. `NIXXA_MODEL` replaces the picker; only Anthropic has a default. Pass just one provider secret to the Action. | Never silently choose who receives the task or which account pays. The model selection stays in memory and all supplied keys are fingerprinted. | 15 |
+| D-162 | **Planned: agent memory as layered git notes, in Stage 16.** A `knowledge` adapter keeps the agent's own notes as Markdown in a git repository per layer: a user layer and a project layer under `<data dir>/nixxa/memory/`, the project layer winning on the same path. The `system/` notes are loaded at session start, the rest on demand; every write is a commit; text is scrubbed before it is written; writes follow the record/write policy (denied in LOCKED). Not built yet. | The agent should remember across sessions in a form the user can read, diff and revert, without a new service. Kept outside the workspace so the sandbox can't read it and it can't be committed to the project. Different from claude-mem (session summaries) and the vault (the user's notes). | 16 (planned) |
 
 New decisions get the next ID. A reversed decision is struck through, not deleted.
 
@@ -503,6 +504,12 @@ New decisions get the next ID. A reversed decision is struck through, not delete
   deleting the whole file (README).
 - User-added external tools (Stage 12): MCP servers and skills are planned (D-060). Also a native
   plugin trait?
+- Agent memory (Stage 16, D-162): drive git through the `git` executable or a library? The
+  executable is smaller and matches how worktrees work (D-150), but then a missing `git` disables
+  the source. And how is a workspace identified for the project layer (canonical path, as
+  sessions are, or the git remote)? A moved or cloned project would lose its notes by path.
+- Agent memory: should the project layer be shareable with a team later (a remote, or a folder
+  in the repository), given that a note is never an instruction to another user's agent?
 - More network presets (Go proxy, Maven Central, RubyGems)? Git over SSH stays unsupported (D-064:
   tunnels must carry TLS); rules narrowed to URL paths would only work for plain HTTP.
 - ~~Checkpoints (Stage 7): a shadow git object store per session, or a content-addressed copy?
