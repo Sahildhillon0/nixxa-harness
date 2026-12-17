@@ -265,6 +265,9 @@ impl Memory {
         });
         if result.is_err() {
             undo.restore();
+            // What `git add` staged before the commit failed would otherwise ride along in the
+            // next write's commit: the index goes back to the last commit.
+            repo.unstage();
         }
         result
     }
@@ -550,6 +553,18 @@ impl Repo<'_> {
         self.run(&add)?;
         self.run(&["commit", "-q", "--no-verify", "-m", reason])?;
         Ok(())
+    }
+
+    /// Puts the index back as the last commit has it (empty before the first one).
+    fn unstage(&self) {
+        let reset = if self.run(&["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
+            self.run(&["read-tree", "HEAD"])
+        } else {
+            self.run(&["read-tree", "--empty"])
+        };
+        // Best effort: the write already failed and says why; a stale index here is what the
+        // next write's commit would then show.
+        let _ = reset;
     }
 
     fn head(&self) -> Result<String, KnowledgeError> {

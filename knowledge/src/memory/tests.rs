@@ -318,3 +318,22 @@ async fn records_are_refused_in_favour_of_the_write_tool() {
     let err = scratch.memory().record(ActionId::new("a"), &user(), entry).await.unwrap_err();
     assert!(matches!(err, KnowledgeError::Unsupported(_)), "{err:?}");
 }
+
+#[tokio::test]
+async fn a_commit_that_fails_leaves_nothing_staged_for_the_next_write() {
+    let scratch = Scratch::new();
+    let memory = scratch.memory();
+    let layer = scratch.project();
+    create(&memory, &project(), "a.md", "one").await.unwrap();
+    // The branch's ref can't be updated: `git add` works, `git commit` fails.
+    let branch = Command::new("git").args(["symbolic-ref", "HEAD"]).current_dir(&layer).output().unwrap();
+    let lock = layer.join(".git").join(format!("{}.lock", String::from_utf8_lossy(&branch.stdout).trim()));
+    fs::write(&lock, "").unwrap();
+    assert!(create(&memory, &project(), "secret-draft.md", "dropped").await.is_err());
+    assert!(!layer.join("secret-draft.md").exists(), "the failed note's file is put back");
+    fs::remove_file(&lock).unwrap();
+    create(&memory, &project(), "c.md", "three").await.unwrap();
+    let tree = Command::new("git").args(["ls-tree", "-r", "--name-only", "HEAD"]).current_dir(&layer).output().unwrap();
+    let tree = String::from_utf8_lossy(&tree.stdout).into_owned();
+    assert!(!tree.contains("secret-draft.md"), "a failed write must not ride along in the next commit: {tree}");
+}
