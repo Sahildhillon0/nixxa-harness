@@ -54,7 +54,8 @@ cargo run -p nixxa-harness
    - **this directory** (your real files, no isolation),
    - **this directory inside the sandbox**, with your real files or a copy.
 3. Type a task and press `enter`, for example: `Explain what this project does and list its tests.`
-4. Each action the agent wants to take shows as a prompt. Press `y` to allow it, `n` or `esc` to refuse.
+4. The agent starts in **Auto**: it works without asking, each action showing as one line in the transcript (`✓ Ran cargo test  1.2 s`). Press `ctrl-o` to see the latest action's output, and again to fold it. Reading a secrets file such as `.env` still asks: `y` allows, `n` or `esc` refuses.
+5. Want it to ask first? Press `shift-tab` to switch to Ask, or set it for every session in `config.toml` (see [Modes and approvals](modes-and-approvals.md)).
 
 ## Keys a newcomer needs
 
@@ -63,12 +64,14 @@ cargo run -p nixxa-harness
 | `enter` | Send your message |
 | `y` / `n` (or `esc`) | Allow / refuse the action on screen |
 | `shift-tab` | Cycle the mode: Ask, Plan, Auto |
+| `ctrl-o` | Show or fold an action's output under its line |
+| `tab` | Move between your message and the transcript (then `↑`/`↓` choose an action) |
 | `m` (when not typing) | Cycle the mode, including LOCKED |
 | `ctrl-z` or `/undo` | Show what going back would change, then restore |
 | `ctrl-a` | Accounts and setup |
 | `ctrl-s` | List and search sessions |
 | `ctrl-n` | Network for this run (off by default in the sandbox) |
-| `ctrl-t` | A terminal of your own where the agent works |
+| `ctrl-t` | A full-screen terminal of your own where the agent works (`ctrl-]` then `ctrl-t` to come back) |
 | `ctrl-p` | The policy in force and where each rule came from |
 | `ctrl-k` | Knowledge sources |
 | `ctrl-g` / `ctrl-w` / `ctrl-1`..`ctrl-9` | New tab / close tab / switch tab |
