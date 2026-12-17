@@ -12,6 +12,88 @@ The `nixxa` binary: the ratatui TUI and the composition root that picks concrete
 
 See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
 
+## Unattended CI
+
+From a trusted Git checkout root, with `nixxa-sandboxd` beside `nixxa` and bubblewrap
+available on Linux:
+
+```sh
+nixxa run --ci --task 'Fix the spelling in the guide' --steps 12 --allow-edits \
+  --output ../results --events ../results/events.jsonl
+nixxa --verify ../results/audit.jsonl
+```
+
+- `--task` takes literal text or an existing regular UTF-8 file. Supply a key in the
+  environment, never in the task: `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`,
+  `MISTRAL_API_KEY` or `GROQ_API_KEY`. With multiple keys, choose `--provider anthropic`,
+  `gemini`, `openai`, `mistral` or `groq`; an absent or ambiguous key is an error.
+  Set `NIXXA_MODEL` to the provider's model ID. Only Claude has a default and uses
+  `NIXXA_EFFORT`. CI never opens the model picker or saves a model choice.
+  `--fake` uses the scripted brain and fake sandbox on any OS; no
+  key, network or workspace edits. Neither mode opens personal knowledge or history.
+- Configure at least one positive `--steps`, `--tokens`, `--minutes`, `--cost-usd`
+  (fractional dollars accepted), or a Stage 14 `[budgets]` entry in `AGENTS.md` or
+  `policy.toml`. Lowest wins. One turn per run, including account spend only in this
+  run's memory store. Limits are checked between steps, not mid-request. Unknown
+  costs are a floor: pair cost with a step cap.
+- Prompts are denied and recorded. `--allow-edits` pre-authorizes ordinary reads,
+  listings, writes and patches as Auto. Mandatory asks, plans and shell commands are
+  still denied. Project restrictions apply, plus protection for Git metadata,
+  `.github`, `.gitmodules` and `.gitattributes`. No fallback to the host.
+- Complete events go to stdout unless `--events` names a new file. `--output`
+  (default `.nixxa-ci`) receives `audit.jsonl`, `summary.md` and `changes.patch`.
+  Use fresh paths **outside** the checkout. The patch includes existing changes
+  against HEAD and non-ignored new files, not the current output files. Use a clean
+  workspace without secrets. Treat all artifacts as private; keep the summary's audit
+  head separately. A possible secret in a patch blocks publication.
+- Exit **0**: turn completed (individual actions can be denied); **1**: runtime,
+  provider, sandbox or output failure; **2**: invalid invocation, task, policy or
+  missing budget; **3**: stopped at a budget, with artifacts.
+
+### Composite GitHub Action
+
+Copy the [manual workflow](../docs/examples/nixxa.yml) into `.github/workflows/`.
+`./` is for this repository; elsewhere pin the action to a reviewed full commit SHA.
+Use a fresh ephemeral Linux runner with Rust, Git, `gh`, bubblewrap and unprivileged
+user namespaces. Enable GitHub Actions PR creation and grant only `contents: write`
+and `pull-requests: write`. `task` is trusted **literal text**, `steps` is required;
+optional `tokens`, `minutes`, `cost-usd` mirror the CLI. Pass exactly one secret input:
+`anthropic-key`, `gemini-key`, `openai-key`, `mistral-key` or `groq-key`. The `model`
+input sets `NIXXA_MODEL` (required except for Claude). The example uses the
+`GEMINI_API_KEY` secret and `NIXXA_MODEL` repository variable. Pass `token` from
+`github.token` as an input, not a job-wide environment variable.
+
+**Never run with fork code or untrusted tasks.** The first step rejects `pull_request`
+(including forks) and `pull_request_target` outright, even before checking the checkout.
+Only `workflow_dispatch` on the default branch at its exact SHA is accepted. This
+guard cannot secure an attacker-controlled workflow or local action: never load `./`
+from a fork head, persist checkout credentials, or execute generated code with secrets.
+The Action builds both binaries, enables file edits, verifies and uploads the audit,
+then opens a `nixxa/<run>-<attempt>` PR with an artifact link and summary comment.
+No PR on failure, budget stop or empty patch. No `/approve` listener.
+
+## Editor integration (Stage 15, D-155 to D-157)
+
+Configure the editor's ACP agent command as `nixxa` with argument `acp`. Stdio is
+newline-delimited JSON-RPC 2.0 (ACP v1). For an offline demonstration use `acp --fake`:
+the scripted brain searches fake notes and proposes an echo command in memory.
+
+Set up an account and model in the TUI first for real runs. `session/new` takes an absolute
+`cwd` and an empty `mcpServers` list. The workspace guard, sandbox startup, project and user
+policy, protected paths, credential scrubber and session store apply. An unavailable sandbox
+is an error, never a switch to host execution. No personal knowledge sources, editor MCP
+servers, unsaved buffers, session loading or autonomous wake-up turns in this frontend.
+
+Choose `model` (account with its saved model) and `mode` (`ask`, `plan`, `auto`, `locked`)
+through `session/set_config_option` between prompts. Send text or resource links in
+`session/prompt`. `session/update` streams messages, tools and plan progress. Answer
+`session/request_permission` with Allow once or Reject; plan consent covers the whole plan.
+`session/cancel` interrupts a pending turn, including an unanswered permission request.
+The prompt returns `cancelled` or `end_turn` after the final updates.
+
+Only Nixxa writes. Successful write tools show the new text; patches show the changed
+fragments and the sandbox's unified diff. The editor watches the real files on disk.
+
 ## Stage 5 status
 
 - **History (`wiring::store`):** real runs keep sessions in `SqliteStore` at
@@ -115,8 +197,8 @@ See [ARCHITECTURE.md](../ARCHITECTURE.md) for how this module fits the whole.
   Saving an account starts a session with it, replacing the running one (key rotation for the
   account in use excepted).
 - **Startup:** if the keychain can't be read, the conversation says so (`check_storage`).
-- **Settings:** `settings.rs` reads the arguments and `ANTHROPIC_API_KEY` (trimmed), `NIXXA_MODEL`
-  and `NIXXA_EFFORT` (both for Claude). Modules never read the environment (D-007).
+- **Settings:** `settings.rs` reads arguments, trimmed provider keys, `NIXXA_MODEL`
+  (Claude and all CI providers) and `NIXXA_EFFORT` (Claude). Modules never read the environment (D-007).
 - **Errors:** a turn that ends in an error drops its half-streamed text (D-032).
 - **Tests:**
   - offline end-to-end runs through the real wiring with recorded Claude and local-model responses
