@@ -61,7 +61,7 @@ A new session offers two options, and your editor shows them as selectors:
 - **Account and model**: each account you set up, together with its saved model. The account pinned to this directory comes first, then your default.
 - **Mode**: Ask, Plan, Auto or Locked. New sessions start in Ask. See [modes-and-approvals.md](modes-and-approvals.md) for what each mode allows.
 
-You can change mode during a turn. Switching to Locked blocks subsequent writes and commands, including the next step of an approved plan. It doesn't undo work or stop an action already running. Change the account or model between prompts only.
+You can change mode during a turn. Switching to Locked blocks subsequent writes and commands, including the next step of an approved plan, and refuses a permission request still open in the editor (answering it afterwards changes nothing). It doesn't undo work or stop an action already running. Change the account or model between prompts only.
 
 ## Approvals
 

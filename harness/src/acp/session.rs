@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use nixxa_contracts::{AccountRef, ApprovalMode, Brain, Credentials, Knowledge};
@@ -32,6 +33,7 @@ pub(super) struct Session {
     current: usize,
     mode: ApprovalMode,
     auto: AutoApprove,
+    locks: Arc<AtomicU64>,
 }
 
 impl Session {
@@ -99,7 +101,9 @@ impl Session {
         // Every ACP turn must be associated with a client prompt.
         config.max_wakes = 0;
         let auto = AutoApprove::default();
-        let ports = Arc::new(Ports { key: key.into(), tx: agent.notices.clone(), auto: auto.clone() });
+        let locks = Arc::new(AtomicU64::new(0));
+        let ports =
+            Arc::new(Ports { key: key.into(), tx: agent.notices.clone(), auto: auto.clone(), locks: locks.clone() });
         let mut controller = Controller::new(brain, place.sandbox, store, knowledge, ports.clone(), ports, config);
         controller.start_session().await.map_err(|e| e.to_string())?;
         let (commands, rx) = mpsc::channel(32);
@@ -116,6 +120,7 @@ impl Session {
             current,
             mode: ApprovalMode::Ask,
             auto,
+            locks,
         })
     }
 
@@ -149,6 +154,14 @@ impl Session {
             "mode" => {
                 let mode: ApprovalMode = serde_json::from_value(value.clone()).map_err(|_| "Unknown mode")?;
                 self.commands.send(Command::Mode(mode)).await.map_err(|_| "Controller stopped")?;
+                if mode == ApprovalMode::Locked {
+                    // Refuse what is still waiting for the editor, including a request already
+                    // queued but not yet sent; a later reply to it finds nothing to release.
+                    self.locks.fetch_add(1, Ordering::SeqCst);
+                    if let Some((_, reply)) = self.pending.take() {
+                        let _ = reply.send(false);
+                    }
+                }
                 self.auto.set(mode == ApprovalMode::Auto);
                 self.mode = mode;
             }

@@ -307,7 +307,7 @@ async fn mandatory_action_permission_keeps_its_own_card_during_a_plan() {
 
     // Keep the simulated approval requests separate from controller startup events.
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let ports = events::Ports { key: "s".into(), tx, auto: Default::default() };
+    let ports = events::Ports { key: "s".into(), tx, auto: Default::default(), locks: Default::default() };
     let (notices, _startup) = mpsc::unbounded_channel();
     let agent = Agent {
         settings: Settings::default(),
@@ -346,4 +346,32 @@ async fn mandatory_action_permission_keeps_its_own_card_during_a_plan() {
     assert_eq!(cards[3]["params"]["toolCall"]["toolCallId"], "sensitive-read");
     session.commands.send(Command::Shutdown).await.unwrap();
     session.task.await.unwrap();
+}
+
+#[tokio::test]
+async fn locking_refuses_a_permission_still_open_in_the_editor() {
+    for legacy in [false, true] {
+        let mut editor = Editor::start(Arc::new(Writer)).await;
+        editor.prompt(4).await;
+        let call = editor.next().await;
+        let permission = editor.next().await;
+        assert_eq!(permission["method"], "session/request_permission");
+        if legacy {
+            editor.send(json!({"id":5,"method":"session/set_mode","params":{"modeId":"locked"}})).await;
+            assert_eq!(editor.next().await["result"], json!({}));
+        } else {
+            editor.mode("locked").await;
+        }
+        // The editor didn't see the refusal yet and answers allow: nothing may be written.
+        editor
+            .send(json!({"id":permission["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}))
+            .await;
+        let result = editor.next().await;
+        let update = &result["params"]["update"];
+        assert_eq!(update["toolCallId"], call["params"]["update"]["toolCallId"]);
+        assert_eq!(update["status"], "failed", "{result}");
+        assert!(update["rawOutput"]["reason"].as_str().unwrap().contains("LOCKED"), "{result}");
+        assert_eq!(editor.next().await["id"], 4);
+        editor.close().await;
+    }
 }
