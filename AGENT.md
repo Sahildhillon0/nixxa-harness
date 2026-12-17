@@ -14,6 +14,11 @@ Linux, macOS and Windows. See
 
 ## Current stage
 
+**Stage 16 PR B, agent memory: done (uncommitted).** The `memory` adapter in `knowledge` (D-166 to
+D-168): `user-memory` and `project-memory`, git repositories under `<data dir>/nixxa/memory/`,
+`system/` notes in the primer, a `write` tool whose every call is one commit, git isolated from the
+user's config, a lock per layer. The controller's `own_sources` makes those writes free and scrubbed.
+
 **Stage 15, editor and CI: done.**
 - `nixxa acp` (D-155 to D-157): Nixxa as an ACP agent over stdio JSON-RPC. Prompts become turns,
   events become session updates (messages, tool calls with diffs, plans), approvals become the
