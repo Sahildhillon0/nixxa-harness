@@ -28,20 +28,35 @@
 //! [knowledge.codegraph]
 //! enabled = false
 //! ```
+//!
+//! And the mode every session starts in (D-163, D-165), Auto unless it says otherwise:
+//!
+//! ```toml
+//! default_mode = "ask"   # or "auto" or "plan"
+//! ```
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use nixxa_contracts::AccountRef;
+use nixxa_contracts::{AccountRef, ApprovalMode};
 use serde::Deserialize;
 
 /// What the config file says.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Config {
     /// User-added MCP servers, in name order.
     pub(crate) mcp: Vec<McpServer>,
     /// Per-source knowledge settings, in id order.
     pub(crate) knowledge: Vec<KnowledgeSource>,
+    /// The mode each session starts in (`default_mode`): Auto, Ask or Plan, never LOCKED.
+    pub(crate) default_mode: ApprovalMode,
+}
+
+impl Default for Config {
+    /// No file, or nothing in it: sessions start in Auto (D-163).
+    fn default() -> Self {
+        Self { mcp: Vec::new(), knowledge: Vec::new(), default_mode: ApprovalMode::Auto }
+    }
 }
 
 impl Config {
@@ -98,15 +113,21 @@ pub(crate) fn read(path: Option<&Path>) -> (Config, Vec<String>) {
     match std::fs::read_to_string(path) {
         Ok(text) => parse(&text),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Config::default(), Vec::new()),
-        Err(err) => (Config::default(), vec![format!("{} can't be read: {err}", path.display())]),
+        Err(err) => (unusable(), vec![format!("{} can't be read: {err}", path.display())]),
     }
+}
+
+/// What a file that can't be used gives: nothing from it, and sessions start in Ask, since it
+/// may have said so (D-165).
+fn unusable() -> Config {
+    Config { default_mode: ApprovalMode::Ask, ..Config::default() }
 }
 
 /// Understands the file's text.
 fn parse(text: &str) -> (Config, Vec<String>) {
     let raw: Raw = match toml::from_str(text) {
         Ok(raw) => raw,
-        Err(err) => return (Config::default(), vec![format!("the config file isn't understood: {err}")]),
+        Err(err) => return (unusable(), vec![format!("the config file isn't understood: {err}")]),
     };
     let mut config = Config::default();
     let mut problems = Vec::new();
@@ -114,6 +135,20 @@ fn parse(text: &str) -> (Config, Vec<String>) {
         match server.into_server(&name) {
             Ok(server) => config.mcp.push(server),
             Err(why) => problems.push(format!("MCP server `{name}`: {why}")),
+        }
+    }
+    match raw.default_mode.as_deref().map(str::trim) {
+        None | Some("auto") => {}
+        Some("ask") => config.default_mode = ApprovalMode::Ask,
+        Some("plan") => config.default_mode = ApprovalMode::Plan,
+        // A value it can't use starts sessions in Ask, the mode that asks first, and says so
+        // (D-165); LOCKED is entered by hand only (`m`).
+        Some(other) => {
+            config.default_mode = ApprovalMode::Ask;
+            problems.push(format!(
+                "`default_mode = \"{other}\"` isn't `auto`, `ask` or `plan` (LOCKED is chosen with m, never at \
+                 start): sessions start in Ask"
+            ));
         }
     }
     for (name, source) in raw.knowledge {
@@ -127,6 +162,7 @@ fn parse(text: &str) -> (Config, Vec<String>) {
 
 #[derive(Deserialize, Default)]
 struct Raw {
+    default_mode: Option<String>,
     #[serde(default)]
     mcp: BTreeMap<String, RawServer>,
     #[serde(default)]
@@ -317,5 +353,30 @@ mod tests {
         assert_eq!(read(None), (Config::default(), Vec::new()));
         let missing = std::env::temp_dir().join("nixxa-no-config-file.toml");
         assert_eq!(read(Some(&missing)), (Config::default(), Vec::new()));
+    }
+
+    #[test]
+    fn sessions_start_in_auto_unless_default_mode_says_otherwise() {
+        assert_eq!(parse("").0.default_mode, ApprovalMode::Auto);
+        assert_eq!(Config::default().default_mode, ApprovalMode::Auto);
+        for (value, mode) in [("auto", ApprovalMode::Auto), ("ask", ApprovalMode::Ask), ("plan", ApprovalMode::Plan)] {
+            let (config, problems) = parse(&format!("default_mode = \"{value}\""));
+            assert_eq!((config.default_mode, problems.len()), (mode, 0), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_start_mode_that_cant_be_used_starts_in_ask_and_says_so() {
+        for value in ["locked", "yolo"] {
+            let (config, problems) = parse(&format!("default_mode = \"{value}\""));
+            assert_eq!(config.default_mode, ApprovalMode::Ask, "{value}");
+            assert!(problems[0].contains("sessions start in Ask"), "{problems:?}");
+        }
+        let (config, problems) = parse("default_mode = ");
+        assert_eq!(
+            (config.default_mode, problems.len()),
+            (ApprovalMode::Ask, 1),
+            "an unreadable file may have said ask"
+        );
     }
 }

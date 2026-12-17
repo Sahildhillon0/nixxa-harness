@@ -14,6 +14,16 @@ Linux, macOS and Windows. See
 
 ## Current stage
 
+**Stage 16 in progress: PR A done (D-163 to D-165).**
+- One column like Claude Code: the transcript with each action as a one-line entry, `ctrl+o`
+  shows or folds its output (the chosen entry, else the latest), the input, and one status line
+  (isolation, mode, account and model, sources, budget, badge). The Activity and Detail panes are
+  gone; `ctrl+t` is a full-screen terminal.
+- Sessions start in Auto in every place, This directory included; `default_mode` in
+  `config.toml` (`auto`, `ask`, `plan`) changes it, and the controller is told the same mode
+  first. Secret-file reads and `ask_commands` still ask in Auto.
+- Still planned in Stage 16: macOS and Windows sandbox backends, agent memory (#17).
+
 **Stage 16 PR D, the Windows sandbox: built, unverified on real hardware** (D-172 to D-174).
 `WindowsSandbox`: an AppContainer with no capabilities and a Job Object per command; files through
 `HostSandbox` after `winplan.rs`'s path checks; jobs and checkpoints carried; no terminal (#22
