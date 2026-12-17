@@ -19,8 +19,8 @@ Replace one, and the rest never notice.
 > sandbox**, **this directory** (your real files, no isolation), or **this directory inside the
 > sandbox**, either your real files or a copy. The sandbox is bubblewrap + Landlock + seccomp:
 > commands can't reach anything outside the workspace, and only the sandbox's own localhost
-> works. Every action asks first; `shift-tab` switches to **Auto**, where the agent works without
-> asking. `--fake` runs the scripted Stage 2 agent offline.
+> works. In Ask every action asks first; `shift-tab` switches to **Auto**, where the agent works
+> without asking (since Stage 16, sessions start in Auto). `--fake` runs the scripted Stage 2 agent offline.
 >
 > **Stage 5 — Real memory: done.** Sessions are saved as you go, in SQLite. `nixxa --continue`
 > picks up the latest session for this directory; `ctrl-s` lists every session and searches
@@ -62,6 +62,13 @@ Replace one, and the rest never notice.
 > its own git worktree on its own branch, and `ctrl-r` reviews, merges or removes them. A session
 > can also outlive the TUI: `nixxa --serve` runs the engine as a background service,
 > `nixxa --attach` joins it (starting it if needed), `ctrl-q` detaches, and `nixxa --stop` ends it.
+>
+> **Stage 16 — Every OS, agent memory and a new UI: in progress (PR A done).** The screen is one
+> column like Claude Code's: the transcript with each action as a one-line entry (`ctrl+o` shows
+> its output under it), the message box, and one status line with the isolation, the mode, the
+> account and model, the sources and the budget. `ctrl+t` opens a full-screen terminal. Sessions
+> start in **Auto** everywhere; `default_mode = "ask"` in `config.toml` puts Ask back. Reading a
+> secrets file still asks. The macOS and Windows sandboxes and agent memory are still to come.
 >
 > **Stage 15 — Editor and CI: done.** `nixxa acp` runs Nixxa as an Agent Client Protocol agent
 > over stdio, so an ACP editor drives a session: approvals arrive as the editor's permission
@@ -212,7 +219,7 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 13 | Parallel & background agents | Tabs, **git worktrees** each in its own sandbox with a merge review, **background sessions** in a detachable service | done |
 | 14 | Policy, replay & audit | LOCKED mode, per-source rules, budgets, **session replay**, **audit export** | **done** |
 | 15 | Editor & CI | **Agent Client Protocol** for editors, **GitHub Action / CI mode** | **done** |
-| 16 | Every OS, agent memory and a new UI | Sandbox backends for macOS and Windows; the agent's own notes as layered git repositories (user and project); a single-column UI like Claude Code's, with Auto as the default mode | planned |
+| 16 | Every OS, agent memory and a new UI | Sandbox backends for macOS and Windows; the agent's own notes as layered git repositories (user and project); a single-column UI like Claude Code's, with Auto as the default mode | in progress (PR A: the UI and Auto, done) |
 | 17 | Hardening & release | Config UX, packaging, `v0.1.0` | planned |
 | 18 | Team *(later)* | Shared policy and budgets, org-wide audit logs, session sharing | later |
 
@@ -302,8 +309,8 @@ was blocked, but can't change it. In **This directory** the network isn't restri
 
 Press `ctrl+t` for a shell where the agent works: inside the sandbox (with the same files,
 limits and network policy as the agent's commands), or your own shell in **This directory**. It
-replaces the detail pane; `ctrl+t` again (from outside it) brings the details back, and the
-shell keeps running.
+fills the screen; `ctrl+]` then `ctrl+t` brings the transcript back, and the shell keeps
+running.
 
 - While you type in it, every key goes to the shell (`ctrl+c` too). `ctrl+]` leaves it.
 - Then: `i` to type again, arrows or pgup/pgdn to scroll back, `s` to share lines with the agent:

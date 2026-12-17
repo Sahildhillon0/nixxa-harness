@@ -818,7 +818,7 @@ their stage.
 | # | Capability | Lives in | Stage |
 |---|---|---|---|
 | 1 | Network allowlist per session, via a logging host-side proxy; network settings in the harness | sandbox, harness | 6 |
-| 16 | `ctrl+t` terminal in the harness, in place of the details pane | sandbox, harness | 6 |
+| 16 | `ctrl+t` terminal in the harness, full screen since Stage 16 | sandbox, harness | 6 |
 | 9 | Background tasks with notifications (in-session jobs) | sandbox, controller, harness | 6 |
 | 15 | Patch/edit action and undo (checkpoints) | contracts, sandbox, controller, harness | 7 |
 | 3 | Secret redaction before anything reaches the provider | controller, accounts | 7 |
@@ -856,15 +856,15 @@ their stage.
     host.
   - Every request (host, port, method/URL for plain HTTP, bytes, allowed or blocked, time) is
     logged. It's attached to the action's observation (`Observation.network`), shown in the
-    activity pane, and stored for the audit (#4).
+    network panel (`ctrl+n`), and stored for the audit (#4).
 - **A project can ask for domains** in `AGENTS.md` (#5). The harness shows the request; only the
   user can grant it.
 - **Exit test:** a fresh Rust project with a dependency builds and runs `cargo test` inside the
   sandbox with only crates.io allowed; a request to any other host is blocked and logged.
 
 ### #16 Terminal on `ctrl+t` (sandbox + harness)
-- **Opening it:** `ctrl+t` replaces the details pane with an interactive terminal (a PTY
-  rendered with a VT100 emulator widget); pressing it again goes back. The shell runs **in the
+- **Opening it:** `ctrl+t` shows an interactive terminal full screen (a PTY rendered with a
+  VT100 emulator widget; until Stage 16 it replaced the details pane); pressing it again goes back. The shell runs **in the
   same place as the agent**:
   - for sandboxed places, inside the same sandbox (the daemon opens a PTY job);
   - in This directory, the user's own shell in that directory.
@@ -927,8 +927,7 @@ their stage.
   context and the record; cuts to fit the sandbox's caps keep whole lines and never split a
   token (`sandbox/src/cut.rs`); reasoning that repeats a secret isn't stored; `SecretFingerprints` from `accounts`; `Asking::Always` for the files in
   `controller/src/sensitive.rs`; in the harness, the message's secrets shown before sending with
-  `alt+1`…`alt+9` to send one as it is, a warning per redaction in the conversation and the
-  activity pane, and logs holding only the kind and where from.
+  `alt+1`…`alt+9` to send one as it is, a warning per redaction in the transcript, and logs holding only the kind and where from.
 
 ### #5 Project policy file: `AGENTS.md` (harness + controller + sandbox)
 - **Where it's read:** the harness reads `AGENTS.md` at the workspace root (the cross-tool
@@ -1125,15 +1124,16 @@ their stage.
   section 3 updated in the same commit.
 - **Open points** are in DESIGN.md section 6 (how git is driven, how a project is identified).
 
-### #18 Single-column UI and Auto by default (harness) *(planned, Stage 16)*
+### #18 Single-column UI and Auto by default (harness) *(done, Stage 16 PR A)*
 - **What:** the TUI drops the Activity and Detail panes for one column in the style of Claude
   Code: the transcript, each action a one-line entry whose full output expands inline, an input
   box, and one status line. The terminal (`ctrl+t`) becomes a full-screen toggle. A session starts
-  in Auto, in every place, with the starting mode a `config.toml` setting. See DESIGN.md (Layout,
-  Approval modes) and D-163.
-- **Where it lives:** the harness only (`ui.rs`, `app.rs`, `tui.rs`, `settings.rs`). The controller,
+  in Auto, in every place, with the starting mode a `config.toml` setting (`default_mode`). See
+  DESIGN.md (Layout, Approval modes) and D-163 to D-165.
+- **Where it lives:** the harness only (`ui.rs`, `app.rs`, `tui.rs`, `config.rs`). The controller,
   the contracts and the events are unchanged: the entries are drawn from the `Event`s the
-  controller already sends, and the approval modes keep their meaning. No change to the dependency
+  controller already sends, and the approval modes keep their meaning. The harness sends the
+  starting mode as the controller's first `Command::Mode`, so the two agree from the first turn. No change to the dependency
   rule.
 - **Unchanged on purpose:** mandatory prompts (D-076), LOCKED, plan approval, budgets, `never_send`
   and `deny_tools`, the sandbox, the audit.
@@ -1439,7 +1439,8 @@ Every stage ends with something that runs and a checklist that must be true befo
   cross-checked with clippy for both targets, UNVERIFIED on real hardware.
 - Agent memory (#17): layered git notes, user and project, as the `knowledge` adapter in section 5.
   Planned only; nothing of it is built yet.
-- The single-column UI and Auto as the default mode (#18). Planned only; nothing of it is built.
+- The single-column UI and Auto as the default mode (#18). **Done in PR A.** The other OS
+  backends and agent memory are still planned.
 - **Exit:** the Stage 4 and 6 tests pass on all three OSs (or sandbox actions are clearly
   disabled where no backend is available); the agent keeps a note in a layer in one session,
   finds it in the next, the commit shows in `git log` of that layer, a secret in the text is

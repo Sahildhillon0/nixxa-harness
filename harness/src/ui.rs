@@ -23,8 +23,6 @@ use crate::undo::{self, Diff as UndoDiff};
 use nixxa_controller::scrub::Found;
 use nixxa_sandbox::network::PRESETS;
 
-/// Below this width the panes collapse to one column (Activity behind `tab`).
-const WIDE: u16 = 100;
 /// Width of the speaker label column in the conversation.
 const LABEL: usize = 6;
 /// The column the suggestion popup keeps for a command or file name.
@@ -77,58 +75,36 @@ pub(crate) fn draw_with_tabs(frame: &mut Frame, app: &mut App, titles: &[String]
     } else {
         frame.area()
     };
-    let [status, body, input, hints] = Layout::vertical([
-        Constraint::Length(1),
+    // One column (D-163): the transcript, the input, the keys only when something needs them,
+    // and one status line.
+    let hints = hint_line(app, theme, area.width);
+    let [body, input, hint_row, status] = Layout::vertical([
         Constraint::Min(3),
         Constraint::Length(input_lines + 2),
+        Constraint::Length(u16::from(hints.is_some())),
         Constraint::Length(1),
     ])
     .areas(area);
 
-    frame.render_widget(Paragraph::new(status_line(app, theme)), status);
-
-    let wide = body.width >= WIDE;
-    let terminal_focused = app.focus == Focus::Terminal && app.terminal.shown;
-    let (left, side) = if wide {
-        let [left, right] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(body);
-        draw_conversation(frame, app, theme, left);
-        (left, right)
-    } else if app.focus == Focus::Activity || terminal_focused {
-        (Rect::default(), body)
-    } else {
-        draw_conversation(frame, app, theme, body);
-        (body, Rect::default())
-    };
-    if side.area() > 0 {
-        if !wide && terminal_focused {
-            // One column: the terminal gets all of it.
-            draw_terminal(frame, app, theme, side);
-        } else if app.terminal.shown {
-            // The terminal replaces the details pane, with more room than it had.
-            let [list, lower] = Layout::vertical([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(side);
-            draw_activity(frame, app, theme, list);
-            draw_terminal(frame, app, theme, lower);
-        } else {
-            let [list, detail] = Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(side);
-            draw_activity(frame, app, theme, list);
-            draw_detail(frame, app, theme, detail);
+    if app.terminal.shown {
+        // The terminal fills the screen above the keys and the status line until ctrl+t hides
+        // it; an approval prompt waits in the key line, never over the shell while keys go to it
+        // (D-164). Once the user leaves the shell (ctrl+]), `y` answers the prompt, so it is
+        // drawn: nothing is approved that isn't on screen.
+        draw_terminal(frame, app, theme, body.union(input));
+        if !app.typing_in_terminal() {
+            draw_approval(frame, app, theme, body);
         }
+    } else {
+        draw_transcript(frame, app, theme, body);
+        draw_input(frame, app, theme, input);
+        draw_hints(frame, app, theme, body);
+        draw_approval(frame, app, theme, body);
     }
-
-    draw_input(frame, app, theme, input);
-    draw_hints(frame, app, theme, body);
-    frame.render_widget(Paragraph::new(hint_line(app, theme, hints.width)), hints);
-    // An approval prompt never covers the terminal the user is in: over the conversation when
-    // there is one beside it, else only in the hint bar.
-    let prompt_over = match (terminal_focused, wide) {
-        (true, true) => left,
-        (true, false) => Rect::default(),
-        (false, _) if side.area() > 0 => side,
-        (false, _) => body,
-    };
-    if prompt_over.area() > 0 {
-        draw_approval(frame, app, theme, prompt_over);
+    if let Some(hints) = hints {
+        frame.render_widget(Paragraph::new(hints), hint_row);
     }
+    frame.render_widget(Paragraph::new(status_line(app, theme)), status);
     draw_plan(frame, app, theme, body);
     // The place question comes before setup: nothing of the screen underneath shows.
     if app.place.is_none() {
@@ -169,19 +145,23 @@ fn status_line(app: &App, theme: Theme) -> Line<'static> {
         spans.push(Span::raw(" ─ "));
         spans.push(Span::styled(text, style));
     };
-    if let Some(session) = &app.session {
-        part(&mut spans, safe::line(session.as_str()), Style::new());
-    }
-    if let Some(account) = &app.account {
-        let model = app.brain.as_ref().map(|b| format!(" · {}", b.model)).unwrap_or_default();
-        part(&mut spans, safe::line(&format!("{account}{model}")), Style::new());
-    }
     match &app.sandbox {
         Some(caps) if caps.isolated => {
             part(&mut spans, format!("{} ● isolated", safe::line(&caps.backend)), theme.ok())
         }
         Some(caps) => part(&mut spans, format!("{} ○ NOT ISOLATED", safe::line(&caps.backend)), theme.bad()),
         None => {}
+    }
+    let (mode, style) = match app.mode {
+        ApprovalMode::Auto => ("mode: AUTO", theme.bad().add_modifier(Modifier::BOLD)),
+        ApprovalMode::Plan => ("mode: plan", Style::new()),
+        ApprovalMode::Locked => ("mode: LOCKED", Style::new()),
+        ApprovalMode::Ask => ("mode: ask", Style::new()),
+    };
+    part(&mut spans, mode.to_string(), style);
+    if let Some(account) = &app.account {
+        let model = app.brain.as_ref().map(|b| format!(" · {}", b.model)).unwrap_or_default();
+        part(&mut spans, safe::line(&format!("{account}{model}")), Style::new());
     }
     if let Some(caps) = &app.sandbox {
         let style = match &caps.network {
@@ -267,82 +247,99 @@ fn dollars(micro_usd: u64) -> String {
     format!("${}.{:02}", micro_usd / 1_000_000, micro_usd / 10_000 % 100)
 }
 
-fn draw_conversation(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
-    let block = pane("Conversation", app.focus == Focus::Conversation, theme);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let width = usize::from(inner.width).saturating_sub(LABEL).max(1);
-
+/// The transcript (D-164): the conversation, each action as one line where it happened with
+/// its output under it while expanded (`ctrl+o`), and job ends, wake-ups, plans and checks as
+/// lines of their own. Everything drawn is safe.
+fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
+    let width = usize::from(area.width).max(1);
+    let text_width = width.saturating_sub(LABEL).max(1);
+    let chosen = app.selected();
+    let marked = app.selected_explicitly();
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let streaming = app.streaming.as_ref().map(|text| (Speaker::Agent, format!("{text}▌")));
-    let entries = app
-        .conversation
-        .iter()
-        .map(|e| (e.speaker, e.text.clone(), false))
-        .chain(streaming.map(|(s, t)| (s, t, false)));
-    let queued = app.queued.iter().map(|text| (Speaker::User, format!("{text} (queued)"), true));
-    for (speaker, text, waiting) in entries.chain(queued) {
-        let (label, style) = match speaker {
-            Speaker::User if waiting => ("you", theme.dim()),
-            Speaker::User => ("you", Style::new()),
-            Speaker::Agent => ("nixxa", theme.accent()),
-            Speaker::System => ("note", theme.dim()),
-            Speaker::Error => ("error", theme.bad()),
-        };
-        for (i, row) in wrap(&safe::lines(&text).join("\n"), width).into_iter().enumerate() {
-            let label = if i == 0 { label } else { "" };
-            lines.push(Line::from(vec![
-                Span::styled(format!("{label:<LABEL$}"), style.add_modifier(Modifier::BOLD)),
-                Span::styled(row, if speaker == Speaker::User && !waiting { Style::new() } else { style }),
-            ]));
+    let mut chosen_row = None;
+    let (mut actions, mut happenings) = (0, 0);
+    for message in 0..=app.conversation.len() {
+        // What happened before this entry, in order.
+        loop {
+            if let Some((at, happening)) = app.happenings.get(happenings) {
+                if at.message <= message && at.action <= actions {
+                    lines.push(happening_line(happening, theme, width));
+                    happenings += 1;
+                    continue;
+                }
+            }
+            let Some(activity) = app.activity.get(actions).filter(|activity| activity.at <= message) else { break };
+            let line = activity_line(activity, theme, width);
+            if chosen == Some(actions) {
+                chosen_row = Some(lines.len());
+            }
+            lines.push(if marked && chosen == Some(actions) {
+                line.patch_style(Style::new().add_modifier(Modifier::REVERSED))
+            } else {
+                line
+            });
+            if app.expanded.contains(&actions) {
+                lines.extend(output_of(activity, theme, text_width));
+            }
+            actions += 1;
         }
-        lines.push(Line::default());
+        if let Some(entry) = app.conversation.get(message) {
+            message_lines(&mut lines, entry.speaker, &entry.text, false, theme, text_width);
+        }
+    }
+    if let Some(text) = &app.streaming {
+        message_lines(&mut lines, Speaker::Agent, &format!("{text}▌"), false, theme, text_width);
+    }
+    for text in &app.queued {
+        message_lines(&mut lines, Speaker::User, &format!("{text} (queued)"), true, theme, text_width);
     }
 
-    let height = usize::from(inner.height);
+    let height = usize::from(area.height);
     let max_back = lines.len().saturating_sub(height);
+    // A newly chosen or expanded action's line is scrolled into view, once.
+    if let (true, Some(row)) = (std::mem::take(&mut app.reveal), chosen_row) {
+        let top = max_back - app.scroll_back.min(max_back);
+        if row < top || row >= top + height {
+            app.scroll_back = max_back - row.min(max_back);
+        }
+    }
     app.scroll_back = app.scroll_back.min(max_back);
     let top = max_back - app.scroll_back;
     let visible: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
-    frame.render_widget(Paragraph::new(visible), inner);
+    frame.render_widget(Paragraph::new(visible), area);
 }
 
-fn draw_activity(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
-    let block = pane("Activity", app.focus == Focus::Activity, theme);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let height = usize::from(inner.height);
-    let width = usize::from(inner.width);
-    let selected = app.selected();
-    // Actions, with job ends and wake-ups where they happened; the selection is an action's.
-    let mut rows: Vec<(Line<'static>, bool)> = Vec::new();
-    let mut happenings = app.happenings.iter().peekable();
-    for (i, activity) in app.activity.iter().enumerate() {
-        while let Some((_, happening)) = happenings.next_if(|(at, _)| *at <= i) {
-            rows.push((happening_line(happening, theme, width), false));
-        }
-        rows.push((activity_line(activity, theme, width), Some(i) == selected));
+/// A conversation entry's lines, its speaker in the label column, set apart by blank lines.
+fn message_lines(
+    lines: &mut Vec<Line<'static>>,
+    speaker: Speaker,
+    text: &str,
+    waiting: bool,
+    theme: Theme,
+    width: usize,
+) {
+    if lines.last().is_some_and(|line| line.width() > 0) {
+        lines.push(Line::default());
     }
-    rows.extend(happenings.map(|(_, happening)| (happening_line(happening, theme, width), false)));
-    let chosen = rows.iter().position(|(_, chosen)| *chosen);
-    let first = match (chosen, app.selected_explicitly()) {
-        (Some(row), true) => (row + 1).saturating_sub(height),
-        _ => rows.len().saturating_sub(height),
+    let (label, style) = match speaker {
+        Speaker::User if waiting => ("you", theme.dim()),
+        Speaker::User => ("you", Style::new()),
+        Speaker::Agent => ("nixxa", theme.accent()),
+        Speaker::System => ("note", theme.dim()),
+        Speaker::Error => ("error", theme.bad()),
     };
-    let lines: Vec<Line> = rows
-        .into_iter()
-        .skip(first)
-        .take(height)
-        .map(
-            |(line, chosen)| {
-                if chosen { line.patch_style(Style::new().add_modifier(Modifier::REVERSED)) } else { line }
-            },
-        )
-        .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
+    for (i, row) in wrap(&safe::lines(text).join("\n"), width).into_iter().enumerate() {
+        let label = if i == 0 { label } else { "" };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{label:<LABEL$}"), style.add_modifier(Modifier::BOLD)),
+            Span::styled(row, if speaker == Speaker::User && !waiting { Style::new() } else { style }),
+        ]));
+    }
+    lines.push(Line::default());
 }
 
-/// A job end or a wake-up, as an activity line. Safe to draw.
+/// A job end, a wake-up, a missing checkpoint, a plan or the checks, as a transcript line.
+/// Safe to draw.
 fn happening_line(happening: &Happening, theme: Theme, width: usize) -> Line<'static> {
     let (icon, style, kind, target, how) = match happening {
         Happening::JobEnded { job, command, exit_code, status } => {
@@ -354,55 +351,37 @@ fn happening_line(happening: &Happening, theme: Theme, width: usize) -> Line<'st
                 None if status.contains("stopped") => "stopped".to_string(),
                 None => "killed".to_string(),
             };
-            (icon, style, "job", format!("{job} ended: {command}"), how)
+            (icon, style, "Job", format!("{job} ended: {command}"), how)
         }
         Happening::WakeUp { jobs } => {
             let jobs: Vec<&str> = jobs.iter().map(|job| job.as_str()).collect();
-            ("↻", theme.accent(), "wake", format!("{} ended: the agent carries on", jobs.join(", ")), String::new())
+            ("↻", theme.accent(), "Woke", format!("{} ended: the agent carries on", jobs.join(", ")), String::new())
         }
         Happening::NotUndoable { label, reason } => {
-            ("✗", theme.bad(), "undo", format!("no checkpoint {label}: {reason}"), "can't undo".to_string())
-        }
-        Happening::Restored { label, paths } => {
-            ("↶", theme.accent(), "undo", format!("back as it was {label}"), format!("{paths} paths"))
-        }
-        Happening::Redacted { kind, from, placeholder, sent: false } => {
-            ("⚠", theme.pending(), "secret", format!("a {kind} in {from} → {placeholder}"), "redacted".to_string())
-        }
-        Happening::Redacted { kind, from, sent: true, .. } => {
-            ("⚠", theme.bad(), "secret", format!("a {kind} in {from}"), "sent as is".to_string())
+            ("✗", theme.bad(), "Undo", format!("no checkpoint {label}: {reason}"), "can't undo".to_string())
         }
         Happening::Plan { summary, steps } => {
-            ("▸", theme.accent(), "plan", format!("proposed: {summary}"), format!("{steps} steps"))
+            ("▸", theme.accent(), "Plan", format!("proposed: {summary}"), format!("{steps} steps"))
         }
         Happening::PlanEnded { what, how, ok } => {
             let style = if *ok { theme.ok() } else { theme.pending() };
-            ("▪", style, "plan", what.clone(), how.clone())
+            ("▪", style, "Plan", what.clone(), how.clone())
         }
         Happening::Checks { text, ok } => {
             let (icon, style) = if *ok { ("✓", theme.ok()) } else { ("✗", theme.bad()) };
-            (icon, style, "checks", text.clone(), String::new())
+            (icon, style, "Checks", text.clone(), String::new())
         }
     };
-    let target = safe::line(&target);
-    let room = width.saturating_sub(2 + 7 + 1 + how.chars().count());
-    Line::from(vec![
-        Span::styled(format!("{icon} "), style),
-        Span::raw(format!("{kind:<6} ")),
-        Span::raw(format!("{:<room$} ", truncate(&target, room))),
-        Span::styled(how, style),
-    ])
+    entry_line((icon, style), kind, &safe::line(&target), &how, width)
 }
 
+/// One action as a transcript line: its state, what it did, its target and how long it took.
 fn activity_line(activity: &Activity, theme: Theme, width: usize) -> Line<'static> {
-    let (icon, style) = state_icon(activity.state, theme);
     let timing = match activity.state {
         ActivityState::Proposed => "proposed".to_string(),
         ActivityState::Asking => "needs you".to_string(),
         ActivityState::Running => "running…".to_string(),
-        ActivityState::Done => {
-            activity.observation.as_ref().map_or_else(String::new, |o| format!("{} ms", o.duration_ms))
-        }
+        ActivityState::Done => activity.observation.as_ref().map_or_else(String::new, |o| duration(o.duration_ms)),
         ActivityState::Denied => "denied".to_string(),
         ActivityState::Failed => "failed".to_string(),
     };
@@ -419,19 +398,49 @@ fn activity_line(activity: &Activity, theme: Theme, width: usize) -> Line<'stati
     // The project's checks and an approved plan's steps say so.
     let id = activity.request.id.as_str();
     let kind = if id.starts_with("check-") {
-        "check".to_string()
+        "Check".to_string()
     } else if id.starts_with("plan") && id.contains('-') {
-        format!("·{kind}")
+        format!("·{}", verb(&kind))
     } else {
-        kind
+        verb(&kind)
     };
-    let room = width.saturating_sub(2 + 7 + 1 + timing.chars().count());
+    entry_line(state_icon(activity.state, theme), &kind, &target, &timing, width)
+}
+
+/// `✓ Ran cargo test  1.2 s`: the icon, the kind in bold, the target cut to fit, then how it
+/// went.
+fn entry_line(
+    (icon, style): (&'static str, Style),
+    kind: &str,
+    target: &str,
+    how: &str,
+    width: usize,
+) -> Line<'static> {
+    let room = width.saturating_sub(2 + kind.chars().count() + 1 + 2 + how.chars().count());
     Line::from(vec![
         Span::styled(format!("{icon} "), style),
-        Span::raw(format!("{kind:<6} ")),
-        Span::raw(format!("{:<room$} ", truncate(&target, room))),
-        Span::styled(timing, style),
+        Span::styled(format!("{kind} "), Style::new().add_modifier(Modifier::BOLD)),
+        Span::raw(truncate(target, room)),
+        Span::styled(format!("  {how}"), style),
     ])
+}
+
+/// An action's kind as the word on its line: `Ran`, `Read`, `Edited`…; the others as they are.
+fn verb(kind: &str) -> String {
+    match kind {
+        "exec" => "Ran",
+        "read" => "Read",
+        "write" => "Wrote",
+        "edit" => "Edited",
+        "list" => "Listed",
+        other => other,
+    }
+    .to_string()
+}
+
+/// How long something took: `14 ms` under a second, else `1.2 s`.
+fn duration(ms: u64) -> String {
+    if ms < 1_000 { format!("{ms} ms") } else { format!("{:.1} s", ms as f64 / 1_000.0) }
 }
 
 fn state_icon(state: ActivityState, theme: Theme) -> (&'static str, Style) {
@@ -505,16 +514,10 @@ pub(crate) fn describe(request: &ActionRequest) -> (String, String) {
     (safe::line(&kind), safe::line(&target))
 }
 
-fn draw_detail(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
-    let activity = app.selected().and_then(|i| app.activity.get(i));
-    let title =
-        activity.map_or_else(|| "Detail".to_string(), |a| format!("Detail: {}", truncate(&describe(&a.request).1, 40)));
-    let block = pane(&title, false, theme);
-    let Some(activity) = activity else {
-        frame.render_widget(Paragraph::new(Line::styled("no actions yet", theme.dim())).block(block), area);
-        return;
-    };
-    let mut lines: Vec<Line> = Vec::new();
+/// An action's output, under its line while expanded (`ctrl+o`): why it ran, then what came of
+/// it, indented and wrapped to `width`. Safe to draw.
+fn output_of(activity: &Activity, theme: Theme, width: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(reason) = &activity.request.reason {
         lines.push(Line::from(vec![
             Span::styled("why  ", theme.dim()),
@@ -593,10 +596,17 @@ fn draw_detail(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
     if activity.observation.as_ref().is_some_and(|o| o.truncated) {
         lines.push(Line::styled("(output truncated)", theme.dim()));
     }
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+    lines
+        .into_iter()
+        .flat_map(|line| {
+            let style = line.spans.first().map_or(line.style, |span| line.style.patch(span.style));
+            let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+            wrap(&text, width).into_iter().map(move |row| Line::styled(format!("{:LABEL$}{row}", ""), style))
+        })
+        .collect()
 }
 
-/// The user's terminal, in place of the details pane: the emulator's cells, sized to the pane.
+/// The user's terminal, full screen (`ctrl+t`): the emulator's cells, sized to the area.
 fn draw_terminal(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     let focused = app.focus == Focus::Terminal;
     let title = match &app.terminal.state {
@@ -665,7 +675,9 @@ fn draw_input(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
         .skip(visible)
         .map(|(i, row)| Line::raw(format!("{}{}", if i == 0 { "> " } else { "  " }, safe::line(row))))
         .collect();
-    // The rest of the chosen suggestion, after the cursor, as grey text.
+    // The rest of the chosen suggestion, after the cursor, as grey text; an empty message box
+    // shows the keys instead, the only place they wait (D-164).
+    let ghost = ghost.or_else(|| app.input.is_empty().then(|| idle_keys(app)));
     if let Some(ghost) = ghost {
         if let Some(last) = lines.last_mut() {
             last.spans.push(Span::styled(ghost, theme.dim()));
@@ -680,6 +692,14 @@ fn draw_input(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
         let y = inner.y.saturating_add(u16::try_from((rows.len() - visible).saturating_sub(1)).unwrap_or(0));
         frame.set_cursor_position((x, y));
     }
+}
+
+/// The keys, for the empty message box.
+fn idle_keys(app: &App) -> String {
+    let accounts = if app.setup_available { " · ctrl-a accounts" } else { "" };
+    format!(
+        "enter send · tab transcript · ctrl-o output · shift-tab mode · ctrl-t terminal · ctrl-s sessions{accounts} · ctrl-z undo · ctrl-p policy · ctrl-n network · ctrl-k knowledge · ctrl-r worktrees · alt-enter newline · ctrl-c interrupt"
+    )
 }
 
 /// The suggestion popup above the input: the commands or files matching the token being typed,
@@ -723,7 +743,9 @@ fn cut(text: &str, cap: usize) -> String {
     text.chars().take(cap).collect()
 }
 
-fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
+/// The keys for what is on screen, or `None` when nothing needs them: then only the status line
+/// shows under the input (D-164).
+fn hint_line(app: &mut App, theme: Theme, width: u16) -> Option<Line<'static>> {
     let setup_keys = app.setup.as_ref().map(|setup| {
         let leave = match setup.step {
             Step::Choose { .. } if setup.first_run => "ctrl-c twice quit",
@@ -826,26 +848,19 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
     } else if app.focus == Focus::Input && !app.input_secrets().is_empty() {
         "secrets in your message are replaced before it is sent · alt+1… send one as it is · enter send".to_string()
     } else if app.focus == Focus::Terminal {
-        "i type · ↑/↓ pgup/pgdn scroll · s share with the agent · ctrl-t details · tab focus · ctrl+] twice sends ctrl+]"
+        "i type · ↑/↓ pgup/pgdn scroll · s share with the agent · ctrl-t back to the transcript · ctrl+] twice sends ctrl+]"
             .to_string()
     } else if let Some(completion) = app.popup() {
         match completion.kind {
             Completing::Slash => "↑/↓ choose · tab complete · enter run · esc close".to_string(),
             Completing::Mention => "↑/↓ choose · tab or enter insert · esc close".to_string(),
         }
+    } else if app.focus == Focus::Conversation {
+        "↑/↓ choose an action · ctrl-o show/hide its output · pgup/pgdn scroll · end newest · tab back to the message"
+            .to_string()
     } else {
-        let key = if app.setup_available { " · ctrl-a accounts" } else { "" };
-        format!(
-            "enter send · tab focus · shift-tab ask/plan/auto · ctrl-t terminal · ctrl-n network · ctrl-s sessions{key} · ctrl-z undo · ctrl-p policy · ctrl-k knowledge · ctrl-r worktrees · alt-enter newline · j/k move · ctrl-c interrupt (twice: quit)"
-        )
+        return None;
     };
-    let mode = match app.mode {
-        ApprovalMode::Auto => "mode: AUTO ".to_string(),
-        ApprovalMode::Plan => "mode: plan ".to_string(),
-        ApprovalMode::Locked => "mode: LOCKED ".to_string(),
-        ApprovalMode::Ask => "mode: ask ".to_string(),
-    };
-    let auto = app.mode == ApprovalMode::Auto;
     let urgent = app.place.is_some()
         || app.setup.is_some()
         || app.sessions.is_some()
@@ -856,11 +871,7 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Line<'static> {
         || app.approval().is_some()
         || app.notice.is_some();
     let style = if urgent { theme.pending() } else { theme.dim() };
-    let room = usize::from(width).saturating_sub(mode.chars().count() + 1);
-    Line::from(vec![
-        Span::styled(format!(" {:<room$}", truncate(&keys, room.saturating_sub(1))), style),
-        if auto { Span::styled(mode, theme.bad().add_modifier(Modifier::BOLD)) } else { Span::raw(mode) },
-    ])
+    Some(Line::styled(format!(" {}", truncate(&keys, usize::from(width).saturating_sub(1))), style))
 }
 
 /// The setup screen, over the panes. A key is only ever drawn masked.
@@ -2263,7 +2274,10 @@ pub(crate) mod tests {
                 assert!(screen.contains(part), "{part} missing at width {width}:\n{screen}");
             }
             assert!(!screen.contains("How should Nixxa think?"), "setup waits underneath:\n{screen}");
-            assert!(screen.lines().last().unwrap().contains("enter select"), "{screen}");
+            assert!(
+                screen.lines().rev().nth(1).unwrap().contains("enter select"),
+                "the keys, above the status line:\n{screen}"
+            );
             assert!(screen.contains("shift-tab switches"), "the last line fits at width {width}:\n{screen}");
         }
     }
@@ -2292,15 +2306,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn status_bar_shows_session_account_sandbox_and_sources() {
+    fn one_status_line_under_the_input_shows_isolation_mode_account_sources_and_cost() {
         let mut app = started();
         let screen = screen(&mut app, 120, 20);
-        let status = screen.lines().next().unwrap();
-        for part in ["s1", "scripted:default · scripted-1", "fake ○ NOT ISOLATED", "notes ●", "vault ○", "$0.00"]
+        let status = screen.lines().last().unwrap();
+        for part in ["fake ○ NOT ISOLATED", "mode: ask", "scripted:default · scripted-1", "notes ●", "vault ○", "$0.00"]
         {
             assert!(status.contains(part), "missing {part:?} in {status:?}");
         }
-        assert!(screen.contains("mode: ask"));
+        assert!(screen.lines().rev().nth(1).unwrap().contains('└'), "the input box is right above it:\n{screen}");
+        app.sandbox.as_mut().unwrap().backend = "bubblewrap".into();
+        app.sandbox.as_mut().unwrap().isolated = true;
+        app.start_in(ApprovalMode::Auto);
+        app.notifications.unseen = 2;
+        let status = screen_of(&mut app).lines().last().unwrap().to_string();
+        for part in ["bubblewrap ● isolated", "mode: AUTO", "● 2 new"] {
+            assert!(status.contains(part), "missing {part:?} in {status:?}");
+        }
     }
 
     #[test]
@@ -2308,16 +2330,16 @@ pub(crate) mod tests {
         let line = tab_line(&["first".into(), "second".into()], 1, Theme { color: false });
         let text: String = line.spans.iter().map(|span| span.content.to_string()).collect();
         assert!(text.contains("1 first") && text.contains("2 second"), "{text}");
-        // One tab: the layout is as before (the status line is the first row). Two: the bar
-        // takes the first row and the status moves below it.
+        // One tab: no bar, the transcript starts at the top. Two: the bar takes the first row.
+        // The status line stays the last row either way.
         let mut app = App::new(false);
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal.draw(|frame| draw_with_tabs(frame, &mut app, &["only".into()], 0)).unwrap();
-        let one = row(&terminal, 0);
-        assert!(one.contains("nixxa"), "{one}");
+        assert!(!row(&terminal, 0).contains("only"), "{}", row(&terminal, 0));
+        assert!(row(&terminal, 11).contains("nixxa"), "{}", row(&terminal, 11));
         terminal.draw(|frame| draw_with_tabs(frame, &mut app, &["one".into(), "two".into()], 0)).unwrap();
         assert!(row(&terminal, 0).contains("1 one"), "{}", row(&terminal, 0));
-        assert!(row(&terminal, 1).contains("nixxa"), "{}", row(&terminal, 1));
+        assert!(row(&terminal, 11).contains("nixxa"), "{}", row(&terminal, 11));
     }
 
     fn row(terminal: &Terminal<TestBackend>, y: u16) -> String {
@@ -2341,15 +2363,15 @@ pub(crate) mod tests {
     #[test]
     fn the_status_bar_always_shows_the_network() {
         let mut app = started();
-        assert!(screen(&mut app, 140, 20).lines().next().unwrap().contains("net: off"));
+        assert!(screen(&mut app, 140, 20).lines().last().unwrap().contains("net: off"));
         let crates = nixxa_sandbox::network::PRESETS[0].rules();
         let set = |app: &mut App, network| app.sandbox.as_mut().unwrap().network = network;
         set(&mut app, NetworkAccess::Controlled(NetworkPolicy::Allow(crates)));
-        assert!(screen(&mut app, 140, 20).lines().next().unwrap().contains("net: 3 domains"));
+        assert!(screen(&mut app, 140, 20).lines().last().unwrap().contains("net: 3 domains"));
         set(&mut app, NetworkAccess::Controlled(NetworkPolicy::Open));
-        assert!(screen(&mut app, 140, 20).lines().next().unwrap().contains("net: OPEN"));
+        assert!(screen(&mut app, 140, 20).lines().last().unwrap().contains("net: OPEN"));
         set(&mut app, NetworkAccess::Unrestricted);
-        assert!(screen(&mut app, 140, 20).lines().next().unwrap().contains("net: not restricted"));
+        assert!(screen(&mut app, 140, 20).lines().last().unwrap().contains("net: not restricted"));
     }
 
     #[test]
@@ -2396,27 +2418,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_terminal_replaces_the_details_and_is_resized_with_every_layout() {
+    fn ctrl_t_toggles_a_full_screen_terminal_sized_to_it() {
         let mut app = started();
+        app.note("before the terminal");
         app.handle_key(ctrl('t'));
         app.terminal_opened(Ok(()));
         app.terminal_output(b"sandbox:/workspace$ ");
-        let wide = screen(&mut app, 150, 40);
-        assert!(wide.contains("Terminal: typing") && wide.contains("sandbox:/workspace$"), "{wide}");
-        assert!(!wide.contains("Detail") && wide.contains("terminal ●"), "{wide}");
-        // The right column (45%), the lower 70% of it, inside the borders.
-        assert_eq!(app.terminal.take_resize(), Some(TerminalSize { cols: 65, rows: 22 }));
-        screen(&mut app, 150, 40);
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("Terminal: typing") && shown.contains("sandbox:/workspace$"), "{shown}");
+        assert!(
+            !shown.contains("before the terminal") && !shown.contains("Message"),
+            "it covers the transcript and input:\n{shown}"
+        );
+        assert!(shown.lines().last().unwrap().contains("terminal ●"), "the status line stays:\n{shown}");
+        // All but the key line and the status line, inside the borders.
+        assert_eq!(app.terminal.take_resize(), Some(TerminalSize { cols: 98, rows: 26 }));
+        screen(&mut app, 100, 30);
         assert_eq!(app.terminal.take_resize(), None, "unchanged");
-        // One column: the terminal takes the whole body while it has focus.
-        let narrow = screen(&mut app, 90, 30);
-        assert!(narrow.contains("Terminal") && !narrow.contains("Conversation"), "{narrow}");
-        assert_eq!(app.terminal.take_resize(), Some(TerminalSize { cols: 88, rows: 23 }));
-        // Without focus it isn't drawn there, and keeps its size.
+        // ctrl+] leaves the shell, ctrl+t hides it: the transcript is back, the shell runs on.
         app.handle_key(ctrl(']'));
-        app.handle_key(key(KeyCode::Tab));
-        screen(&mut app, 90, 30);
-        assert_eq!(app.terminal.take_resize(), None);
+        app.handle_key(ctrl('t'));
+        let back = screen(&mut app, 100, 30);
+        assert!(back.contains("before the terminal") && !back.contains("Terminal:"), "{back}");
+        assert_eq!(app.terminal.take_resize(), None, "hidden, not resized");
+        assert_eq!(app.terminal.state, crate::terminal::State::Open);
+        app.handle_key(ctrl('t'));
+        assert!(app.typing_in_terminal(), "back in, typing");
+        assert!(screen(&mut app, 60, 24).contains("Terminal: typing"));
     }
 
     #[test]
@@ -2455,12 +2483,15 @@ pub(crate) mod tests {
             "exec asks first",
         );
         app.ask(prompt);
-        let wide = screen(&mut app, 150, 40);
-        assert!(wide.contains("Approve action?") && wide.contains("prompt$"), "{wide}");
-        assert!(wide.contains("an action waits for you"), "{wide}");
-        let narrow = screen(&mut app, 90, 30);
-        assert!(!narrow.contains("Approve action?") && narrow.contains("prompt$"), "{narrow}");
-        assert!(narrow.contains("an action waits for you"), "{narrow}");
+        for (width, height) in [(150, 40), (60, 24)] {
+            let shown = screen(&mut app, width, height);
+            assert!(!shown.contains("Approve action?") && shown.contains("prompt$"), "{shown}");
+            assert!(shown.contains("an action waits for you"), "{shown}");
+        }
+        // Out of the terminal, the prompt is drawn over the transcript.
+        app.handle_key(ctrl(']'));
+        app.handle_key(ctrl('t'));
+        assert!(screen(&mut app, 100, 30).contains("Approve action?"));
     }
 
     #[test]
@@ -2475,57 +2506,103 @@ pub(crate) mod tests {
         });
         app.apply(Event::WakeUp { turn: TurnId::new("turn-1"), jobs: vec![nixxa_contracts::JobId::new("j1")] });
         let shown = screen(&mut app, 150, 30);
-        assert!(shown.contains("job    j1 ended: cargo build <U+202E>evil") && shown.contains("lost"), "{shown}");
-        assert!(shown.contains("wake   j1 ended: the agent carries on"), "{shown}");
+        assert!(shown.contains("✗ Job j1 ended: cargo build <U+202E>evil  lost"), "{shown}");
+        assert!(shown.contains("↻ Woke j1 ended: the agent carries on"), "{shown}");
         assert!(shown.contains("● 1 new"), "{shown}");
     }
 
     #[test]
-    fn wide_screens_show_all_panes_and_narrow_ones_collapse() {
-        let mut app = started();
-        let wide = screen(&mut app, 120, 20);
-        assert!(wide.contains("Conversation") && wide.contains("Activity") && wide.contains("Detail"));
-        let narrow = screen(&mut app, 80, 20);
-        assert!(narrow.contains("Conversation") && !narrow.contains("Activity"));
-        app.focus = Focus::Activity;
-        let narrow = screen(&mut app, 80, 20);
-        assert!(!narrow.contains("Conversation") && narrow.contains("Activity"));
-    }
-
-    #[test]
-    fn conversation_and_activity_render() {
+    fn one_column_at_every_width_with_actions_as_entries_in_the_transcript() {
         let mut app = started();
         let turn = TurnId::new("turn-0");
-        app.apply(Event::Message { turn: turn.clone(), message: Message::text(Role::User, "list it", Timestamp(0)) });
-        let request = ActionRequest {
+        app.apply(Event::Message { turn: turn.clone(), message: Message::text(Role::User, "read it", Timestamp(0)) });
+        let read = ActionRequest {
             id: ActionId::new("a1"),
+            action: Action::Sandbox { action: SandboxAction::ReadFile { path: "a.txt".into() } },
+            reason: None,
+        };
+        app.apply(Event::ActionProposed { turn: turn.clone(), request: read });
+        let mut observation = Observation::new(ActionId::new("a1"), Outcome::Text { content: "hello".into() });
+        observation.duration_ms = 1_200;
+        app.apply(Event::ActionFinished { turn: turn.clone(), observation });
+        let build = ActionRequest {
+            id: ActionId::new("a2"),
             action: Action::Sandbox {
                 action: SandboxAction::Exec {
-                    command: "cargo test".into(),
+                    command: "cargo build".into(),
                     cwd: None,
                     timeout_ms: None,
                     background: false,
                 },
             },
-            reason: Some("check".into()),
+            reason: None,
         };
-        app.apply(Event::ActionProposed { turn: turn.clone(), request });
-        app.apply(Event::ActionFinished {
-            turn,
-            observation: Observation {
-                action_id: ActionId::new("a1"),
-                outcome: Outcome::Exec { exit_code: Some(0), stdout: "all good".into(), stderr: String::new() },
-                duration_ms: 14,
-                truncated: false,
-                network: Vec::new(),
-                warnings: Vec::new(),
-            },
-        });
-        let screen = screen(&mut app, 120, 20);
-        assert!(screen.contains("you   list it"));
-        assert!(screen.contains("✓ exec   cargo test"));
-        assert!(screen.contains("14 ms"));
-        assert!(screen.contains("all good"));
+        app.apply(Event::ActionProposed { turn: turn.clone(), request: build });
+        app.apply(Event::ActionStarted { turn: turn.clone(), action_id: ActionId::new("a2") });
+        app.apply(Event::Message { turn, message: Message::text(Role::Agent, "building", Timestamp(0)) });
+        for width in [120, 60] {
+            let shown = screen(&mut app, width, 20);
+            for gone in ["Activity", "Detail", "Conversation"] {
+                assert!(!shown.contains(gone), "{gone} at width {width}:\n{shown}");
+            }
+            let lines: Vec<&str> = shown.lines().collect();
+            let at = |part: &str| {
+                lines
+                    .iter()
+                    .position(|line| line.contains(part))
+                    .unwrap_or_else(|| panic!("{part:?} missing:\n{shown}"))
+            };
+            assert!(lines[at("✓ Read a.txt")].contains("1.2 s"), "{shown}");
+            assert!(lines[at("● Ran cargo build")].contains("running…"), "{shown}");
+            // Where they happened: after the message that led to them, before the next.
+            assert!(at("read it") < at("✓ Read a.txt") && at("● Ran cargo build") < at("building"), "{shown}");
+            assert!(!shown.contains("hello"), "output stays folded:\n{shown}");
+        }
+    }
+
+    #[test]
+    fn ctrl_o_expands_and_folds_the_latest_or_the_chosen_entry() {
+        let mut app = started();
+        let turn = TurnId::new("turn-0");
+        app.apply(Event::Message { turn: turn.clone(), message: Message::text(Role::User, "list it", Timestamp(0)) });
+        for (id, command, out) in [("a1", "cargo test", "all good"), ("a2", "ls", "src")] {
+            let request = ActionRequest {
+                id: ActionId::new(id),
+                action: Action::Sandbox {
+                    action: SandboxAction::Exec {
+                        command: command.into(),
+                        cwd: None,
+                        timeout_ms: None,
+                        background: false,
+                    },
+                },
+                reason: Some("check".into()),
+            };
+            app.apply(Event::ActionProposed { turn: turn.clone(), request });
+            let outcome = Outcome::Exec { exit_code: Some(0), stdout: out.into(), stderr: String::new() };
+            let mut observation = Observation::new(ActionId::new(id), outcome);
+            observation.duration_ms = 14;
+            app.apply(Event::ActionFinished { turn: turn.clone(), observation });
+        }
+        let folded = screen(&mut app, 120, 20);
+        assert!(folded.contains("you   list it") && folded.contains("✓ Ran cargo test  14 ms"), "{folded}");
+        assert!(!folded.contains("all good") && !folded.contains("src"), "{folded}");
+        // Nothing chosen: ctrl+o takes the latest, under its line.
+        app.handle_key(ctrl('o'));
+        let latest = screen(&mut app, 120, 20);
+        let lines: Vec<&str> = latest.lines().collect();
+        let at = |part: &str| lines.iter().position(|line| line.contains(part)).unwrap();
+        assert!(at("✓ Ran ls") < at("      src") && !latest.contains("all good"), "{latest}");
+        app.handle_key(ctrl('o'));
+        assert!(!screen(&mut app, 120, 20).contains("      src"), "the same key folds it");
+        // Chosen in the transcript (tab, then ↑ twice): that one.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(ctrl('o'));
+        let chosen = screen(&mut app, 120, 20);
+        assert!(chosen.contains("why  \"check\"") && chosen.contains("all good"), "{chosen}");
+        assert!(chosen.contains("↑/↓ choose an action"), "the transcript's keys:\n{chosen}");
     }
 
     #[test]
@@ -2549,7 +2626,7 @@ pub(crate) mod tests {
         assert!(screen(&mut app, 120, 20).contains("Approve action?"));
         for (width, height) in [(1, 1), (10, 5), (30, 8), (99, 12)] {
             screen(&mut app, width, height);
-            app.focus = Focus::Activity;
+            app.focus = Focus::Conversation;
             screen(&mut app, width, height);
             app.focus = Focus::Input;
         }
@@ -2773,11 +2850,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_hint_bar_offers_the_key_setup_when_available() {
+    fn the_empty_message_box_shows_the_keys_and_offers_the_key_setup_when_available() {
         let mut app = started();
-        assert!(!screen(&mut app, 140, 20).contains("ctrl-a accounts"));
+        let shown = screen(&mut app, 200, 20);
+        assert!(shown.contains("ctrl-o output") && !shown.contains("ctrl-a accounts"), "{shown}");
         app.setup_available = true;
-        assert!(screen(&mut app, 140, 20).contains("ctrl-a accounts"));
+        assert!(screen(&mut app, 200, 20).contains("ctrl-a accounts"));
+        app.input = "hi".into();
+        assert!(!screen(&mut app, 200, 20).contains("ctrl-o output"), "gone once typing");
     }
 
     fn screen_of(app: &mut App) -> String {
@@ -2860,7 +2940,10 @@ pub(crate) mod tests {
             observation: Observation::new(ActionId::new("p1"), outcome),
         });
         let text = screen(&mut app, 120, 30);
-        assert!(text.contains("edit   src/lib.rs") && text.contains("+2 -1"), "{text}");
+        assert!(text.contains("Edited src/lib.rs") && text.contains("+2 -1"), "{text}");
+        assert!(!text.contains("-old line"), "folded:\n{text}");
+        app.handle_key(ctrl('o'));
+        let text = screen(&mut app, 120, 30);
         assert!(
             text.contains("-old line") && text.contains("+more^[[2J") && text.contains("new sha256 beef"),
             "{text}"
@@ -3005,5 +3088,43 @@ pub(crate) mod tests {
         let text: String =
             status_line(&app, Theme { color: false }).spans.iter().map(|s| s.content.to_string()).collect();
         assert!(!text.contains("budget:"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod full_screen_terminal {
+    use super::tests::screen;
+    use crate::app::App;
+    use crate::app::tests::{ctrl, key};
+    use crossterm::event::KeyCode;
+    use nixxa_contracts::{Action, ActionId, ActionRequest, SandboxAction, Verdict};
+
+    #[test]
+    fn a_prompt_is_drawn_over_the_full_screen_terminal_before_y_can_answer_it() {
+        let mut app = App::new(false);
+        app.handle_key(ctrl('t'));
+        let _ = app.terminal_opened(Ok(()));
+        let request = ActionRequest {
+            id: ActionId::new("a1"),
+            action: Action::Sandbox {
+                action: SandboxAction::Exec {
+                    command: "rm -rf build-here".into(),
+                    cwd: None,
+                    timeout_ms: None,
+                    background: false,
+                },
+            },
+            reason: None,
+        };
+        let (prompt, mut answer) = crate::ports::PendingApproval::for_test(request, "exec asks first");
+        app.ask(prompt);
+        // Typing in the shell: the prompt stays out of the way, and y goes to the shell.
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(!screen(&mut app, 100, 30).contains("rm -rf build-here"));
+        // Out of the shell, y answers the prompt: so it is on screen.
+        app.handle_key(ctrl(']'));
+        assert!(screen(&mut app, 100, 30).contains("rm -rf build-here"), "y must not approve an unseen action");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(answer.try_recv(), Ok(Verdict::Allow));
     }
 }

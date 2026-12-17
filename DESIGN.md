@@ -67,44 +67,59 @@ conversation, and the status bar shows the backend, e.g. `bubblewrap ● isolate
 
 ### Layout
 
+**Since Stage 16 PR A (D-163, D-164): one column, like Claude Code.**
+
 ```
-┌ nixxa ─ 7f3a ─ anthropic:work · <model> ─ sandbox ● ─ mem ● vault ● graph ○ docs ● ─ $0.04 ┐
-│ Conversation                              │ Activity                               │
-│                                           │ ✓ mem    primer: 8 observations        │
-│ you   list the project and run the tests  │ ✓ vault  primer: Projects/nixxa.md     │
-│                                           │ ✓ exec   ls -la              14 ms     │
-│ nixxa I'll look at the layout first.      │ ● exec   cargo test          running…  │
-│       Found a Cargo workspace with 6      │                                        │
-│       crates. Running the tests now.      │                                        │
-│       ▌                                   │                                        │
-│                                           ├────────────────────────────────────────┤
-│                                           │ Detail: cargo test                     │
-│                                           │   running 14 tests                     │
-│                                           │   test db::resume ... ok               │
-├───────────────────────────────────────────┴────────────────────────────────────────┤
-│ > _                                                                                │
-└ enter send · tab focus · ctrl-c interrupt · ? help ──────────────── mode: ASK ─────┘
+you   list the project and run the tests
+
+nixxa I'll look at the layout first.
+
+✓ Listed .  14 ms
+✓ Read Cargo.toml  3 ms
+● Ran cargo test  running…
+✓ Ran cargo build  1.2 s
+      exit 0
+      Finished dev profile in 1.18s
+✓ Job j1 ended: cargo bench  exit 0
+
+┌ Message ─────────────────────────────────────────────────────────────┐
+│ > enter send · tab transcript · ctrl-o output · shift-tab mode · …    │
+└──────────────────────────────────────────────────────────────────────┘
+ nixxa ─ bubblewrap ● isolated ─ mode: AUTO ─ anthropic:work · <model> ─ net: off ─ mem ● vault ● ─ $0.04
 ```
 
-- **Status bar (top):** session, active account and model (`provider:account · model`), sandbox state, knowledge sources
-  (`mem` claude-mem, `vault` Obsidian, `graph` CodeGraph, `docs` Context7: `●` ready,
-  `○` missing, `✗` error), budget used. Always visible.
-- **Conversation (left):** the dialogue, streaming token by token.
-- **Activity (right, top):** one line per action — status icon, kind (`exec`, `read`, `mem`,
-  `vault`, `graph`, `docs`…), short target, timing. Knowledge calls show up here like any
-  other action, so you always see what was looked up and what was written.
-- **Detail (right, bottom):** full output of the selected action, or, after `ctrl+t`, the
-  user's terminal (D-067).
-- **Input (bottom):** multi-line prompt.
-- **Hint bar (bottom edge):** context-sensitive keys and the current approval mode.
+- **Transcript (fills the screen):** the dialogue, streaming token by token, with each action as
+  a one-line entry where it happened: status icon (`✓` done, `●` running, `?` needs you, `✗`
+  denied or failed), what it did (`Ran`, `Read`, `Edited`, `Wrote`, `Listed`, or the kind:
+  `diagnostics`, a knowledge source…), a short target, and how it went (`14 ms`, `1.2 s`,
+  `running…`, `+2 -1` for a patch, `auto` when Auto approved it). Knowledge calls are entries like
+  any other action. Job ends, wake-ups, plans, the project's checks and a missing checkpoint are
+  lines of their own; a redacted secret and an undo are notes (`note`).
+- **Output inline:** `ctrl+o` shows the full output under the chosen entry's line (why it ran,
+  the exit code, stdout and stderr, the diff of a patch…) and folds it again. With nothing chosen
+  it takes the latest entry; `tab` moves to the transcript, where `↑`/`↓` choose an entry,
+  `pgup`/`pgdn` scroll and `end` goes back to the latest.
+- **Input (bottom):** a multi-line message box; while empty it shows the main keys in grey.
+- **Key line:** shown above the status line only when something needs keys: a view, a prompt, a
+  notice, the transcript chosen, the terminal.
+- **Status line (bottom edge, always visible):** the backend and its isolation (`bubblewrap ●
+  isolated`, `host ○ NOT ISOLATED`), the mode (`mode: AUTO` in red, `mode: ask`, `mode: plan`,
+  `mode: LOCKED`), account and model, the network, the policy, the budget left, the checks, the
+  notification badge (`● 2 new`, D-068), the terminal, the knowledge sources (`●` ready, `○`
+  off or missing, `✗` error) and the cost.
+- **Terminal (`ctrl+t`):** full screen over the transcript and the input, the key and status
+  lines staying under it (D-067, D-164).
 
-Narrow terminals (< 100 columns) collapse to a single column with Activity behind a tab.
+The approval prompt, the plan view, replay, sessions, accounts, policy, network, knowledge, undo,
+worktrees and setup are views over the transcript. The same layout at every width.
 
-**Planned, Stage 16 (D-163; not built): a single-column layout like Claude Code's.** The Activity and Detail panes go away. The transcript fills the screen; each action is a one-line entry in it (status icon, kind, short target, timing, e.g. `✓ Read a.txt`, `✓ Ran cargo test  1.2 s`, `● Ran cargo build  running…`), and its full output opens under that line with one key and folds again with the same key, so nothing is only in a side pane. Below the transcript are the input box and one status line (backend and its isolation state, account and model, mode, knowledge sources, budget used). The approval prompt, the plan view, replay and the other views stay as views over the transcript. The `ctrl+t` terminal becomes a full-screen toggle instead of replacing the Detail pane (D-067). Everything the Activity pane showed (job ends, wake-ups, the notification badge) moves into the transcript and the status line. The look is plain text with little chrome, close to Claude Code's.
+*Before Stage 16 (Stages 1 to 15):* a status bar on top, the conversation on the left, the
+Activity pane (one line per action) and the Detail pane (the selected action's output, or the
+terminal) on the right, collapsing to one column with Activity behind `tab` under 100 columns.
 
 ### Approval prompt
 
-When the controller returns `Ask`, a modal appears over the activity pane:
+When the controller returns `Ask`, a modal appears over the transcript (while you type in the full-screen terminal, the key line says one waits; after `ctrl+]` the modal shows over the terminal):
 
 ```
 ┌ Approve action? ────────────────────────────────┐
@@ -122,28 +137,29 @@ When the controller returns `Ask`, a modal appears over the activity pane:
 | Mode | Behaviour |
 |---|---|
 | **LOCKED** | Agent may only talk and read (files, memory, vault, code graph, docs). Every write/exec is denied. |
-| **ASK** *(default)* | Reads are allowed; writes, exec, and agent-proposed writes to memory or the vault ask. |
-| **AUTO** | Everything inside the sandbox and all knowledge writes are allowed, within budget. Still logged. |
+| **ASK** | Reads are allowed; writes, exec, and agent-proposed writes to memory or the vault ask. |
+| **AUTO** *(default, D-163)* | Everything inside the sandbox and all knowledge writes are allowed, within budget. Still logged. |
 
-The mode is always shown in the hint bar and changeable with one key.
+The mode is always shown in the status line and changeable with one key.
 
 **Since Stage 4 (D-052):** **Ask** and **Auto** exist, switched with `shift-tab` at any time
 (including on an open prompt, which it approves). Every launch starts in Ask. Auto is shown as
-`mode: AUTO` and each action it approves is marked `auto` in the activity pane. In **This
+`mode: AUTO` and each action it approves is marked `auto` on its line. In **This
 directory** (no isolation), switching to Auto takes a second `shift-tab` within 5 seconds. Today
 Ask prompts for every action; in Auto, reading a file that usually holds secrets still asks
 (D-076). **Since Stage 8 (D-083):** `shift-tab` cycles Ask → **Plan** → Auto. In Plan the agent only reads until it proposes one plan, which the user approves once (D-084); it is shown as `mode: plan`. **Since Stage 14:** `m` cycles Ask → Plan → Auto → **LOCKED** → Ask (the only way in or out of LOCKED; `shift-tab` says it can't change there). In LOCKED the controller denies every write or exec, and every knowledge write or mutating tool, without asking, a step of a plan approved before included (entering LOCKED mid-plan stops it at its next write), and an approval prompt still open is refused; in This directory `m` into Auto takes the same second press as `shift-tab`; reads still go by the gate (a file that usually holds secrets asks). Also since Stage 14, a source the policy sets to never send is out of reach in every mode (D-152), and the configured budgets are checked between steps (D-153).
 
-**Planned, Stage 16 (D-163; not built): Auto is the default mode, in every place.** A session starts in Auto instead of Ask, including in This directory, where commands run on the host with no isolation (the status line keeps showing `host ○ NOT ISOLATED`). What does not change: reading a file that usually holds secrets and any other mandatory prompt still ask (D-076), LOCKED still denies writes, a plan still runs only once approved, and the budgets, `never_send`, `deny_tools` and the sandbox limits apply as before. Switching to Auto by hand in This directory keeps its second press. The starting mode becomes a setting (`config.toml`), so it can be put back to Ask. This replaces "every launch starts in Ask" above when built.
+**Since Stage 16 PR A (D-163, D-165): Auto is the default mode, in every place.** A session starts in Auto instead of Ask, including in This directory, where commands run on the host with no isolation (the status line keeps showing `host ○ NOT ISOLATED`, and `mode: AUTO` in red). A new tab starts in it, and so does each session shown in a tab, a resumed one too: the mode a session was left in is never saved (D-052). The harness tells the controller the same mode before its first turn, so the two agree from the start. What does not change: reading a file that usually holds secrets and any other mandatory prompt (`ask_commands`) still ask (D-076), LOCKED still denies writes, a plan still runs only once approved, and the budgets, `never_send`, `deny_tools` and the sandbox limits apply as before. Switching into Auto by hand in This directory keeps its second press. `default_mode = "ask"` (or `"plan"`) in `config.toml` puts it back; LOCKED can't be a start mode, and a value Nixxa can't use (or a config file it can't read) starts sessions in Ask and says why. The editor (ACP) and CI keep their own starting modes (D-163). This replaces "every launch starts in Ask" above.
 
 ### Keybindings (initial)
 
 | Key | Action |
 |---|---|
 | `enter` / `shift-enter` (or `alt-enter`) | send / newline — many terminals can't tell `shift-enter` from `enter`, so `alt-enter` works too |
-| `tab` | cycle pane focus |
+| `tab` | between the message and the transcript (D-164) |
 | `shift-tab` | switch approval mode: Ask → Plan → Auto (D-052, D-083) |
-| `j` `k` / arrows | move within focused pane |
+| `j` `k` / arrows | in the transcript: choose an action's entry; `pgup` / `pgdn` scroll, `end` the latest (D-164) |
+| `ctrl-o` | show or fold the full output under the chosen entry, else the latest (D-164) |
 | `ctrl-c` | interrupt the agent (twice: quit) |
 | `m` | cycle approval mode, LOCKED included (Stage 14); in the input it types `m` |
 | `y` / `n` | approve / deny in a prompt |
@@ -152,7 +168,7 @@ Ask prompts for every action; in Auto, reading a file that usually holds secrets
 | `ctrl-n` | network settings: off / allow (presets, hosts) / open, and the recent requests (Stage 6, D-065); the hosts the project's `AGENTS.md` asks for, `r` to add them (Stage 7, D-079) |
 | `ctrl-p` | the policy view: the rules in force and where each came from, how protected paths are kept, and a change to the policy files waiting for you (`y` accept, `n` keep) (Stage 7, D-081); the project's checks, `c` to confirm them (Stage 8, D-085); the never-send and refused-tool rules and the budgets (Stage 14, D-152, D-153) |
 | in the plan view | `↑`/`↓` step · `d` remove/restore · `e` edit a command · `f` feedback · `a`/`enter` approve · `r`/`esc` reject · `pgup`/`pgdn` scroll (Stage 8, D-087) |
-| `ctrl-t` | the terminal in place of the details pane, typing into it; again (from outside it) the details (Stage 6, D-067) |
+| `ctrl-t` | the terminal, full screen, typing into it; again (from outside it, after `ctrl-]`) back to the transcript, the shell running on (Stage 6, D-067; Stage 16, D-164) |
 | `ctrl-g` / `ctrl-w` | a new tab / close this tab (the last one quits Nixxa) (Stage 13, D-149) |
 | `ctrl-r` | the worktree review (Stage 13, D-150): each worktree's changes and checks, `d` the whole diff, `m` merge (asks), `x` remove (asks) |
 | `ctrl-1` … `ctrl-9` | show tab N; `ctrl-pgup` / `ctrl-pgdn` the previous / next tab (Stage 13, D-149) |
@@ -162,7 +178,6 @@ Ask prompts for every action; in Auto, reading a file that usually holds secrets
 | `ctrl-z` | undo, as `/undo` in the message input does: between turns, the view of what going back to a checkpoint changes; `←`/`→` further back / forward, `↑`/`↓` scroll, `enter` twice restores, `esc` closes (Stage 7, D-073) |
 | `ctrl-k` | knowledge panel (Stage 12, D-148): every source's status, where it lives, and `space` to turn it on/off for this session (`↑`/`↓` choose); `[knowledge.<id>]` in `config.toml` keeps a choice; a source the policy never sends is marked (Stage 14, D-152) |
 | `ctrl-a` | the accounts screen (Stage 9, D-106): `enter` use in this session, `d` default, `p` pin to this directory, `r` rename, `x` remove, `a` add (the setup screen: an API key, a local model, OpenRouter sign-in, or a key provider and its model), `e` a local account's model profile (D-110). The setup screen's last three choices are the clouds (D-114): Amazon Bedrock, Google Vertex AI, Azure / Microsoft Foundry, each a short form (the profile, where it points, the model; `↑/↓` field, space changes a choice, `enter` on the last field checks and saves) |
-| `?` | help overlay |
 
 ### Session list
 
@@ -226,10 +241,9 @@ D-073). It works between turns only: during a turn or an open approval it says w
   it (`revert`, `restore`, `remove`), then the text diffs.
 - `enter` asks once more (*Restore these files?*); a second `enter` restores. A checkpoint or
   turn that starts while the view is open closes it, since what it showed is out of date.
-- After the restore the conversation says how many paths went back, the activity pane shows
-  `↶ undo`, and the agent is told which files went back and that what it read before is stale.
-- An action that ran without a checkpoint (the store was full) shows `✗ undo … can't undo` in
-  the activity pane and is listed in the view.
+- After the restore a note in the transcript says how many paths went back, and the agent is told which files went back and that what it read before is stale.
+- An action that ran without a checkpoint (the store was full) shows `✗ Undo no checkpoint … can't undo` in
+  the transcript and is listed in the view.
 - Paths, diffs, link targets and labels go through `safe::line` like all untrusted text.
 
 ### Secrets
@@ -249,8 +263,7 @@ D-077). The user sees each one:
 - **Before sending:** the message pane lists every secret in the message and what will replace
   it. `alt+1`…`alt+9` lets one go as it is, for this message only; pressed again, it doesn't.
 - **After:** each redaction is a note in the conversation (`Redacted a aws-secret-key in
-  `.env`: the agent sees ‹secret:aws-secret-key#85c5› instead.`) and a `⚠ secret` line in the
-  activity pane. A value sent as it is says so, in red.
+  `.env`: the agent sees ‹secret:aws-secret-key#85c5› instead.`), one line in the transcript. A value sent as it is says so.
 - **Files that hold secrets** (`.env`, keys, `.npmrc`, …): reading one asks even in Auto, and
   the prompt says why.
 - The placeholder is the same for the same value all session, so the agent can still tell two
@@ -307,7 +320,7 @@ At session end (on by default, configurable per source) Nixxa writes:
 - a **session record** into claude-mem, so Claude Code sessions can find Nixxa's work and vice
   versa.
 
-Both appear in the activity pane as the last lines of the session.
+Both appear in the transcript as the last entries of the session.
 
 ### Editor sessions
 
@@ -488,7 +501,9 @@ run failures. A budget stop still leaves a verified audit and patch for review.
 | D-160 | **Publish only from trusted manual dispatches.** Require the clean default-branch SHA, refuse PR events before secrets, run with bubblewrap, and publish a nonempty successful patch only after audit upload. | Fork code must never see a secret; the provider and GitHub tokens belong in different steps. | 15 |
 | D-161 | **CI uses D-102 read-only environment accounts.** Use the only configured provider key or require an explicit matching `--provider` when several exist. `NIXXA_MODEL` replaces the picker; only Anthropic has a default. Pass just one provider secret to the Action. | Never silently choose who receives the task or which account pays. The model selection stays in memory and all supplied keys are fingerprinted. | 15 |
 | D-162 | **Planned: agent memory as layered git notes, in Stage 16.** A `knowledge` adapter keeps the agent's own notes as Markdown in a git repository per layer: a user layer and a project layer under `<data dir>/nixxa/memory/`, the project layer winning on the same path. The `system/` notes are loaded at session start, the rest on demand; every write is a commit; text is scrubbed before it is written; writes follow the record/write policy (denied in LOCKED). Not built yet. | The agent should remember across sessions in a form the user can read, diff and revert, without a new service. Kept outside the workspace so the sandbox can't read it and it can't be committed to the project. Different from claude-mem (session summaries) and the vault (the user's notes). | 16 (planned) |
-| D-163 | **Planned: a single-column, Claude Code-style UI, and Auto as the default mode, in Stage 16.** The Activity and Detail panes are removed; actions are one-line entries in the transcript with their output expanding inline under them, a full-screen terminal toggle replaces the Detail-pane terminal, and the starting mode is Auto in every place, set by a `config.toml` setting. Mandatory prompts (D-076), LOCKED, plan approval, budgets and policy are unchanged. The editor (ACP, D-156) and CI (D-158) keep their own starting modes: an editor session starts in Ask until the editor picks one, and CI has no prompts at all. Supersedes the "every launch starts in Ask" part of D-052 and the pane layout above when built. Not built yet. | A familiar, quiet layout where the conversation is the whole screen and nothing important hides in a side pane; and a default that doesn't prompt for every action, since the sandbox and the policy already limit what an action can do. In This directory there is no sandbox, so that default there is a deliberate choice by the user, not something the sandbox makes safe. | 16 (planned) |
+| D-163 | **A single-column, Claude Code-style UI, and Auto as the default mode (done in Stage 16 PR A; D-164, D-165).** The Activity and Detail panes are removed; actions are one-line entries in the transcript with their output expanding inline under them, a full-screen terminal toggle replaces the Detail-pane terminal, and the starting mode is Auto in every place, set by a `config.toml` setting. Mandatory prompts (D-076), LOCKED, plan approval, budgets and policy are unchanged. The editor (ACP, D-156) and CI (D-158) keep their own starting modes: an editor session starts in Ask until the editor picks one, and CI has no prompts at all. Supersedes the "every launch starts in Ask" part of D-052 and the pane layout. | A familiar, quiet layout where the conversation is the whole screen and nothing important hides in a side pane; and a default that doesn't prompt for every action, since the sandbox and the policy already limit what an action can do. In This directory there is no sandbox, so that default there is a deliberate choice by the user, not something the sandbox makes safe. | 16 (planned) |
+| D-164 | **The one-column transcript's keys and lines.** `ctrl+o` shows or folds an action's output under its line: the entry chosen in the transcript (`tab`, then `↑`/`↓`), else the latest, so the common case is one key. Job ends, wake-ups, plans, checks and a missing checkpoint are transcript lines where they happened; a redacted secret and an undo stay notes, the one line each. The notification badge stays in the status line. Keys show in a line only when something needs them; at rest the empty message box shows them. The terminal fills the screen above the key and status lines; an approval prompt never covers it while keys go to the shell (the key line says one waits); after `ctrl+]`, where `y`/`n` answer it, the prompt is drawn over the terminal, so nothing is approved unseen. | `ctrl+o` is free and is Claude Code's key for the same thing. "Latest unless chosen" needs no selection for the usual case (what just ran) and still reaches older output. One line per happening avoids saying the same thing twice now that there is one column. | 16 |
+| D-165 | **The starting mode is `default_mode` in `config.toml`: `auto` (the default), `ask` or `plan`.** The harness reads it and gives each tab its mode; the app enters it at once and again for every session shown (new or resumed); the harness sends the controller `Command::Mode` with it before anything else. LOCKED isn't a start mode (`m` enters it). A value it can't use, or a file it can't read, starts sessions in Ask and says why. No flag or variable: the file is where settings live (D-007). | The safest mode for a mistake is the one that asks. Sending the mode as the first command keeps the controller and the screen in step without a contract change. | 16 |
 | D-175 | **The container fallback runs the same daemon and client in podman or docker.** `BwrapSandbox::in_container` swaps only the launcher: `<engine> run --rm -i` with the workspace bound read-write at `/workspace`, the daemon bound read-only at `/.nixxa/nixxa-sandboxd` as the entry point, `--read-only` root, `--network none`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit`, `--memory` = `--memory-swap`, `--cpus`, `--log-driver none`, tmpfs `/tmp` and the terminal's home, and `--user` set to the workspace's owner (`--userns keep-id` with rootless podman). Protected paths (D-080) and the directories above them are bound over themselves exactly as bubblewrap does. The network proxy's Unix socket directory is bound read-only at `/run/nixxa`, so the allowlist works as on Linux; there's no published port and no other network. Mounts go through `--mount` (comma-separated fields); a path with a comma, a double quote or a line break is refused, never quoted. Engines: podman first, else docker; one that doesn't answer `info` is skipped with its reason, and none working is refused with each reason. Containers carry a `nixxa.sandbox` label and a name with Nixxa's pid; the client removes its container (`rm -f`) before it closes the daemon's input, and the start-up reaper removes labelled containers whose Nixxa is gone. Without a user namespace (rootful docker) `RLIMIT_NPROC` would count the user's whole desktop, so it's lifted there and `--pids-limit` caps processes; rootless podman keeps it. The backend is named `container (podman)` or `container (docker)` and is `isolated` only when Landlock and seccomp are both active, as for bubblewrap | One daemon and one protocol means the conformance suite, jobs, the PTY terminal, services, checkpoints and patches behave the same in both; only the launch differs. Refusing odd paths is simpler and safer than relying on two engines parsing quotes the same way. Removing first matters: once the daemon's input closes it exits and the engine's own `--rm` races a later `rm -f`. Weaker than bubblewrap: the engine (a root daemon for rootful docker) is trusted, the kernel is shared just the same, the engine's default seccomp and AppArmor sit under ours, and image contents are whatever the user pulled | 16 |
 | D-176 | **The container runs a static daemon in a local image.** The daemon must be a static Linux executable (checked: ELF64, no `PT_INTERP`), because the image's C library is unknown. `scripts/build-static-daemon.sh` builds it (`+crt-static` on the gnu target) as `nixxa-sandboxd-static`, which the harness finds beside `nixxa` or on `PATH`. The image is `docker.io/library/debian:bookworm-slim`, and it must already be on the machine: Nixxa never pulls; a missing image is refused with the `pull` command to run. On macOS and Windows the same static Linux build is what goes into the container, shipped with the package (Stage 17) or built on a Linux machine; it can't be built on those hosts today | Bind-mounting one static binary needs no image build step and no registry, and works in any image with `/bin/sh`. Not pulling keeps network access and image choice with the user. A musl build would also work but needs a musl C toolchain the host may not have | 16 |
 | D-177 | **Where the container is offered.** On Linux, bubblewrap always wins when `bwrap` is installed: nothing changes for those users. Without `bwrap`, the sandboxed places use the container when an engine, the image and the static daemon are all there; otherwise they stay unavailable with both reasons. The place picker shows `Sandbox  container (podman) isolated: weaker than bubblewrap (shared kernel, the engine is trusted)` and the status line `container (podman) ● isolated`. ~~On macOS and Windows the daemon client (`bwrap.rs`, `protocol.rs`, the proxy) is still Linux-only, so the container is planned there and not offered yet: the sandboxed places stay unavailable with the existing reason.~~ Amended by D-178: the container is offered there now. There's no switch yet to pick the container on a Linux machine that has `bwrap` | Never quietly less isolated (D-008): the container is a fallback, not a peer, and the UI names the engine. Porting the client (process pipes, the Unix-socket proxy, which Docker Desktop can't pass through its VM) is its own piece of work | 16 |
@@ -525,12 +540,14 @@ New decisions get the next ID. A reversed decision is struck through, not delete
   all the others. A project-layer write stays where it was made.
 - Agent memory: should the project layer be shareable with a team later (a remote, or a folder
   in the repository), given that a note is never an instruction to another user's agent?
-- UI redesign (Stage 16, D-163): which key expands and folds an action's output, and does it
+- ~~UI redesign (Stage 16, D-163): which key expands and folds an action's output, and does it
   work on the selected entry or the latest? Where do job ends, wake-ups and the notification
-  badge live once the Activity pane is gone: transcript lines, the status line, or both?
+  badge live once the Activity pane is gone?~~ Resolved by D-164: `ctrl+o`, the chosen entry else
+  the latest; transcript lines, and the badge in the status line.
 - UI redesign: with Auto the default, should the first launch say so once (and where the
   setting is), and should This directory show the missing isolation more strongly than the status
-  line does today?
+  line does today? Not done in PR A: the status line shows `mode: AUTO` in red from the first
+  frame, and `host ○ NOT ISOLATED`.
 - More network presets (Go proxy, Maven Central, RubyGems)? Git over SSH stays unsupported (D-064:
   tunnels must carry TLS); rules narrowed to URL paths would only work for plain HTTP.
 - ~~Checkpoints (Stage 7): a shadow git object store per session, or a content-addressed copy?

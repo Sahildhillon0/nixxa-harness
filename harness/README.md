@@ -120,7 +120,7 @@ fragments and the sandbox's unified diff. The editor watches the real files on d
 - **Tests:** the list's ordering, grouping, filtering, search and keys (`sessions.rs`, `app.rs`),
   its drawing (`ui.rs`), `--continue` parsing, and end to end (`wiring.rs`): quit mid-turn with
   ctrl-c twice, reopen the same file with a new store, resume, and check the conversation, the
-  activity pane and the brain's history (`stage_five_quit_mid_turn_relaunch_and_resume_…`); a
+  actions and the brain's history (`stage_five_quit_mid_turn_relaunch_and_resume_…`); a
   crash mid-approval closed on resume; an unopenable database turning history off visibly.
 
 ## Stage 3 status (in progress)
@@ -244,9 +244,13 @@ its fake (scripted brain, fake sandbox, in-memory store, fake knowledge).
 | `src/logging.rs` | `tracing` to daily files, metadata only |
 | `src/paths.rs` | Per-OS data directory (Linux XDG, macOS Application Support, Windows `%LOCALAPPDATA%`) |
 
-On screen: status bar (session, account · model, sandbox, network, knowledge sources, cost), conversation,
-activity + detail (or the terminal), input, hint bar. Under 100 columns the panes collapse to one, with Activity
-behind `tab`. Approval prompts take `y` / `n`. `NO_COLOR` is honoured. A message sent while a turn is
+On screen, one column (D-163, D-164): the transcript (the conversation, each action a one-line
+entry where it happened, its output under it after `ctrl+o`, job ends and wake-ups as lines), the
+message box, a key line only when something needs keys, and one status line (isolation, mode,
+account · model, network, policy, budget, checks, the `● N new` badge, terminal, knowledge
+sources, cost). Sessions start in the mode `default_mode` in `config.toml` gives (Auto unless it
+says `ask` or `plan`, D-165); the controller gets the same mode as its first command. Approval
+prompts take `y` / `n`. `NO_COLOR` is honoured. A message sent while a turn is
 running is shown dimmed as "(queued)" until its turn starts.
 
 **Untrusted text:** everything drawn that Nixxa did not write goes through `safe::line` /
@@ -256,8 +260,10 @@ running is shown dimmed as "(queued)" until its turn starts.
 (default `info`). Metadata only — never message text or action output. If no data directory
 can be found, logging is off and the conversation says so.
 
-Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` focus · `shift-tab` Ask/Plan/Auto ·
-`m` cycle the mode (LOCKED too) · `j` `k` / arrows move · `end` back to newest · `ctrl-t` terminal ·
+Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` message / transcript ·
+`shift-tab` Ask/Plan/Auto · `m` cycle the mode (LOCKED too) · in the transcript `j` `k` / arrows
+choose an action, `pgup`/`pgdn` scroll, `end` back to newest · `ctrl-o` show or fold the output ·
+`ctrl-t` terminal ·
 `ctrl-s` sessions (`ctrl-v` replay, `ctrl-e` export the chosen one) · `ctrl-n` network ·
 `ctrl-k` knowledge · `ctrl-p` policy · `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit) ·
 `ctrl-g` new tab · `ctrl-w` close tab · `ctrl-1`…`ctrl-9` show a tab · `ctrl-pgup`/`ctrl-pgdn` move ·
@@ -306,17 +312,17 @@ can see). ↑/↓ choose, `tab` completes, `enter` runs a command or inserts a f
 and the rest of the chosen one shows after the cursor as grey text.
 
 **The terminal (`ctrl+t`, D-066, D-067):** a shell in the same place as the agent (in the
-sandbox, a PTY job in the daemon; in This directory, your `$SHELL`), in place of the detail pane
-(the whole body under 100 columns). While you type in it every key is the shell's, `ctrl+c` and
+sandbox, a PTY job in the daemon; in This directory, your `$SHELL`), full screen above the key and
+status lines. While you type in it every key is the shell's, `ctrl+c` and
 `ctrl+t` included; `ctrl+]` leaves it (twice sends `ctrl+]`), then `i` types again, arrows and
 pgup/pgdn scroll, `s` chooses lines (the last command and its output to start with) and `enter`
-puts them in your message, to edit and send yourself; `ctrl+t` puts the details back while the
-shell keeps running. Its output is drawn only as emulator cells (`terminal.rs`), never written
+puts them in your message, to edit and send yourself; `ctrl+t` brings the transcript back while
+the shell keeps running. Its output is drawn only as emulator cells (`terminal.rs`), never written
 to your terminal; keys typed there never answer an approval. `tui.rs` runs it on a task that
 waits while the UI is behind, so the sandbox holds the shell instead of output piling up. The
 session gets a note when it opens and closes, never its content.
 
-**Job ends and notifications (D-068, D-069):** the activity pane shows each of the agent's
+**Job ends and notifications (D-068, D-069):** the transcript shows each of the agent's
 background jobs ending and each wake-up (a turn the controller starts for ended jobs). Each job
 or turn that finishes counts on the status bar's `● N new` badge until the next key; when you're
 away (the window lost focus, you're typing in the `ctrl+t` terminal, or no key for 60 s),
@@ -335,14 +341,14 @@ checkpoint before the last action; `←`/`→` move to earlier ones and back. It
 undo can't bring back: network requests, anything outside the workspace, what checkpoints leave
 out, actions without a checkpoint, and that the agent's jobs are stopped first. Two `enter`s send
 `Command::Undo` with the newest checkpoint the user had seen. A new checkpoint or turn closes a
-stale view. Patches show `+added -removed` in the activity pane and their diff in the details;
+stale view. Patches show `+added -removed` on their line and their diff under it (`ctrl+o`);
 reads show their hash. Everything from the workspace goes through `safe::line`.
 
 **Secrets (D-075, D-077):** each session gets its own `Scrubber` (`tui.rs`), given the
 fingerprints of every key the accounts hold, and again after an account is saved; the app keeps
 the same one. While the user writes, the message pane lists each secret and its placeholder;
 `alt+1`…`alt+9` lets one go as it is, for that message only, and a terminal share is marked as
-one. Each `Event::SecretRedacted` is a conversation note and a `⚠ secret` activity line. The
+one. Each `Event::SecretRedacted` is a note in the transcript. The
 approval port asks even in Auto when the controller says `Asking::Always`. Logs hold the kind and
 where from; free text in them is scrubbed again. `stage_seven_a_planted_key_never_reaches_the_provider_or_the_database`
 is the exit criterion against the real SQLite file.
@@ -389,12 +395,12 @@ and a mutating one asks in Ask mode (D-145). Skills are `SKILL.md` folders from 
 detected) and keeps the user's confirmation, a fingerprint of the commands and the
 `package.json` scripts behind them; the TUI sends only confirmed checks (`Command::Checks`),
 finds them again after every turn, and turns them off when they change. Plan and check events
-are activity lines, status bar parts and notifications.
+are transcript lines, status line parts and notifications.
 
-**Language servers (Stage 10, D-120 to D-124):** the activity pane draws the four actions
+**Language servers (Stage 10, D-120 to D-124):** the transcript draws the four actions
 (`path:line:column`) and their answers (diagnostics as `severity path:line:column message [code]`,
 a warning when the server hadn't settled, "no language server: why"), and the log names their
-kinds. Both places start servers with `LspConfig::default()`; there is no config key yet. A `repo-map` action shows as its budget in tokens, in the pane and in
+kinds. Both places start servers with `LspConfig::default()`; there is no config key yet. A `repo-map` action shows as its budget in tokens, on its line and in
 the log (D-130).
 
 Not yet: "allow all" / edit in the prompt, the `?` help overlay.
