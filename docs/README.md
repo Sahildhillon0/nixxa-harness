@@ -1,0 +1,20 @@
+# Nixxa user guide
+
+Nixxa runs an AI coding agent inside a sandbox, and you drive and watch it from a terminal UI.
+Every action it wants to take goes through a policy you control: it asks first, follows the rules in your `AGENTS.md` and `policy.toml`, and stops at the budgets you set.
+Each session is saved, and you can replay it or export it as a tamper-evident audit log.
+
+## Pages
+
+- [Quick start](quick-start.md): install what Nixxa needs, run it, and give it a first task.
+- [Accounts and providers](accounts-and-providers.md): Claude, Gemini, OpenAI, Mistral, Groq, OpenRouter, local models and cloud accounts.
+- [Modes and approvals](modes-and-approvals.md): Ask, Plan, Auto and LOCKED, plus undo and secret redaction.
+- [Policy and budgets](policy-and-budgets.md): the `nixxa-policy` block, protected paths, denied tools and spending limits.
+- [Audit and replay](audit-and-replay.md): replay a session, export it, and verify the export.
+- [Editor (ACP)](editor-acp.md): drive Nixxa from an editor that speaks the Agent Client Protocol.
+- [CI and the GitHub Action](ci-and-github-action.md): run Nixxa headless with `nixxa run --ci`.
+
+## More
+
+- [Project README](../README.md): status, modules and building from source.
+- [Contributing](../CONTRIBUTING.md): how to work on Nixxa itself.

@@ -1,0 +1,73 @@
+# Quick start
+
+## Prerequisites
+
+- Rust 1.85 or newer (Nixxa is built from source for now).
+- On Linux, for the sandbox: `bwrap` from bubblewrap.
+
+```sh
+sudo pacman -S bubblewrap      # Arch
+sudo apt install bubblewrap    # Debian, Ubuntu
+```
+
+The sandbox is Linux only. On macOS and Windows only the **This directory** workplace is offered, which runs with your real files and no isolation.
+
+## Build
+
+```sh
+git clone <repo-url> nixxa-harness
+cd nixxa-harness
+cargo build --workspace
+```
+
+`cargo build --workspace` also builds the sandbox daemon, `nixxa-sandboxd`. Nixxa looks for it next to the `nixxa` binary or on `PATH`. If `bwrap` or the daemon is missing, the sandboxed choices show as unavailable, with the reason.
+
+## Try it offline first
+
+```sh
+cargo run -p nixxa-harness -- --fake
+```
+
+`--fake` uses a scripted agent: no API key, no network, and nothing saved to your history. It's a safe way to learn the screens.
+
+## First real run
+
+```sh
+cargo run -p nixxa-harness
+```
+
+1. With no account set up, Nixxa opens the setup screen. Paste an Anthropic API key, point it at a local model, or sign in. See [Accounts and providers](accounts-and-providers.md).
+2. Nixxa asks where the agent works:
+   - an **empty sandbox**,
+   - **this directory** (your real files, no isolation),
+   - **this directory inside the sandbox**, with your real files or a copy.
+3. Type a task and press `enter`, for example: `Explain what this project does and list its tests.`
+4. Each action the agent wants to take shows as a prompt. Press `y` to allow it, `n` or `esc` to refuse.
+
+## Keys a newcomer needs
+
+| Key | What it does |
+|---|---|
+| `enter` | Send your message |
+| `y` / `n` (or `esc`) | Allow / refuse the action on screen |
+| `shift-tab` | Cycle the mode: Ask, Plan, Auto |
+| `m` (when not typing) | Cycle the mode, including LOCKED |
+| `ctrl-z` or `/undo` | Show what going back would change, then restore |
+| `ctrl-a` | Accounts and setup |
+| `ctrl-s` | List and search sessions |
+| `ctrl-n` | Network for this run (off by default in the sandbox) |
+| `ctrl-t` | A terminal of your own where the agent works |
+| `ctrl-p` | The policy in force and where each rule came from |
+| `ctrl-k` | Knowledge sources |
+| `ctrl-g` / `ctrl-w` / `ctrl-1`..`ctrl-9` | New tab / close tab / switch tab |
+| `ctrl-c` | Interrupt. Press twice to quit |
+
+## Next sessions
+
+```sh
+nixxa --continue    # resume the latest conversation started in this directory
+```
+
+Sessions are stored in `~/.local/share/nixxa/nixxa.db` on Linux (or `$XDG_DATA_HOME/nixxa/nixxa.db`), `~/Library/Application Support/nixxa/nixxa.db` on macOS, and `%LOCALAPPDATA%\nixxa\nixxa.db` on Windows.
+
+Run `nixxa --help` for every flag.
