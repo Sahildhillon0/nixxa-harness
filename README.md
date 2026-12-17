@@ -205,7 +205,7 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 13 | Parallel & background agents | Tabs, **git worktrees** each in its own sandbox with a merge review, **background sessions** in a detachable service | done |
 | 14 | Policy, replay & audit | LOCKED mode, per-source rules, budgets, **session replay**, **audit export** | **done** |
 | 15 | Editor & CI | **Agent Client Protocol** for editors, **GitHub Action / CI mode** | planned |
-| 16 | Every OS | Sandbox backends for macOS and Windows | planned |
+| 16 | Every OS, and a new UI | Sandbox backends for macOS and Windows; a single-column UI like Claude Code's, with Auto as the default mode | planned |
 | 17 | Hardening & release | Config UX, packaging, `v0.1.0` | planned |
 | 18 | Team *(later)* | Shared policy and budgets, org-wide audit logs, session sharing | later |
 
