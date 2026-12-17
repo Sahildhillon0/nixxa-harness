@@ -233,6 +233,11 @@ pub struct ControllerConfig {
     /// How long to wait for the language server's diagnostics of an edited file: past it, Nixxa
     /// says so and goes on (#8).
     pub diagnostics_wait: Duration,
+    /// Sources that keep Nixxa's own data, the agent memory layers (D-166): a mutating tool of
+    /// theirs doesn't ask in Ask mode (D-132, not D-145: nothing outside Nixxa changes), and the
+    /// call's arguments are scrubbed before the source sees them, so a secret is never written.
+    /// LOCKED, Plan mode and the project policy apply to them as to any source.
+    pub own_sources: Vec<SourceId>,
 }
 
 impl ControllerConfig {
@@ -258,6 +263,7 @@ impl ControllerConfig {
             check_budget: CheckBudget::default(),
             checks_still_confirmed: None,
             diagnostics_wait: DEFAULT_DIAGNOSTICS_WAIT,
+            own_sources: Vec::new(),
         }
     }
 }
@@ -1705,8 +1711,10 @@ impl Controller {
         // machine with the user's credentials, and /undo can't take that back.
         if matches!(verdict, Verdict::Allow) && self.mode() == ApprovalMode::Ask && !planning {
             if let Action::Knowledge { action: KnowledgeAction::Call { source, tool, .. } } = &request.action {
+                // Nixxa's own sources (agent memory, D-166) change nothing outside it.
+                let outside = !self.config.own_sources.contains(source);
                 let tools = self.knowledge.tools().await;
-                if tools.iter().any(|spec| spec.source == *source && spec.name == *tool && spec.mutating) {
+                if outside && tools.iter().any(|spec| spec.source == *source && spec.name == *tool && spec.mutating) {
                     let reason = format!("`{tool}` on {source} may change something outside Nixxa");
                     return (Verdict::Ask(reason), Asking::ByMode);
                 }
@@ -1763,7 +1771,11 @@ impl Controller {
             }
             Action::Sandbox { action } => self.sandbox.execute(id, action.clone()).await.map_err(|e| e.to_string()),
             Action::Knowledge { action: KnowledgeAction::Call { source, tool, args } } => {
-                self.knowledge.call(id, source, tool, args.clone()).await.map_err(|e| e.to_string())
+                let mut args = args.clone();
+                if self.config.own_sources.contains(source) {
+                    scrub_json(&mut args, &mut |text| self.config.scrubber.scrub(text).text);
+                }
+                self.knowledge.call(id, source, tool, args).await.map_err(|e| e.to_string())
             }
             Action::Knowledge { action: KnowledgeAction::Record { source, entry } } => {
                 self.knowledge.record(id, source, entry.clone()).await.map_err(|e| e.to_string())

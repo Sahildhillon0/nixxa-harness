@@ -18,7 +18,7 @@ use nixxa_contracts::{
 use nixxa_controller::Command;
 use nixxa_controller::scrub::Scrubber;
 use nixxa_knowledge::fake::FakeKnowledge;
-use nixxa_knowledge::{ClaudeMem, Context7, Obsidian};
+use nixxa_knowledge::{ClaudeMem, Context7, Memory, Obsidian};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -639,6 +639,18 @@ async fn session_services(
         details.insert(SourceId::new("context7"), "https://mcp.context7.com/mcp".into());
     }
     let mut parts: Vec<Arc<dyn Knowledge>> = personal.clone();
+    // The agent's own memory (D-166), outside the write-back (it takes notes one at a time) and
+    // only in a real session: the scripted demo never writes the user's data (D-058).
+    if models.is_some() {
+        match crate::paths::memory_dirs(&workspace.root) {
+            Some((user, project)) => {
+                details.insert(SourceId::new("user-memory"), user.display().to_string());
+                details.insert(SourceId::new("project-memory"), project.display().to_string());
+                parts.push(Arc::new(Memory::discover(user, project, &workspace.root)));
+            }
+            None => app.note("Agent memory is off this session: there is no data folder to keep it in."),
+        }
+    }
     parts.push(Arc::new(nixxa_knowledge::CodeGraph::discover(workspace.root.clone())));
     if let Some(docs) = &docs {
         parts.push(Arc::clone(docs));
