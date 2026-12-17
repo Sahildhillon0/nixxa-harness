@@ -43,24 +43,24 @@ const QUIT_WINDOW: Duration = Duration::from_secs(2);
 /// How long switching to Auto in This directory waits for the confirming second shift-tab.
 pub(crate) const CONFIRM_AUTO_WINDOW: Duration = Duration::from_secs(5);
 
-/// Which pane keys go to.
+/// Where keys go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Focus {
     Input,
+    /// The transcript: ↑/↓ choose an action's line, pgup/pgdn scroll (D-164).
     Conversation,
-    Activity,
-    /// The terminal pane (`ctrl+t`): typing into the shell, or its own keys after `ctrl+]`.
+    /// The full-screen terminal (`ctrl+t`): typing into the shell, or its own keys after `ctrl+]`.
     Terminal,
 }
 
 impl Focus {
-    /// The next pane `tab` goes to; the terminal only while it is shown.
-    fn next(self, terminal: bool) -> Self {
+    /// Where `tab` goes: between the input and the transcript. The terminal keeps the keys
+    /// while it fills the screen; `ctrl+t` leaves it.
+    fn next(self) -> Self {
         match self {
             Self::Input => Self::Conversation,
-            Self::Conversation => Self::Activity,
-            Self::Activity if terminal => Self::Terminal,
-            Self::Activity | Self::Terminal => Self::Input,
+            Self::Conversation => Self::Input,
+            Self::Terminal => Self::Terminal,
         }
     }
 }
@@ -121,9 +121,11 @@ pub(crate) enum ActivityState {
     Failed,
 }
 
-/// One line in the activity pane.
+/// One action: a line in the transcript, its output under it while expanded.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Activity {
+    /// How many conversation entries came before it: where it sits in the transcript.
+    pub(crate) at: usize,
     pub(crate) request: ActionRequest,
     pub(crate) state: ActivityState,
     pub(crate) observation: Option<Observation>,
@@ -131,7 +133,14 @@ pub(crate) struct Activity {
     pub(crate) auto_approved: bool,
 }
 
-/// Something the activity pane shows between actions: not an action of the agent's.
+/// Where a happening sits in the transcript: after this many conversation entries and actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub(crate) message: usize,
+    pub(crate) action: usize,
+}
+
+/// Something the transcript shows as a line of its own: not an action of the agent's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Happening {
     /// A background job of the agent's ended.
@@ -140,11 +149,6 @@ pub(crate) enum Happening {
     WakeUp { jobs: Vec<nixxa_contracts::JobId> },
     /// No checkpoint could be taken: what it was for can't be undone (D-072).
     NotUndoable { label: String, reason: String },
-    /// The user's undo put the workspace back (D-073).
-    Restored { label: String, paths: usize },
-    /// A secret was replaced before it reached the agent, or sent as it is at the user's choice
-    /// (D-077).
-    Redacted { kind: String, from: String, placeholder: String, sent: bool },
     /// The agent proposed a plan; its steps follow as actions (D-087).
     Plan { summary: String, steps: usize },
     /// A plan ended.
@@ -339,8 +343,11 @@ pub(crate) struct App {
     pub(crate) brain: Option<BrainInfo>,
     pub(crate) sandbox: Option<SandboxCapabilities>,
     pub(crate) sources: Vec<SourceInfo>,
-    /// Ask or Auto (D-052); shift-tab switches.
+    /// Ask, Plan, Auto or LOCKED (D-052, D-083); shift-tab and `m` switch.
     pub(crate) mode: ApprovalMode,
+    /// The mode a session starts in: `default_mode` in config.toml, Auto unless it says
+    /// otherwise (D-163). A new tab, and each session shown in it, starts here.
+    start_mode: ApprovalMode,
     /// Shared with the approval port, which approves by itself while it is on.
     pub(crate) auto: AutoApprove,
     /// Until when a second shift-tab confirms Auto in This directory.
@@ -359,9 +366,13 @@ pub(crate) struct App {
     /// Messages sent while a turn was running, waiting for the controller to start them.
     pub(crate) queued: VecDeque<String>,
     pub(crate) activity: Vec<Activity>,
-    /// The selected activity line; `None` = follow the newest.
+    /// The action chosen in the transcript; `None` = the newest, which `ctrl+o` then expands.
     selected: Option<usize>,
-    /// Lines scrolled up from the bottom of the conversation.
+    /// The actions whose output shows under their line (`ctrl+o`, D-164).
+    pub(crate) expanded: std::collections::BTreeSet<usize>,
+    /// The chosen action moved: the next draw scrolls its line into view.
+    pub(crate) reveal: bool,
+    /// Lines scrolled up from the bottom of the transcript.
     pub(crate) scroll_back: usize,
     pub(crate) input: String,
     /// The chosen line of the suggestion popup.
@@ -424,7 +435,7 @@ pub(crate) struct App {
     pub(crate) terminal: TerminalPane,
     /// Job ends and wake-ups, each with how many actions came before it (where it goes in the
     /// activity pane).
-    pub(crate) happenings: Vec<(usize, Happening)>,
+    pub(crate) happenings: Vec<(Mark, Happening)>,
     /// The badge, presence and alerts (D-069).
     pub(crate) notifications: Notifications,
     /// Whether the running turn was started by the controller for ended jobs.
@@ -463,6 +474,7 @@ impl App {
             sandbox: None,
             sources: Vec::new(),
             mode: ApprovalMode::Ask,
+            start_mode: ApprovalMode::Ask,
             auto: AutoApprove::default(),
             confirm_auto_until: None,
             here: false,
@@ -474,6 +486,8 @@ impl App {
             queued: VecDeque::new(),
             activity: Vec::new(),
             selected: None,
+            expanded: std::collections::BTreeSet::new(),
+            reveal: false,
             scroll_back: 0,
             input: String::new(),
             selected_hint: 0,
@@ -800,6 +814,8 @@ impl App {
                 }
                 self.input.push_str(&text);
                 self.shared = true;
+                // The terminal fills the screen: it steps aside for the message.
+                self.terminal.shown = false;
                 self.focus = Focus::Input;
                 self.notice =
                     Some("The terminal's lines are in your message: edit it as you like; enter sends it.".into());
@@ -897,7 +913,10 @@ impl App {
         self.happenings.clear();
         self.woken = false;
         self.selected = None;
+        self.expanded.clear();
         self.scroll_back = 0;
+        // Each session starts in the configured mode, a resumed one too (D-163).
+        self.set_mode(self.start_mode);
         self.approvals.clear();
         self.pending_command = None;
         self.pending_skill = None;
@@ -950,7 +969,29 @@ impl App {
         self.approvals.push_back(prompt);
     }
 
-    /// Whether the user chose an activity line (else the pane follows the newest).
+    /// The mode sessions in this tab start in (D-163), entered now. Said by the harness, which
+    /// read it from the config; the controller is sent the same mode before its first turn.
+    pub(crate) fn start_in(&mut self, mode: ApprovalMode) {
+        self.start_mode = mode;
+        self.set_mode(mode);
+    }
+
+    /// A happening, placed where it happened in the transcript.
+    fn happened(&mut self, happening: Happening) {
+        let at = Mark { message: self.conversation.len(), action: self.activity.len() };
+        self.happenings.push((at, happening));
+    }
+
+    /// `ctrl+o`: shows the chosen action's output under its line, or folds it (D-164).
+    fn toggle_output(&mut self) {
+        let Some(action) = self.selected() else { return };
+        if !self.expanded.remove(&action) {
+            self.expanded.insert(action);
+        }
+        self.reveal = true;
+    }
+
+    /// Whether the user chose an action in the transcript (else `ctrl+o` takes the newest).
     pub(crate) fn selected_explicitly(&self) -> bool {
         self.selected.is_some()
     }
@@ -992,7 +1033,7 @@ impl App {
             // A stored plan, shown when a session is resumed (a live one comes as PlanProposed).
             Event::Message { message: nixxa_contracts::Message { content: Content::Plan { plan }, .. }, .. } => {
                 let steps = plan.steps.len();
-                self.happenings.push((self.activity.len(), Happening::Plan { summary: plan.summary, steps }));
+                self.happened(Happening::Plan { summary: plan.summary, steps });
             }
             Event::Message { message, .. } => {
                 let Content::Text { text } = message.content else { return };
@@ -1016,6 +1057,7 @@ impl App {
             }
             Event::ActionProposed { request, .. } => {
                 self.activity.push(Activity {
+                    at: self.conversation.len(),
                     request,
                     state: ActivityState::Proposed,
                     observation: None,
@@ -1053,12 +1095,12 @@ impl App {
             }
             Event::JobFinished { job, command, exit_code, status, .. } => {
                 let what = Finished::Job { job: job.to_string(), exit_code, command: command.clone() };
-                self.happenings.push((self.activity.len(), Happening::JobEnded { job, command, exit_code, status }));
+                self.happened(Happening::JobEnded { job, command, exit_code, status });
                 self.finished(what);
             }
             Event::WakeUp { jobs, .. } => {
                 self.woken = true;
-                self.happenings.push((self.activity.len(), Happening::WakeUp { jobs }));
+                self.happened(Happening::WakeUp { jobs });
             }
             Event::TurnDone { .. } => {
                 let woken = std::mem::take(&mut self.woken);
@@ -1077,7 +1119,7 @@ impl App {
             Event::NotUndoable { turn, before, reason } => {
                 let label = self.checkpoint_label(&turn, before.as_ref());
                 self.checkpoints.missing(label.clone(), reason.clone());
-                self.happenings.push((self.activity.len(), Happening::NotUndoable { label, reason }));
+                self.happened(Happening::NotUndoable { label, reason });
             }
             Event::Restored { checkpoint, undone } => {
                 let label = self
@@ -1092,7 +1134,6 @@ impl App {
                     if paths == 1 { "" } else { "s" }
                 );
                 self.conversation.push(Entry { speaker: Speaker::System, text });
-                self.happenings.push((self.activity.len(), Happening::Restored { label, paths }));
                 self.undo = None;
             }
             Event::SecretRedacted { kind, source, placeholder, sent, .. } => {
@@ -1106,18 +1147,17 @@ impl App {
                     format!("Redacted a {kind} in {from}: the agent sees {placeholder} instead.")
                 };
                 self.conversation.push(Entry { speaker: Speaker::System, text });
-                self.happenings.push((self.activity.len(), Happening::Redacted { kind, from, placeholder, sent }));
             }
             Event::SessionEnded { .. } => self.ended = true,
             Event::PlanProposed { plan, .. } => {
                 let steps = plan.steps.len();
-                self.happenings.push((self.activity.len(), Happening::Plan { summary: plan.summary, steps }));
+                self.happened(Happening::Plan { summary: plan.summary, steps });
             }
             Event::PlanStepStarted { .. } => {}
             Event::PlanEnded { outcome, .. } => {
                 let ok = matches!(outcome, PlanOutcome::Finished);
                 let (what, how) = plan_words(&outcome);
-                self.happenings.push((self.activity.len(), Happening::PlanEnded { what, how, ok }));
+                self.happened(Happening::PlanEnded { what, how, ok });
                 if !matches!(outcome, PlanOutcome::Invalid { .. } | PlanOutcome::Feedback) {
                     self.finished(Finished::Plan { finished: ok });
                 }
@@ -1134,7 +1174,13 @@ impl App {
                 let mut observation = Observation::new(request.id.clone(), outcome);
                 observation.duration_ms = duration_ms;
                 let state = if exit_code == Some(0) { ActivityState::Done } else { ActivityState::Failed };
-                self.activity.push(Activity { request, state, observation: Some(observation), auto_approved: false });
+                self.activity.push(Activity {
+                    at: self.conversation.len(),
+                    request,
+                    state,
+                    observation: Some(observation),
+                    auto_approved: false,
+                });
                 self.checks_status = Some(("checks: running".into(), true));
             }
             Event::ChecksEnded { outcome, .. } => {
@@ -1149,7 +1195,7 @@ impl App {
                         ("checks: failing".to_string(), false, format!("{} still failing: {why}", failing.len()))
                     }
                 };
-                self.happenings.push((self.activity.len(), Happening::Checks { text, ok }));
+                self.happened(Happening::Checks { text, ok });
                 if !matches!(outcome, ChecksOutcome::Fixing { .. }) {
                     self.finished(Finished::Checks { green: ok });
                 }
@@ -1350,6 +1396,11 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('t') {
             return self.toggle_terminal();
         }
+        // Over an approval prompt too: an earlier action's output may be the answer.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
+            self.toggle_output();
+            return Vec::new();
+        }
         if let Some((_, view)) = self.plan.as_mut() {
             if let Some(verdict) = view.key(key) {
                 if let Some((prompt, _)) = self.plan.take() {
@@ -1390,10 +1441,7 @@ impl App {
                         return Vec::new();
                     }
                 }
-                self.focus = self.focus.next(self.terminal.shown);
-                if self.focus == Focus::Terminal {
-                    self.terminal.typing = false;
-                }
+                self.focus = self.focus.next();
             }
             KeyCode::BackTab => {
                 self.toggle_mode(Instant::now());
@@ -1401,8 +1449,7 @@ impl App {
             }
             _ => match self.focus {
                 Focus::Input => return self.edit_input(key),
-                Focus::Conversation => self.scroll_conversation(key.code),
-                Focus::Activity => self.move_selection(key.code),
+                Focus::Conversation => self.transcript_key(key.code),
                 Focus::Terminal => return self.terminal_key(key),
             },
         }
@@ -2198,26 +2245,32 @@ impl App {
         Vec::new()
     }
 
-    fn scroll_conversation(&mut self, code: KeyCode) {
+    /// The transcript's keys: ↑/↓ (k/j) choose an action, pgup/pgdn scroll, End returns to
+    /// the newest and the bottom (D-164).
+    fn transcript_key(&mut self, code: KeyCode) {
+        const PAGE: usize = 10;
         match code {
-            KeyCode::Char('k') | KeyCode::Up => self.scroll_back += 1,
-            KeyCode::Char('j') | KeyCode::Down => self.scroll_back = self.scroll_back.saturating_sub(1),
-            KeyCode::End => self.scroll_back = 0,
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::Char('j') | KeyCode::Down => self.move_selection(code),
+            KeyCode::PageUp => self.scroll_back += PAGE,
+            KeyCode::PageDown => self.scroll_back = self.scroll_back.saturating_sub(PAGE),
+            KeyCode::End => {
+                self.selected = None;
+                self.scroll_back = 0;
+            }
             _ => {}
         }
     }
 
+    /// Chooses the action before or after the chosen one; the first press chooses the newest.
     fn move_selection(&mut self, code: KeyCode) {
         let Some(last) = self.activity.len().checked_sub(1) else { return };
-        let current = self.selected().unwrap_or(last);
-        let next = match code {
-            KeyCode::Char('k') | KeyCode::Up => current.saturating_sub(1),
-            KeyCode::Char('j') | KeyCode::Down => (current + 1).min(last),
-            KeyCode::End => last,
-            _ => return,
+        let next = match (self.selected, code) {
+            (None, _) => last,
+            (Some(current), KeyCode::Char('k') | KeyCode::Up) => current.saturating_sub(1),
+            (Some(current), _) => (current + 1).min(last),
         };
-        // Back on the newest line: follow new actions again.
-        self.selected = (next != last).then_some(next);
+        self.selected = Some(next);
+        self.reveal = true;
     }
 }
 
@@ -2362,7 +2415,7 @@ pub(crate) mod tests {
         let fake = delivered(&mut app);
         assert_eq!((fake.bells, fake.desktop.len()), (0, 0), "present: no bell, no desktop");
         assert_eq!(app.notifications.unseen, 1);
-        assert!(matches!(&app.happenings[..], [(0, Happening::JobEnded { exit_code: Some(0), .. })]));
+        assert!(matches!(&app.happenings[..], [(_, Happening::JobEnded { exit_code: Some(0), .. })]));
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.notifications.unseen, 0, "seen once the user presses a key");
     }
@@ -2461,19 +2514,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tab_reaches_the_terminal_only_while_it_is_shown() {
-        let mut app = App::new(true);
-        for want in [Focus::Conversation, Focus::Activity, Focus::Input] {
-            app.handle_key(key(KeyCode::Tab));
-            assert_eq!(app.focus, want);
-        }
+    fn tab_never_leaves_the_full_screen_terminal() {
         let mut app = typing();
         app.handle_key(ctrl(']'));
-        for want in [Focus::Input, Focus::Conversation, Focus::Activity, Focus::Terminal] {
-            app.handle_key(key(KeyCode::Tab));
-            assert_eq!(app.focus, want);
-        }
-        assert!(!app.terminal.typing, "tab into the pane, not into the shell");
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Terminal, "the terminal fills the screen: nothing else to go to");
+        assert!(!app.terminal.typing, "its own keys, not the shell's");
         app.handle_key(key(KeyCode::Char('i')));
         assert!(app.typing_in_terminal());
     }
@@ -2969,7 +3015,6 @@ pub(crate) mod tests {
             "Redacted a aws-access-key in `.env`: the agent sees ‹secret:aws-access-key#3f2a› instead."
         );
         assert!(said[1].starts_with("Sent a github-token in your message as it is, as you chose"), "{}", said[1]);
-        assert_eq!(app.happenings.len(), 2);
     }
 
     #[test]
@@ -3059,12 +3104,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn activity_selection_follows_the_newest_until_moved() {
+    fn the_chosen_action_follows_the_newest_until_moved() {
         let mut app = App::new(true);
-        app.focus = Focus::Activity;
+        app.focus = Focus::Conversation;
         app.apply(Event::ActionProposed { turn: turn(), request: request("a1") });
         app.apply(Event::ActionProposed { turn: turn(), request: request("a2") });
         assert_eq!(app.selected(), Some(1));
+        assert!(!app.selected_explicitly());
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.selected(), Some(1), "the first press chooses the newest");
+        assert!(app.selected_explicitly());
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.selected(), Some(0));
         app.apply(Event::ActionProposed { turn: turn(), request: request("a3") });
@@ -3131,7 +3180,7 @@ pub(crate) mod tests {
         let mut app = App::new(true);
         app.here = true;
         app.mode = ApprovalMode::Plan;
-        app.focus = Focus::Activity;
+        app.focus = Focus::Conversation;
         assert!(app.handle_key(key(KeyCode::Char('m'))).is_empty(), "the first press only asks");
         assert_eq!(app.mode, ApprovalMode::Plan);
         assert!(!app.auto.is_on());
@@ -3268,15 +3317,13 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Focus::Conversation);
         app.handle_key(key(KeyCode::Tab));
-        assert_eq!(app.focus, Focus::Activity);
-        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Focus::Input);
     }
 
     #[test]
     fn shift_tab_cycles_ask_plan_auto() {
         let mut app = App::new(true);
-        assert_eq!(app.mode, ApprovalMode::Ask, "every launch starts in Ask");
+        assert_eq!(app.mode, ApprovalMode::Ask, "an app the harness gave no start mode yet is in Ask");
         assert!(!app.auto.is_on());
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.mode, ApprovalMode::Plan);
@@ -3839,7 +3886,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn restores_and_actions_without_a_checkpoint_show_in_the_panes() {
+    fn restores_and_actions_without_a_checkpoint_show_in_the_transcript() {
         let mut app = with_checkpoints();
         one_turn(&mut app);
         app.apply(Event::NotUndoable {
@@ -3850,10 +3897,43 @@ pub(crate) mod tests {
         let undone = nixxa_contracts::WorkspaceDiff::default();
         app.apply(Event::Restored { checkpoint: nixxa_contracts::CheckpointId::new("c1"), undone });
         assert!(matches!(&app.happenings[0].1, Happening::NotUndoable { reason, .. } if reason == "the store is full"));
-        assert!(
-            matches!(&app.happenings[1].1, Happening::Restored { paths: 0, label } if label.contains("start of the turn"))
-        );
         let note = &app.conversation.last().unwrap().text;
         assert!(note.starts_with("Undone: the workspace is back as it was at the start of the turn"), "{note}");
+    }
+
+    #[test]
+    fn a_tab_starts_in_its_start_mode_and_each_session_shown_returns_to_it() {
+        let mut app = App::new(true);
+        app.start_in(ApprovalMode::Auto);
+        assert_eq!(app.mode, ApprovalMode::Auto);
+        assert!(app.auto.is_on(), "the approvals see Auto from the start");
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.mode, ApprovalMode::Ask);
+        // A resumed session (or the next one) starts as the setting says, not as the last was left.
+        app.start_over();
+        assert_eq!(app.mode, ApprovalMode::Auto);
+        assert!(app.auto.is_on());
+        app.start_in(ApprovalMode::Ask);
+        app.start_over();
+        assert_eq!(app.mode, ApprovalMode::Ask);
+        assert!(!app.auto.is_on());
+    }
+
+    #[test]
+    fn this_directory_starts_in_auto_but_auto_by_hand_still_takes_a_second_press() {
+        let mut app = App::new(true);
+        app.start_in(ApprovalMode::Auto);
+        // The place is chosen after the tab starts (D-163: Auto in every place).
+        app.here = true;
+        assert_eq!(app.mode, ApprovalMode::Auto);
+        assert!(app.auto.is_on());
+        app.handle_key(key(KeyCode::BackTab));
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.mode, ApprovalMode::Plan);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.mode, ApprovalMode::Plan, "the first press only asks");
+        assert!(!app.auto.is_on());
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.mode, ApprovalMode::Auto, "the second press confirms");
     }
 }

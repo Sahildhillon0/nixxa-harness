@@ -1,8 +1,16 @@
 # Modes and approvals
 
-The mode decides when Nixxa asks before the agent acts. The status bar shows the current one.
+The mode decides when Nixxa asks before the agent acts. The status line at the bottom shows the current one.
 
-- `shift-tab` cycles **Ask**, **Plan**, **Auto**.
+Every session starts in **Auto**, in every workplace, **This directory** included. There the status line also shows `host ○ NOT ISOLATED`: commands run on your machine with no sandbox. To start in Ask (or Plan) instead, put this in `config.toml` (`~/.config/nixxa/config.toml` on Linux):
+
+```toml
+default_mode = "ask"   # or "auto" or "plan"
+```
+
+LOCKED can't be a starting mode. If Nixxa can't use the value, or can't read the file, sessions start in Ask and it tells you why. In an editor (ACP) the editor picks the mode, and CI never asks.
+
+- `shift-tab` cycles **Ask**, **Plan**, **Auto**. In This directory, switching into Auto by hand takes a second press within 5 seconds.
 - `m` (when you're not typing) cycles **Ask**, **Plan**, **Auto**, **LOCKED**.
 
 ## The modes
@@ -17,6 +25,7 @@ The mode decides when Nixxa asks before the agent acts. The status bar shows the
 ## What still asks in Auto
 
 - Reading `.env` and similar secret files.
+- Commands your policy lists under `ask_commands`.
 - Every action, while your policy has a problem (bad TOML, an unknown key, an unclosed block). Fix it and check with `ctrl-p`.
 - Changes the agent made to `AGENTS.md`: they don't take effect until you accept them in `ctrl-p`.
 
