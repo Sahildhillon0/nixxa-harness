@@ -88,8 +88,13 @@ pub(crate) fn draw_with_tabs(frame: &mut Frame, app: &mut App, titles: &[String]
 
     if app.terminal.shown {
         // The terminal fills the screen above the keys and the status line until ctrl+t hides
-        // it; an approval prompt waits in the key line, never over the shell (D-164).
+        // it; an approval prompt waits in the key line, never over the shell while keys go to it
+        // (D-164). Once the user leaves the shell (ctrl+]), `y` answers the prompt, so it is
+        // drawn: nothing is approved that isn't on screen.
         draw_terminal(frame, app, theme, body.union(input));
+        if !app.typing_in_terminal() {
+            draw_approval(frame, app, theme, body);
+        }
     } else {
         draw_transcript(frame, app, theme, body);
         draw_input(frame, app, theme, input);
@@ -3080,5 +3085,43 @@ pub(crate) mod tests {
         let text: String =
             status_line(&app, Theme { color: false }).spans.iter().map(|s| s.content.to_string()).collect();
         assert!(!text.contains("budget:"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod full_screen_terminal {
+    use super::tests::screen;
+    use crate::app::App;
+    use crate::app::tests::{ctrl, key};
+    use crossterm::event::KeyCode;
+    use nixxa_contracts::{Action, ActionId, ActionRequest, SandboxAction, Verdict};
+
+    #[test]
+    fn a_prompt_is_drawn_over_the_full_screen_terminal_before_y_can_answer_it() {
+        let mut app = App::new(false);
+        app.handle_key(ctrl('t'));
+        let _ = app.terminal_opened(Ok(()));
+        let request = ActionRequest {
+            id: ActionId::new("a1"),
+            action: Action::Sandbox {
+                action: SandboxAction::Exec {
+                    command: "rm -rf build-here".into(),
+                    cwd: None,
+                    timeout_ms: None,
+                    background: false,
+                },
+            },
+            reason: None,
+        };
+        let (prompt, mut answer) = crate::ports::PendingApproval::for_test(request, "exec asks first");
+        app.ask(prompt);
+        // Typing in the shell: the prompt stays out of the way, and y goes to the shell.
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(!screen(&mut app, 100, 30).contains("rm -rf build-here"));
+        // Out of the shell, y answers the prompt: so it is on screen.
+        app.handle_key(ctrl(']'));
+        assert!(screen(&mut app, 100, 30).contains("rm -rf build-here"), "y must not approve an unseen action");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(answer.try_recv(), Ok(Verdict::Allow));
     }
 }
