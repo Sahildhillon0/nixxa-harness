@@ -204,3 +204,146 @@ async fn an_unknown_model_or_malformed_permission_cannot_authorize_an_action() {
     assert_eq!(editor.next().await["id"], 4);
     editor.close().await;
 }
+
+struct SecretReply;
+
+#[async_trait]
+impl Brain for SecretReply {
+    fn describe(&self) -> BrainInfo {
+        Writer.describe()
+    }
+
+    async fn think(&self, _: Context) -> Result<BrainStream, BrainError> {
+        let text = format!("the key is sk-ant-api03-{}", "x".repeat(40));
+        Ok(Box::pin(futures::stream::iter([
+            Ok(BrainEvent::TextDelta { text: text.clone() }),
+            Ok(BrainEvent::Intent { intent: Intent::Say { text } }),
+            Ok(BrainEvent::Intent { intent: Intent::Done { summary: "end".into() } }),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn streamed_secret_reaches_the_editor_only_as_a_scrubbed_message() {
+    let mut editor = Editor::start(Arc::new(SecretReply)).await;
+    editor.prompt(4).await;
+    let mut chunks = Vec::new();
+    loop {
+        let frame = editor.next().await;
+        assert!(!frame.to_string().contains("sk-ant-"), "raw key reached the editor");
+        if frame["id"] == 4 {
+            break;
+        }
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] == "agent_message_chunk" {
+            chunks.push(update["content"]["text"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(chunks.len(), 1);
+    assert!(chunks[0].starts_with("the key is ‹secret:anthropic-key#"));
+    editor.close().await;
+}
+
+struct TwoWrites(tokio::sync::Notify);
+
+#[async_trait]
+impl Brain for TwoWrites {
+    fn describe(&self) -> BrainInfo {
+        Writer.describe()
+    }
+
+    async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {
+        use futures::StreamExt;
+        if context.messages.last().is_some_and(|m| m.role == nixxa_contracts::Role::Observation) {
+            self.0.notified().await;
+            Writer.think(context).await
+        } else {
+            // Omit Done so the controller asks for a second step in this turn.
+            Ok(Box::pin(Writer.think(context).await?.take(1)))
+        }
+    }
+}
+
+#[tokio::test]
+async fn locking_mid_turn_blocks_the_second_write_but_model_changes_must_wait() {
+    for legacy in [false, true] {
+        let brain = Arc::new(TwoWrites(tokio::sync::Notify::new()));
+        let mut editor = Editor::start(brain.clone()).await;
+        editor.prompt(4).await;
+        let first = editor.next().await;
+        let permission = editor.next().await;
+        assert_eq!(permission["method"], "session/request_permission");
+        editor
+            .send(json!({"id":permission["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}))
+            .await;
+        assert_eq!(editor.next().await["params"]["update"]["status"], "in_progress");
+        assert_eq!(editor.next().await["params"]["update"]["content"][0]["type"], "diff");
+        if legacy {
+            editor.send(json!({"id":5,"method":"session/set_mode","params":{"modeId":"locked"}})).await;
+            assert_eq!(editor.next().await["result"], json!({}));
+        } else {
+            editor.mode("locked").await;
+        }
+        editor.send(json!({"id":6,"method":"session/set_config_option","params":{"configId":"model","value":"scripted:default"}})).await;
+        assert_eq!(editor.next().await["error"]["code"], -32600);
+        brain.0.notify_one();
+        let second = editor.next().await;
+        let call = &second["params"]["update"];
+        assert_eq!(call["kind"], "edit");
+        assert_ne!(call["toolCallId"], first["params"]["update"]["toolCallId"]);
+        let result = editor.next().await;
+        let update = &result["params"]["update"];
+        assert_eq!(update["toolCallId"], call["toolCallId"]);
+        assert_eq!(update["status"], "failed");
+        assert!(update["rawOutput"]["reason"].as_str().unwrap().contains("LOCKED"));
+        assert_eq!(editor.next().await["id"], 4);
+        editor.close().await;
+    }
+}
+
+#[tokio::test]
+async fn mandatory_action_permission_keeps_its_own_card_during_a_plan() {
+    use nixxa_contracts::{ApprovalPort, Asking, Event, Plan, PlanVerdict, Verdict};
+
+    // Keep the simulated approval requests separate from controller startup events.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let ports = events::Ports { key: "s".into(), tx, auto: Default::default() };
+    let (notices, _startup) = mpsc::unbounded_channel();
+    let agent = Agent {
+        settings: Settings::default(),
+        fake: Some(Arc::new(Writer)),
+        initialized: true,
+        sessions: HashMap::new(),
+        notices,
+    };
+    let mut session = Session::new(&agent, "s", std::env::current_dir().unwrap()).await.unwrap();
+    let mut cards = Vec::new();
+    let mut send = |frame: Value| {
+        cards.push(frame);
+        Ok(())
+    };
+    let plan = Plan { summary: "Check the project".into(), steps: vec![] };
+    let proposed = Event::PlanProposed { turn: "t".into(), plan: plan.clone() };
+    session.notice("s", Notice::Event(Box::new(proposed)), 1, &mut send).unwrap();
+    let mut approval = Box::pin(ports.ask_plan(&plan));
+    assert!(futures::poll!(&mut approval).is_pending());
+    session.notice("s", rx.try_recv().unwrap().1, 2, &mut send).unwrap();
+    session.pending.take().unwrap().1.send(true).unwrap();
+    assert_eq!(approval.await, PlanVerdict::Approved(plan));
+    let request = ActionRequest {
+        id: "sensitive-read".into(),
+        action: Action::Sandbox { action: SandboxAction::ReadFile { path: ".env".into() } },
+        reason: None,
+    };
+    let mut ask = Box::pin(ports.ask(&request, "secret file", Asking::Always));
+    assert!(futures::poll!(&mut ask).is_pending());
+    session.notice("s", rx.try_recv().unwrap().1, 3, &mut send).unwrap();
+    session.pending.take().unwrap().1.send(false).unwrap();
+    assert!(matches!(ask.await, Verdict::Deny(_)));
+    let plan_id = &cards[0]["params"]["update"]["toolCallId"];
+    assert!(plan_id.is_string());
+    assert_eq!(cards[2]["params"]["toolCall"]["toolCallId"], *plan_id);
+    assert_eq!(cards[3]["params"]["toolCall"]["toolCallId"], "sensitive-read");
+    session.commands.send(Command::Shutdown).await.unwrap();
+    session.task.await.unwrap();
+}

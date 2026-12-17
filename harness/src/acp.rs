@@ -170,7 +170,9 @@ impl Agent {
         let Some(session) = self.sessions.get_mut(key) else {
             return Some(error(id, -32602, "Unknown session"));
         };
-        if session.prompt.is_some() {
+        let changing_mode =
+            method == "session/set_mode" || (method == "session/set_config_option" && params["configId"] == "mode");
+        if session.prompt.is_some() && !changing_mode {
             return Some(error(id, -32600, "Turn already in progress"));
         }
         if method != "session/prompt" {

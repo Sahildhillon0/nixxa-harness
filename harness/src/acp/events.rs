@@ -18,7 +18,12 @@ use crate::ports::AutoApprove;
 
 pub(super) enum Notice {
     Event(Box<Event>),
-    Permission(Value, oneshot::Sender<bool>),
+    Permission(Subject, oneshot::Sender<bool>),
+}
+
+pub(super) enum Subject {
+    Action(Value),
+    Plan(Value),
 }
 
 pub(super) struct Ports {
@@ -29,14 +34,18 @@ pub(super) struct Ports {
 
 impl EventSink for Ports {
     fn emit(&self, event: Event) {
+        // ACP can't retract raw deltas. Only the complete Message has been scrubbed.
+        if matches!(event, Event::TextDelta { .. }) {
+            return;
+        }
         let _ = self.tx.send((self.key.clone(), Notice::Event(Box::new(event))));
     }
 }
 
 impl Ports {
-    async fn permission(&self, call: Value) -> bool {
+    async fn permission(&self, subject: Subject) -> bool {
         let (tx, rx) = oneshot::channel();
-        self.tx.send((self.key.clone(), Notice::Permission(call, tx))).is_ok() && matches!(rx.await, Ok(true))
+        self.tx.send((self.key.clone(), Notice::Permission(subject, tx))).is_ok() && matches!(rx.await, Ok(true))
     }
 }
 
@@ -48,13 +57,21 @@ impl ApprovalPort for Ports {
         }
         let mut call = tool(request);
         call["content"] = json!([text(reason), text(&call["rawInput"].to_string())]);
-        if self.permission(call).await { Verdict::Allow } else { Verdict::Deny("Not approved by editor".into()) }
+        if self.permission(Subject::Action(call)).await {
+            Verdict::Allow
+        } else {
+            Verdict::Deny("Not approved by editor".into())
+        }
     }
 
     async fn ask_plan(&self, plan: &Plan) -> PlanVerdict {
         let call = json!({"title":format!("Approve entire plan: {}",plan.summary),
             "kind":"think","status":"pending","rawInput":plan,"content":[text(&json!(plan).to_string())]});
-        if self.permission(call).await { PlanVerdict::Approved(plan.clone()) } else { PlanVerdict::Rejected }
+        if self.permission(Subject::Plan(call)).await {
+            PlanVerdict::Approved(plan.clone())
+        } else {
+            PlanVerdict::Rejected
+        }
     }
 }
 
@@ -93,12 +110,11 @@ pub(super) struct View {
     actions: HashMap<ActionId, Action>,
     plan: Option<Plan>,
     plan_call: Option<String>,
-    streamed: bool,
 }
 
 impl View {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, actions: HashMap::new(), plan: None, plan_call: None, streamed: false }
+        Self { root, actions: HashMap::new(), plan: None, plan_call: None }
     }
 
     // Use the controller's inputs and observations only. In particular, don't open
@@ -159,14 +175,19 @@ impl Session {
         let view = &mut self.view;
         let event = match notice {
             Notice::Event(e) => *e,
-            Notice::Permission(mut call, reply) => {
+            Notice::Permission(subject, reply) => {
                 if self.cancelled || reply.is_closed() {
                     return Ok(());
                 }
                 let id = json!(format!("permission-{sequence}"));
-                if let Some(plan) = &view.plan_call {
-                    call["toolCallId"] = json!(plan);
-                }
+                let call = match subject {
+                    Subject::Action(call) => call,
+                    Subject::Plan(mut call) => {
+                        let Some(plan) = &view.plan_call else { return Ok(()) };
+                        call["toolCallId"] = json!(plan);
+                        call
+                    }
+                };
                 self.pending = Some((id.clone(), reply));
                 return send(json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission",
                 "params":{"sessionId":key,"toolCall":call,"options":[
@@ -178,15 +199,9 @@ impl Session {
         let message =
             |text: String| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
         match event {
-            Event::TextDelta { text, .. } => {
-                view.streamed = true;
-                update(message(text))
-            }
             Event::Message { message: m, .. } if m.role == Role::Agent => {
                 if let Content::Text { text } = m.content {
-                    if !std::mem::take(&mut view.streamed) {
-                        update(message(text))?;
-                    }
+                    update(message(text))?;
                 }
                 Ok(())
             }
@@ -234,7 +249,6 @@ impl Session {
             }
             Event::Error { message: why, .. } => update(message(format!("Nixxa: {why}"))),
             Event::TurnDone { .. } => {
-                view.streamed = false;
                 self.pending = None;
                 if let Some(id) = self.prompt.take() {
                     send(success(&id, json!({"stopReason":if self.cancelled {"cancelled"}else{"end_turn"}})))?;
