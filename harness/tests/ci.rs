@@ -117,4 +117,33 @@ fn patch_redaction_prevents_success_and_publication() {
     assert_eq!(output.status.code(), Some(1));
     let patch = fs::read_to_string(scratch.0.join("repo/.nixxa-ci/changes.patch")).unwrap();
     assert!(!patch.contains(KEY) && patch.contains("anthropic-key"));
+    let summary = fs::read_to_string(scratch.0.join("repo/.nixxa-ci/summary.md")).unwrap();
+    assert!(summary.starts_with("## Nixxa CI: failed"), "{summary}");
+}
+
+#[test]
+fn the_action_can_stage_a_binary_patch_byte_for_byte() {
+    let scratch = Scratch::new("binary");
+    let repo = scratch.0.join("repo");
+    let bytes = [0, 255, 128, 13, 10, 42];
+    fs::write(repo.join("image.bin"), bytes).unwrap();
+    let output = scratch.run().args(["hi", "--steps", "3"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let applied =
+        Command::new("git").current_dir(&repo).args(["apply", "--cached", ".nixxa-ci/changes.patch"]).output().unwrap();
+    assert!(applied.status.success(), "{applied:?}");
+    let staged = Command::new("git").current_dir(repo).args(["show", ":image.bin"]).output().unwrap();
+    assert!(staged.status.success());
+    assert_eq!(staged.stdout, bytes);
+}
+
+#[test]
+fn binary_encoding_cannot_hide_a_key_from_the_publication_check() {
+    let scratch = Scratch::new("binary-secret");
+    let repo = scratch.0.join("repo");
+    fs::write(repo.join("blob.bin"), [&[0, 255][..], KEY.as_bytes()].concat()).unwrap();
+    let output = scratch.run().args(["hi", "--steps", "3"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(fs::read(repo.join(".nixxa-ci/changes.patch")).unwrap().is_empty());
+    assert!(fs::read_to_string(repo.join(".nixxa-ci/summary.md")).unwrap().starts_with("## Nixxa CI: failed"));
 }

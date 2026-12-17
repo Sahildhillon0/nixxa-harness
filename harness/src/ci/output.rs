@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 
 use nixxa_contracts::{Event, SessionRecord, Timestamp, Verdict};
-use nixxa_controller::scrub::Scrubber;
+use nixxa_controller::scrub::{Scrubbed, Scrubber};
 use serde_json::Value;
 
 use super::Run;
@@ -68,12 +68,14 @@ impl Files {
         let export = audit::build(record, timestamp);
         audit::verify(&export.jsonl).map_err(|e| e.to_string())?;
         self.audit.write_all(export.jsonl.as_bytes()).map_err(|e| e.to_string())?;
-        let diff = diff(&record.info.workspace.root, &self.exclude)
+        let patch = diff(&record.info.workspace.root, &self.exclude, &self.scrubber)
             .map_err(|e| format!("git diff failed (run in a Git workspace): {e}"))?;
-        let patch = self.scrubber.scrub(&diff);
         self.patch.write_all(patch.text.as_bytes()).map_err(|e| e.to_string())?;
         let denied = record.actions.iter().filter(|a| matches!(a.verdict, Verdict::Deny(_))).count();
-        let result = if status == ExitCode::SUCCESS {
+        let blocked = !patch.found.is_empty();
+        let result = if blocked {
+            "failed: possible secrets in patch"
+        } else if status == ExitCode::SUCCESS {
             "completed"
         } else if status == ExitCode::from(3) {
             "stopped at budget"
@@ -92,8 +94,8 @@ impl Files {
             export.head
         )
         .map_err(|e| e.to_string())?;
-        if !patch.found.is_empty() {
-            return Err("patch contains possible secrets; redacted and refusing publication".into());
+        if blocked {
+            return Err("patch contains possible secrets; refusing publication".into());
         }
         Ok(())
     }
@@ -109,7 +111,7 @@ fn clean(value: &mut Value, scrubber: &Scrubber) {
 }
 
 /// A throwaway index makes new, non-ignored files visible without staging anything.
-fn diff(root: &Path, exclude: &[PathBuf]) -> io::Result<String> {
+fn diff(root: &Path, exclude: &[PathBuf], scrubber: &Scrubber) -> io::Result<Scrubbed> {
     let root = root.canonicalize()?;
     let dir = std::env::temp_dir().join(format!("nixxa-ci-index-{}", std::process::id()));
     fs::create_dir(&dir)?;
@@ -144,8 +146,17 @@ fn diff(root: &Path, exclude: &[PathBuf]) -> io::Result<String> {
             }
         }
         checked(&mut add)?;
-        let bytes = checked(git().args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--", "."]))?;
-        String::from_utf8(bytes).map_err(|_| io::Error::other("patch isn't UTF-8"))
+        let render =
+            |mode: &str| checked(git().args(["diff", mode, "--no-ext-diff", "--no-textconv", "--no-color", "--", "."]));
+        let patch = String::from_utf8(render("--binary")?).map_err(|_| io::Error::other("patch isn't UTF-8"))?;
+        if !patch.contains("\nGIT binary patch\n") {
+            return Ok(scrubber.scrub(&patch));
+        }
+        // Git compresses and encodes binary hunks. Inspect the unencoded changes instead;
+        // replacing bytes in a binary patch would corrupt it, so withhold the whole patch on a hit.
+        let raw = render("--text")?;
+        let found = scrubber.find(&String::from_utf8_lossy(&raw));
+        Ok(Scrubbed { text: if found.is_empty() { patch } else { String::new() }, found })
     })();
     fs::remove_dir_all(dir)?;
     result

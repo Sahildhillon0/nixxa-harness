@@ -67,13 +67,16 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Run, Strin
 
 impl Run {
     pub(super) fn policy(&self, root: &Path) -> Result<ProjectPolicy, String> {
-        let mut sources = Sources::read(Some(root), user_file().as_deref());
+        self.layer(Sources::read(Some(root), user_file().as_deref()))
+    }
+
+    fn layer(&self, mut sources: Sources) -> Result<ProjectPolicy, String> {
         if !sources.notes.is_empty() {
             return Err("incomplete AGENTS.md search; refusing unattended work".into());
         }
         // Use the normal Stage 14 parser for units, positivity, duplicates and strictest-wins.
         let extra = format!(
-            "```nixxa-policy\nprotect = [\"**/.git\", \".github\", \".gitattributes\", \".gitmodules\"]\n\
+            "```nixxa-policy\nprotect = [\"**/.git\", \".github\", \"**/.gitattributes\", \"**/.gitmodules\"]\n\
              ask_read = [\"**/.git\"]\n[budgets]\n{}```",
             self.budgets
         );
@@ -121,6 +124,19 @@ impl ApprovalPort for Approvals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_metadata_is_protected_at_every_depth_without_blocking_ordinary_files() {
+        let run = parse(["--ci", "--task", "edit", "--steps", "2"].into_iter().map(String::from)).unwrap();
+        let policy = run.layer(Sources::default()).unwrap();
+        for prefix in ["", "sub/", "sub/vendor/"] {
+            for file in [".gitattributes", ".gitmodules", ".git/config"] {
+                let path = format!("{prefix}{file}");
+                assert!(policy.protecting(&path).is_some(), "{path}");
+            }
+            assert!(policy.protecting(&format!("{prefix}.gitmodules.example")).is_none());
+        }
+    }
 
     #[tokio::test]
     async fn only_explicit_file_authority_answers_a_mode_question_never_a_mandatory_one() {

@@ -56,7 +56,7 @@ No one can answer a prompt, so **anything that would ask is denied** and recorde
 
 - `--allow-edits` switches the run to Auto and pre-authorizes ordinary file operations: **reads**, directory listings, writes and patches. Without it, even reading a file that needs approval is denied.
 - Mandatory prompts (things your policy always asks about), plans and shell commands stay denied, even with `--allow-edits`. Nixxa tells the model to stick to file tools.
-- CI also protects `.git`, `.github`, `.gitattributes` and `.gitmodules`, on top of your project's own rules. If the sandbox can't fully protect them, the run fails.
+- CI also protects `.git`, `.gitattributes` and `.gitmodules` at every depth and `.github` at the checkout root, on top of your project's own rules. If the sandbox can't fully protect them, the run fails.
 - Nothing runs on the host. If the sandbox isn't available, the run fails.
 
 See [modes-and-approvals.md](modes-and-approvals.md).
@@ -91,10 +91,12 @@ CI never opens the model picker and never saves a model choice. `GOOGLE_API_KEY`
 |---|---|
 | events (`--events` or stdout) | One JSON event per line, with secrets scrubbed. Streaming text fragments are left out. Each complete message is included. |
 | `audit.jsonl` | Hash-chained audit log. Check it with `nixxa --verify <dir>/audit.jsonl`. A removed or edited line will show up. |
-| `changes.patch` | Unified diff of the workspace against `HEAD`, including new files that aren't ignored. Changes that were already there before the run are included too, so start from a clean checkout. |
+| `changes.patch` | Git diff against `HEAD`, including binary changes and new files that aren't ignored. Existing changes are included too, so start from a clean checkout. |
 | `summary.md` | The result (completed, stopped at budget, failed), the action and denial counts, the patch size and redactions, and the audit's record count and SHA-256 head. |
 
-If the patch looks like it contains a secret, that secret is redacted and the run reports an error so the patch isn't published. Treat every artifact as private. Store the audit head from the summary somewhere separate so you can check the log later. See [audit-and-replay.md](audit-and-replay.md).
+If the scan finds a possible secret, the summary reports failure, the run exits 1 and the Action publishes no patch. Text-only patches keep redacted placeholders. When a patch includes binary changes, Nixxa scans the unencoded diff and leaves the entire patch file empty on a match. The scan cannot reliably detect secrets encoded inside a file.
+
+Treat every artifact as private. Store the audit head from the summary somewhere separate so you can check the log later. See [audit-and-replay.md](audit-and-replay.md).
 
 ## GitHub Action
 
