@@ -58,6 +58,20 @@ named `bubblewrap (rlimits only, no cgroup)`). It reports `isolated: true` only 
 namespaces, Landlock and seccomp are all active; a kernel without Landlock runs degraded and
 the backend name says so. Decisions: D-040 to D-046, D-061 to D-063, D-066, D-119 to D-121.
 
+**The container fallback (D-175 to D-177):** `BwrapSandbox::in_container` runs the same daemon
+in podman or docker instead of bubblewrap; `src/container.rs` finds the engine (podman first,
+only one that answers `info`), checks the image is local (never pulled) and the daemon is static
+(`scripts/build-static-daemon.sh` builds `nixxa-sandboxd-static`), and builds the `run`
+arguments: `--rm -i`, `--network none`, `--read-only`, `--cap-drop ALL`, `no-new-privileges`,
+`--pids-limit`, memory and CPU limits, the workspace owner's uid (`--userns keep-id` with rootless
+podman), and bind mounts for the workspace, the protected paths (read-only over themselves), the
+daemon and the proxy's socket directory. A path with a comma, double quote or line break is
+refused rather than quoted into `--mount`. Containers are labelled `nixxa.sandbox`, removed
+before the daemon's input closes, and reaped at start-up when their Nixxa is gone. Weaker than
+bubblewrap: the engine is trusted as well as the kernel, and image contents are the user's.
+Run `sandbox/tests/container.rs` with `NIXXA_CONTAINER_DAEMON=<static daemon>` and
+`NIXXA_CONTAINER_IMAGE=<local image>`; without them it says `SKIPPED`.
+
 **Language servers (D-119 to D-121):** `Diagnostics`, `Definition`, `References` and `Hover` are
 answered by an LSP client (`src/lsp/`) on the sandbox's side of the protocol: inside
 `nixxa-sandboxd` for `BwrapSandbox` (VERSION 6) and in the process for `HostSandbox`, so a

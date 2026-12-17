@@ -206,9 +206,8 @@ struct Inner {
     workspace: PathBuf,
     checkpoints: Option<crate::checkpoint::Checkpoints>,
     daemon: PathBuf,
-    bwrap: PathBuf,
-    /// `systemd-run` and the runtime dir, when the sandbox gets a cgroup scope.
-    scope: Option<(PathBuf, Option<PathBuf>)>,
+    /// How the daemon is started: bubblewrap, or a container (D-175).
+    launch: Launch,
     config: BwrapConfig,
     /// The live daemon. Locked only to start or replace it, never while waiting for a reply.
     conn: Mutex<Option<Arc<Conn>>>,
@@ -238,6 +237,40 @@ struct Inner {
     protected: StdMutex<(crate::protect::Rules, Vec<(String, PathBuf)>)>,
 }
 
+/// What starts the daemon.
+enum Launch {
+    /// bubblewrap, under `systemd-run` and the runtime dir when the sandbox gets a cgroup scope.
+    Bwrap { bwrap: PathBuf, scope: Option<(PathBuf, Option<PathBuf>)> },
+    /// A podman or docker container (D-175).
+    Container(crate::container::Container),
+}
+
+/// Containers started by this process so far, for unique names.
+static CONTAINERS: AtomicU64 = AtomicU64::new(0);
+
+/// The container a daemon runs in. Killing the engine's command doesn't stop the container, so
+/// it is removed (`rm -f`) when its daemon is killed or this is dropped (a failed start too),
+/// once.
+struct Removal {
+    container: crate::container::Container,
+    name: String,
+    done: AtomicBool,
+}
+
+impl Removal {
+    fn remove(&self) {
+        if !self.done.swap(true, Ordering::Relaxed) {
+            self.container.remove(&self.name);
+        }
+    }
+}
+
+impl Drop for Removal {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
 type Jobs = Arc<StdMutex<HashMap<JobId, Instant>>>;
 type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Reply>>>>;
 /// The open terminals' streams, by id.
@@ -261,10 +294,17 @@ struct Conn {
     /// False once either pipe has failed.
     alive: Arc<AtomicBool>,
     tasks: [tokio::task::AbortHandle; 2],
+    /// The daemon's container, when it runs in one.
+    container: Option<Removal>,
 }
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        // The container first: once the writer task or the engine's command ends, the daemon
+        // sees its input close and exits, and the engine's own removal (`--rm`) would race ours.
+        if let Some(container) = &self.container {
+            container.remove();
+        }
         self.tasks.iter().for_each(|task| task.abort());
     }
 }
@@ -273,6 +313,26 @@ impl BwrapSandbox {
     /// Checks the workspace, the daemon binary and `bwrap` exist, and whether a cgroup scope is
     /// possible. The daemon starts on first use.
     pub fn new(config: BwrapConfig) -> Result<Self, SandboxError> {
+        let bwrap = find(&config.bwrap, &config.search_path).ok_or_else(|| {
+            SandboxError::Unavailable(
+                "bubblewrap (`bwrap`) is not installed; install it, e.g. `pacman -S bubblewrap`".into(),
+            )
+        })?;
+        let scope = if config.cgroup { probe_scope(&config) } else { None };
+        Self::build(config, Launch::Bwrap { bwrap, scope })
+    }
+
+    /// The same daemon in a podman or docker container instead of bubblewrap (D-175). The
+    /// daemon must be a static Linux build (D-176); `container` comes from
+    /// [`crate::container::detect`]. Containers left by a Nixxa that is gone are removed first.
+    pub fn in_container(config: BwrapConfig, container: crate::container::Container) -> Result<Self, SandboxError> {
+        crate::container::check_static_daemon(&config.daemon).map_err(SandboxError::Unavailable)?;
+        container.check_image().map_err(SandboxError::Unavailable)?;
+        container.reap(&|pid| std::path::Path::new("/proc").join(pid.to_string()).exists());
+        Self::build(config, Launch::Container(container))
+    }
+
+    fn build(config: BwrapConfig, launch: Launch) -> Result<Self, SandboxError> {
         let workspace = config
             .workspace
             .canonicalize()
@@ -283,12 +343,6 @@ impl BwrapSandbox {
         let daemon = config.daemon.canonicalize().map_err(|err| {
             SandboxError::Unavailable(format!("the sandbox daemon {}: {err}", config.daemon.display()))
         })?;
-        let bwrap = find(&config.bwrap, &config.search_path).ok_or_else(|| {
-            SandboxError::Unavailable(
-                "bubblewrap (`bwrap`) is not installed; install it, e.g. `pacman -S bubblewrap`".into(),
-            )
-        })?;
-        let scope = if config.cgroup { probe_scope(&config) } else { None };
         let events = broadcast::channel(crate::events::CAPACITY).0;
         // The proxy's private directory goes where the user's runtime files do.
         let base = config.runtime_dir.clone().unwrap_or_else(std::env::temp_dir);
@@ -300,8 +354,7 @@ impl BwrapSandbox {
                 checkpoints,
                 workspace,
                 daemon,
-                bwrap,
-                scope,
+                launch,
                 config,
                 conn: Mutex::new(None),
                 foreground: Mutex::new(()),
@@ -322,7 +375,11 @@ impl BwrapSandbox {
     /// Whether the sandbox runs in a cgroup v2 scope (memory and process limits for the whole
     /// sandbox), rather than with per-process rlimits only.
     pub fn has_cgroup(&self) -> bool {
-        self.inner.scope.is_some()
+        match &self.inner.launch {
+            Launch::Bwrap { scope, .. } => scope.is_some(),
+            // The engine puts every container in a cgroup with the memory and process limits.
+            Launch::Container(_) => true,
+        }
     }
 
     fn checkpoints(&self) -> Result<&crate::checkpoint::Checkpoints, SandboxError> {
@@ -438,8 +495,23 @@ impl Inner {
     /// that now goes through a symbolic link is left out (and logged): no sandbox process runs
     /// while the daemon starts, so what is checked here is what bubblewrap mounts.
     fn protected_mounts(&self) -> Vec<String> {
+        let (pinned, kept) = self.protected_paths();
+        let mut args = Vec::new();
+        for above in pinned {
+            let host = host_str(&self.workspace.join(&above));
+            args.extend(["--bind-try".into(), host, format!("/workspace/{above}")]);
+        }
+        for (rel, host) in kept {
+            args.extend(["--ro-bind-try".into(), host_str(&host), format!("/workspace/{rel}")]);
+        }
+        args
+    }
+
+    /// The protected paths to mount: the directories above them (relative), shallowest first,
+    /// and each path with its host path. Paths that now go through a symbolic link are left out.
+    fn protected_paths(&self) -> (Vec<String>, Vec<(String, PathBuf)>) {
         let protected = self.protected.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let kept: Vec<&(String, PathBuf)> = protected
+        let kept: Vec<(String, PathBuf)> = protected
             .1
             .iter()
             .filter(|(rel, _)| {
@@ -453,6 +525,7 @@ impl Inner {
                 }
                 linkless
             })
+            .cloned()
             .collect();
         let mut pinned: Vec<String> = Vec::new();
         for (rel, _) in &kept {
@@ -464,42 +537,69 @@ impl Inner {
                 }
             }
         }
-        let mut args = Vec::new();
+        (pinned, kept)
+    }
+
+    /// What a container run mounts and limits (D-175): the workspace, the protected paths as
+    /// bubblewrap mounts them, the daemon and the proxy's directory read-only.
+    fn container_run(&self, name: String) -> crate::container::Run {
+        use crate::container::Bind;
+        let mut binds = vec![Bind { host: self.workspace.clone(), inside: "/workspace".into(), read_only: false }];
+        let (pinned, kept) = self.protected_paths();
         for above in pinned {
-            let host = host_str(&self.workspace.join(&above));
-            args.extend(["--bind-try".into(), host, format!("/workspace/{above}")]);
+            let inside = format!("/workspace/{above}");
+            binds.push(Bind { host: self.workspace.join(&above), inside, read_only: false });
         }
         for (rel, host) in kept {
-            args.extend(["--ro-bind-try".into(), host_str(host), format!("/workspace/{rel}")]);
+            binds.push(Bind { host, inside: format!("/workspace/{rel}"), read_only: true });
         }
-        args
+        binds.push(Bind { host: self.daemon.clone(), inside: DAEMON_INSIDE.into(), read_only: true });
+        if let Some(dir) = self.proxy.dir() {
+            binds.push(Bind { host: dir.to_path_buf(), inside: PROXY_INSIDE.into(), read_only: true });
+        }
+        crate::container::Run {
+            name,
+            user: crate::container::owner_of(&self.workspace),
+            binds,
+            memory: self.config.memory_max,
+            pids: self.config.pids_max,
+            daemon: DAEMON_INSIDE.into(),
+            tmpfs: vec!["/tmp".into(), TERMINAL_HOME.into()],
+        }
     }
 
     /// Starts the daemon and does the handshake.
     async fn spawn(&self) -> Result<Conn, SandboxError> {
-        let mut cmd = match &self.scope {
-            Some((systemd_run, runtime_dir)) => {
+        let mut removal = None;
+        let mut cmd = match &self.launch {
+            Launch::Bwrap { bwrap, scope: Some((systemd_run, runtime_dir)) } => {
                 let mut cmd = Command::new(systemd_run);
                 cmd.env_clear().args(["--user", "--scope", "--quiet", "--collect"]);
-                cmd.args(scope_properties(&self.config)).arg("--").arg(&self.bwrap);
+                cmd.args(scope_properties(&self.config)).arg("--").arg(bwrap);
                 if let Some(dir) = runtime_dir {
                     cmd.env("XDG_RUNTIME_DIR", dir);
                 }
+                cmd.args(self.bwrap_args());
                 cmd
             }
-            None => {
-                let mut cmd = Command::new(&self.bwrap);
-                cmd.env_clear();
+            Launch::Bwrap { bwrap, scope: None } => {
+                let mut cmd = Command::new(bwrap);
+                cmd.env_clear().args(self.bwrap_args());
+                cmd
+            }
+            Launch::Container(container) => {
+                let n = CONTAINERS.fetch_add(1, Ordering::Relaxed) + 1;
+                let name = crate::container::name(std::process::id(), n);
+                let args = container.run_args(&self.container_run(name.clone())).map_err(SandboxError::Unavailable)?;
+                let mut cmd = Command::from(container.command());
+                cmd.args(args);
+                removal = Some(Removal { container: container.clone(), name, done: AtomicBool::new(false) });
                 cmd
             }
         };
-        cmd.args(self.bwrap_args())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut child =
-            cmd.spawn().map_err(|err| SandboxError::Unavailable(format!("could not start bubblewrap: {err}")))?;
+            cmd.spawn().map_err(|err| SandboxError::Unavailable(format!("could not start the sandbox: {err}")))?;
         let (Some(mut stdin), Some(mut stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -512,6 +612,15 @@ impl Inner {
         let mut limits = self.config.limits();
         limits.job_prefix = if generation == 1 { String::new() } else { format!("{generation}-") };
         limits.network = self.proxy.policy() != NetworkPolicy::Off;
+        if let Launch::Container(container) = &self.launch {
+            // A container without a user namespace of its own (rootful docker) shares the host's
+            // count of the user's processes, so an `RLIMIT_NPROC` would count the user's desktop
+            // too: the engine's `--pids-limit` caps the container's processes instead (D-175).
+            // Rootless podman has its own namespace, where the limit counts the sandbox alone.
+            if !container.rootless {
+                limits.rlimits.nproc = u64::MAX;
+            }
+        }
         if limits.network {
             self.proxy.serve().map_err(SandboxError::Unavailable)?;
         }
@@ -566,6 +675,7 @@ impl Inner {
             next_id: AtomicU64::new(1),
             alive,
             tasks: [writer.abort_handle(), reader.abort_handle()],
+            container: removal,
         })
     }
 
@@ -634,6 +744,9 @@ impl Conn {
 
     fn kill(&self) {
         self.alive.store(false, Ordering::Relaxed);
+        if let Some(container) = &self.container {
+            container.remove();
+        }
         if let Ok(mut child) = self.child.lock() {
             let _ = child.start_kill();
         }
@@ -976,7 +1089,9 @@ impl Sandbox for BwrapSandbox {
     fn capabilities(&self) -> SandboxCapabilities {
         let landlock = self.inner.landlock.load(Ordering::Relaxed);
         let seccomp = self.inner.seccomp.load(Ordering::Relaxed);
-        let mut backend = if self.has_cgroup() {
+        let mut backend = if let Launch::Container(container) = &self.inner.launch {
+            container.backend_name()
+        } else if self.has_cgroup() {
             "bubblewrap".to_string()
         } else {
             "bubblewrap (rlimits only, no cgroup)".to_string()
