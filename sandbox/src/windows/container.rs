@@ -248,7 +248,7 @@ impl Container {
         startup.lpAttributeList = attributes.list();
         // SAFETY: zeroed is a valid PROCESS_INFORMATION for an out parameter.
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        let cwd = wide(cwd.as_os_str());
+        let cwd = wide(crate::winplan::plain_dir(cwd).as_os_str());
         // SAFETY: every pointer is valid for the call; `line` is mutable as CreateProcessW requires;
         // only the three handles in the attribute list are inherited.
         check("starting the command", unsafe {

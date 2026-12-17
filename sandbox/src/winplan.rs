@@ -3,7 +3,7 @@
 //! workspace-relative paths are refused, the AppContainer profile's name, and the Job Object
 //! limits. `windows.rs` turns them into Win32 calls; nothing here touches the OS.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -144,6 +144,18 @@ fn check_part(part: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `dir` without the `\\?\` prefix `canonicalize` puts on a drive path. `cmd.exe` refuses a prefixed
+/// path as its current directory and starts in the Windows directory instead, where the
+/// container can't write. A path on a share (`\\?\UNC\...`) is left as it is: `cmd.exe` can't use it
+/// either way.
+pub(crate) fn plain_dir(dir: &Path) -> PathBuf {
+    let Some(text) = dir.to_str() else { return dir.to_path_buf() };
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => dir.to_path_buf(),
+    }
+}
+
 /// The AppContainer profile name for a workspace: the same workspace (compared ignoring case,
 /// as NTFS does) gets the same profile, so a crashed run's profile is reused, not piled up.
 /// At most 64 characters, as `CreateAppContainerProfile` requires.
@@ -204,6 +216,14 @@ impl JobPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drive_path_loses_its_verbatim_prefix_and_nothing_else_changes() {
+        assert_eq!(plain_dir(Path::new(r"\\?\C:\Users\me\work")), Path::new(r"C:\Users\me\work"));
+        assert_eq!(plain_dir(Path::new(r"C:\Users\me\work")), Path::new(r"C:\Users\me\work"));
+        assert_eq!(plain_dir(Path::new(r"\\?\UNC\server\share")), Path::new(r"\\?\UNC\server\share"));
+        assert_eq!(plain_dir(Path::new("/tmp/work")), Path::new("/tmp/work"));
+    }
 
     /// `CommandLineToArgvW`'s rules (after the program name), the reader every C program uses.
     fn argv(line: &str) -> Vec<String> {
