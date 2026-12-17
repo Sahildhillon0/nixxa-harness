@@ -14,6 +14,13 @@ Linux, macOS and Windows. See
 
 ## Current stage
 
+**Stage 16 PR E, the container fallback sandbox (D-175 to D-177).** `sandbox/src/container.rs`
+plans a podman or docker run of a static `nixxa-sandboxd` (engine detection, `run` arguments,
+mount specs, the static-daemon check, a reaper); `BwrapSandbox::in_container` starts it with the
+existing client. The harness uses it on Linux only when `bwrap` is missing, and labels it
+`container (<engine>)`. Tests: `sandbox/tests/container.rs` (conformance and each guarantee) with
+`NIXXA_CONTAINER_DAEMON` and `NIXXA_CONTAINER_IMAGE`. Not yet on macOS and Windows.
+
 **Stage 15, editor and CI: done.**
 - `nixxa acp` (D-155 to D-157): Nixxa as an ACP agent over stdio JSON-RPC. Prompts become turns,
   events become session updates (messages, tool calls with diffs, plans), approvals become the

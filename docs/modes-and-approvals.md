@@ -14,6 +14,8 @@ The mode decides when Nixxa asks before the agent acts. The status bar shows the
 | Auto | The agent works without asking, except for the cases below |
 | LOCKED | Talk and read only. Writes, commands and knowledge tools that change things are denied without asking |
 
+Auto is safest in an isolated sandbox. On Linux that's bubblewrap; without it, podman or docker can isolate the agent instead (see [Quick start](quick-start.md#no-bubblewrap-use-podman-or-docker)). Check the status line: it should end in `● isolated`.
+
 ## What still asks in Auto
 
 - Reading `.env` and similar secret files.

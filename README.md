@@ -233,7 +233,10 @@ Requires Rust 1.85+ (edition 2024).
 the `nixxa-sandboxd` daemon, found next to the `nixxa` binary or on `PATH`. `cargo run -p
 nixxa-harness` alone doesn't build the daemon; run `cargo build -p nixxa-sandbox --bin
 nixxa-sandboxd` (or `cargo build --workspace`) once. Without them, the sandboxed choices are shown
-as unavailable, with the reason. On macOS and Windows only **This directory** is available for now.
+as unavailable, with the reason. Without `bwrap`, a podman or docker container can stand in
+(weaker: the engine is trusted too): build `scripts/build-static-daemon.sh`, put
+`target/static/nixxa-sandboxd-static` beside `nixxa`, and have `debian:bookworm-slim` pulled.
+On macOS and Windows only **This directory** is available for now.
 
 **Keys worth knowing:** `shift-tab` switches between Ask (every action asks first) and Auto (no
 prompts); `ctrl-a` accounts; `ctrl-c` interrupts (twice: quit).
