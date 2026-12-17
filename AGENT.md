@@ -14,6 +14,15 @@ Linux, macOS and Windows. See
 
 ## Current stage
 
+**Stage 15, editor and CI: done.**
+- `nixxa acp` (D-155 to D-157): Nixxa as an ACP agent over stdio JSON-RPC. Prompts become turns,
+  events become session updates (messages, tool calls with diffs, plans), approvals become the
+  editor's permission requests; the editor's session settings pick the account, model and mode.
+  The editor never writes: all writes stay in the sandbox.
+- `nixxa run --ci` and the GitHub Action (D-158 to D-160): headless, JSONL events, approvals only
+  from policy (anything that would ask is denied), budgets mandatory, a verified audit export, a
+  patch and a summary; `action.yml` runs it under bubblewrap and refuses fork code.
+
 **Stage 10 — Code intelligence: done (PR #44 merged).** Four PRs, each merged before the next: A, LSP
 (diagnostics, definition, references and hover as sandbox actions); B, the repo map; C, the
 knowledge MCP client and CodeGraph; D, Context7.

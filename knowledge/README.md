@@ -20,4 +20,4 @@ Runs on the host; never inside, or reachable from, the sandbox.
 | CodeGraph | on, if the workspace has `.codegraph/` | executable on `PATH` |
 | Context7 | on | remote MCP endpoint (optional API key: the `context7` account, or `CONTEXT7_API_KEY`) |
 
-See [ARCHITECTURE.md § 5](../ARCHITECTURE.md#5-integrations-the-knowledge-module). Every source is live as of Stage 12. A user MCP server runs on the host, or inside the sandbox when it is set to `run = "sandbox"` (D-147, through `Sandbox::start_service`); `Sources` holds the set the `ctrl-k` panel turns sources on and off in (D-148).
+See [ARCHITECTURE.md § 5](../ARCHITECTURE.md#5-integrations-the-knowledge-module). Every source is live as of Stage 12. One more is planned for Stage 16 (D-162): agent memory, the agent's own notes as layered git repositories; it is not built yet. A user MCP server runs on the host, or inside the sandbox when it is set to `run = "sandbox"` (D-147, through `Sandbox::start_service`); `Sources` holds the set the `ctrl-k` panel turns sources on and off in (D-148).

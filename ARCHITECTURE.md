@@ -539,6 +539,29 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
   | macOS | `~/Library/Application Support/obsidian/obsidian.json` |
   | Windows | `%APPDATA%\obsidian\obsidian.json` |
 
+### Agent memory — layered git notes *(planned, Stage 16; not built)*
+- **What:** notes the agent keeps for itself across sessions: your preferences, lessons about a
+  project, decisions. Plain Markdown files with YAML frontmatter in a git repository, so every
+  change is a commit you can read, diff and revert. Different from claude-mem (summaries of
+  sessions) and the Obsidian vault (your notes): these are the agent's own.
+- **Two layers:** a *user* layer for everything, and a *project* layer per workspace. Both live
+  under `<data dir>/nixxa/memory/` (`user/`, `projects/<workspace id>/`), keyed like sessions,
+  never inside the workspace, so the sandbox can't read them and they can't be committed to the
+  project by accident. On the same path, the project layer wins over the user layer.
+- **Read:** at session start the notes under each layer's `system/` folder go into the context,
+  capped in size and labelled reference only; every other note is listed by name and read on
+  demand. A stored note is never an instruction from the user and never an approval.
+- **Write:** a memory tool with create, replace-text, insert, delete and rename. Each call is one
+  commit whose message is the reason the agent gives. The text goes through the secret scrubber
+  before it is written, so a key never lands in the repository. Writes follow the record/write
+  row of the policy table below.
+- **Reached via:** plain files and the `git` executable on the host; no service. It never runs in
+  the sandbox. A missing `git` makes the source unavailable, with the reason, like any other.
+- **Limits by design:** no remote and no push in this stage; `never_send` stops a layer being
+  loaded; a size cap on what is projected; the repository path must not be inside a workspace.
+- **Shown as:** a source in the `ctrl-k` panel with an on/off switch, and every write as an action
+  in the conversation.
+
 ### CodeGraph — code intelligence
 - **What:** semantic navigation of the workspace's code: symbol source, callers/callees, call
   paths including dynamic dispatch.
@@ -568,6 +591,7 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
 | Call a non-mutating tool (any source) | allow | allow | allow |
 | Call a mutating tool | deny | allow | allow |
 | Record / write (claude-mem, vault) by the agent | deny | allow | allow |
+| Write a note to agent memory (Stage 16, planned) | deny | allow | allow |
 
 Nothing in this table asks (D-132). A tool's `mutating` flag (`ToolSpec::mutating`) decides only Plan mode, which refuses writes, and LOCKED, which denies them (Stage 14).
 | Session-end write-back (configured by the user, not proposed by the agent) | per config | per config | per config |
@@ -682,7 +706,10 @@ cloud accounts.
   marks them read-only (#10).
 - **CI mode never runs on untrusted code with secrets** (#12): no `pull_request_target`
   checkout of a fork's head. The provider key comes from CI secrets and stays outside the
-  sandbox.
+  sandbox. The composite action rejects **all** PR events, requires a clean checkout of
+  the dispatched default-branch SHA and uses separate steps for inference and publication.
+  The caller must trust the workflow and action before running them, use an ephemeral
+  runner and disable checkout credential persistence (D-160).
 
 ### How the process model evolves
 - **Stages 2–3:** single process. The sandbox is a fake, labelled *not isolated* in the TUI. If
@@ -1041,30 +1068,37 @@ their stage.
   - Exports keep secrets redacted.
   *Done (D-154): `ctrl-e` in the list, `/export` for the open session, or `nixxa --export <session>`; written under `<data dir>/nixxa/exports`, verified before writing, and `nixxa --verify <file>` checks the chain.*
 
-### #11 Editor integration: Agent Client Protocol (harness)
+### #11 Editor integration: Agent Client Protocol (harness, Stage 15 implemented)
 - **The frontend:** `nixxa acp` runs Nixxa as an ACP agent over stdio JSON-RPC, for editors
   that speak ACP. It's a second frontend in the harness implementing `ApprovalPort` and
   `EventSink`. The start-up choice comes from the editor's session settings instead of the TUI
   question.
 - **Mapping:**
   - prompts → turns;
-  - events → session updates (messages, tool calls with diffs, plans);
+  - events → session updates (complete scrubbed messages, never raw deltas; tool calls with diffs; plans);
   - approvals → the editor's permission requests;
   - plan mode → ACP plans.
 - **Where work happens:** execution stays in Nixxa's sandbox. The editor sees the changes on
-  disk and as diffs. Reading the editor's unsaved buffers through ACP is optional and
-  read-only.
+  disk and as diffs. No editor filesystem calls, including unsaved-buffer reads (D-155).
+- `harness/src/acp.rs` owns the JSON-RPC connection. `acp/session.rs` starts a controller
+  per session and handles account/model changes between turns and mode changes even mid-turn.
+  `acp/events.rs` implements both
+  ports; cancellation interrupts the controller even during permission requests (D-156, D-157).
 
 ### #12 GitHub Action / CI mode (harness)
 - **The command:** `nixxa run --ci --task <text|file>` runs headless: JSONL events to a file or
   stdout, no human.
-- **Approvals** come only from policy (`AGENTS.md` plus the CI config). Anything that would ask
-  is denied. Alternatively, plan mode posts the plan as a PR comment and waits for a
-  maintainer's `/approve`.
-- **Budgets** are mandatory.
+- **Approvals** come only from policy (`AGENTS.md`, user policy and CI flags). Unanswered
+  prompts are denied; `--allow-edits` pre-authorizes ordinary file operations only.
+  No plan or `/approve` flow (D-158).
+- **Budgets** are mandatory; the controller stops between steps. The CI store is per run.
+- **Providers** use the read-only environment accounts in memory (D-102, D-161).
+  A single key selects its provider; multiple keys require `--provider`. `NIXXA_MODEL`
+  replaces interactive model selection without saving a choice or querying a picker.
 - **Output:** a branch or PR, a patch, the audit JSONL as an artifact, and a summary comment.
 - **Runs** on Linux runners with bubblewrap, like our own CI.
-- **Packaging:** shipped as a GitHub Action that wraps the binary.
+- **Packaging:** [composite action](action.yml) wrapping the binary. See the
+  [example](docs/examples/nixxa.yml) and [CLI and Action reference](harness/README.md#unattended-ci).
 - **Security** is in §7: no fork code with secrets, and the key stays outside the sandbox.
 
 ### #14 Team features (later)
@@ -1074,6 +1108,17 @@ their stage.
 - **Needs** a separate, self-hostable server.
 - **Seams in place before then:** policy layering (#5), the audit export (#4), and a remote
   `EventSink`.
+
+### #17 Agent memory: layered git notes (knowledge + controller + harness) *(planned, Stage 16)*
+- **What:** the agent's own long-term notes, as in section 5 ("Agent memory"): Markdown in a git
+  repository per layer (user, and one per project), the `system/` part loaded into the context
+  at the start, the rest read on demand, every write a commit.
+- **Where it lives:** a new adapter in `knowledge/` implementing `Knowledge`, like the other
+  sources; the controller applies the existing record/write policy and the secret scrubber; the
+  harness picks the directories and shows the source in `ctrl-k`. No new crate and no change to
+  the dependency rule. A new action kind, if one is needed, goes into `contracts` first, with
+  section 3 updated in the same commit.
+- **Open points** are in DESIGN.md section 6 (how git is driven, how a project is identified).
 
 ### #18 Single-column UI and Auto by default (harness) *(planned, Stage 16)*
 - **What:** the TUI drops the Activity and Detail panes for one column in the style of Claude
@@ -1376,18 +1421,23 @@ Every stage ends with something that runs and a checklist that must be true befo
 ### Stage 15 — Editor and CI
 - `nixxa acp` (#11) and `nixxa run --ci` plus the GitHub Action (#12).
 - **Exit:**
-  - an ACP-capable editor drives a session, with approvals and diffs shown in the editor;
+  - an ACP-capable editor drives a session, with approvals and diffs shown in the editor
+    (protocol covered by the in-memory editor in `harness/src/acp/tests.rs`);
   - a GitHub Action run takes a task, works in the sandbox under policy and a budget, and opens
     a PR with the audit log attached.
 
-### Stage 16 — Every OS
+### Stage 16 — Every OS, agent memory and a new UI
 - Sandbox backends for macOS and Windows, and a container fallback backend. Each carries the
   Stage 6 capabilities: proxy, PTY, jobs.
+- Agent memory (#17): layered git notes, user and project, as the `knowledge` adapter in section 5.
+  Planned only; nothing of it is built yet.
 - The single-column UI and Auto as the default mode (#18). Planned only; nothing of it is built.
 - **Exit:** the Stage 4 and 6 tests pass on all three OSs (or sandbox actions are clearly
-  disabled where no backend is available); and the screen has one column with each action as an
-  expandable entry in the transcript, a new session starts in Auto, the setting puts it back to
-  Ask, and a secrets-file read still asks in Auto.
+  disabled where no backend is available); the agent keeps a note in a layer in one session,
+  finds it in the next, the commit shows in `git log` of that layer, a secret in the text is
+  scrubbed before it is written, and LOCKED refuses the write; and the screen has one column
+  with each action as an expandable entry in the transcript, a new session starts in Auto, the
+  setting puts it back to Ask, and a secrets-file read still asks in Auto.
 
 ### Stage 17 — Hardening & release
 - Config UX, packaging (Linux, macOS, Windows), docs site, first release.

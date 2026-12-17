@@ -63,6 +63,13 @@ Replace one, and the rest never notice.
 > can also outlive the TUI: `nixxa --serve` runs the engine as a background service,
 > `nixxa --attach` joins it (starting it if needed), `ctrl-q` detaches, and `nixxa --stop` ends it.
 >
+> **Stage 15 — Editor and CI: done.** `nixxa acp` runs Nixxa as an Agent Client Protocol agent
+> over stdio, so an ACP editor drives a session: approvals arrive as the editor's permission
+> requests, changes as diffs, and the editor never writes (the sandbox does). `nixxa run --ci
+> --task <text|file>` runs headless with no human: anything policy doesn't allow is denied,
+> budgets are mandatory, and it writes JSONL events, a verified audit file, a patch and a
+> summary. `action.yml` wraps it as a GitHub Action (see `docs/examples/nixxa.yml`).
+>
 > **Stage 14 — Policy, replay and audit: done.** `m` cycles Ask → Plan → Auto → **LOCKED**
 > (talk and read only: writes, exec and mutating knowledge tools are denied without asking).
 > `AGENTS.md` (or your `policy.toml`) can silence a source (`never_send = ["vault"]`: its tools
@@ -204,8 +211,8 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 12 | Extensibility | User-added **MCP servers** (host or sandbox), **skills**, **slash commands**, the **`ctrl-k` knowledge panel** and per-source config | done |
 | 13 | Parallel & background agents | Tabs, **git worktrees** each in its own sandbox with a merge review, **background sessions** in a detachable service | done |
 | 14 | Policy, replay & audit | LOCKED mode, per-source rules, budgets, **session replay**, **audit export** | **done** |
-| 15 | Editor & CI | **Agent Client Protocol** for editors, **GitHub Action / CI mode** | planned |
-| 16 | Every OS, and a new UI | Sandbox backends for macOS and Windows; a single-column UI like Claude Code's, with Auto as the default mode | planned |
+| 15 | Editor & CI | **Agent Client Protocol** for editors, **GitHub Action / CI mode** | **done** |
+| 16 | Every OS, agent memory and a new UI | Sandbox backends for macOS and Windows; the agent's own notes as layered git repositories (user and project); a single-column UI like Claude Code's, with Auto as the default mode | planned |
 | 17 | Hardening & release | Config UX, packaging, `v0.1.0` | planned |
 | 18 | Team *(later)* | Shared policy and budgets, org-wide audit logs, session sharing | later |
 
