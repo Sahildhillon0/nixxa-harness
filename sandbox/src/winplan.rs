@@ -1,0 +1,374 @@
+//! The Windows sandbox's decisions as plain data (D-172, D-173), so they are tested on every
+//! platform: the command line a command runs with, the environment block, which
+//! workspace-relative paths are refused, the AppContainer profile's name, and the Job Object
+//! limits. `windows.rs` turns them into Win32 calls; nothing here touches the OS.
+
+use std::path::Path;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+/// One argument quoted so `CommandLineToArgvW` (and the MSVC C runtime) read it back as exactly
+/// that one argument: wrapped in quotes when it has a space, tab or quote or is empty, with
+/// backslashes doubled before a quote and at the end. A NUL can't be passed at all.
+pub(crate) fn quote_arg(arg: &str) -> Result<String, String> {
+    if arg.contains('\0') {
+        return Err("an argument can't contain a NUL character".into());
+    }
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return Ok(arg.to_string());
+    }
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            c => {
+                quoted.extend(std::iter::repeat_n('\\', backslashes));
+                quoted.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    quoted.extend(std::iter::repeat_n('\\', backslashes * 2));
+    quoted.push('"');
+    Ok(quoted)
+}
+
+/// The command line that runs `command` in `cmd.exe` (at `cmd`): `/d` skips AutoRun, `/s /c`
+/// strips exactly the outer quotes and runs the rest as written, the same text the host backend
+/// hands `cmd /C`. The command is the agent's shell text, so it is not quoted (`cmd` parses its
+/// own line); only the program path is.
+pub(crate) fn shell_line(cmd: &str, command: &str) -> Result<String, String> {
+    if command.contains('\0') {
+        return Err("a command can't contain a NUL character".into());
+    }
+    Ok(format!("{} /d /s /c \"{command}\"", quote_arg(cmd)?))
+}
+
+/// A `CREATE_UNICODE_ENVIRONMENT` block: `NAME=value` entries sorted by name ignoring case,
+/// each ending in NUL, then one more NUL. A name that is empty or holds `=` or NUL, or a value
+/// with NUL, is refused rather than dropped.
+pub(crate) fn env_block(vars: &[(String, String)]) -> Result<Vec<u16>, String> {
+    let mut sorted: Vec<&(String, String)> = vars.iter().collect();
+    sorted.sort_by_key(|(name, _)| name.to_uppercase());
+    let mut block = Vec::new();
+    for (name, value) in sorted {
+        if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+            return Err(format!("the environment variable `{name}` can't be passed to a command"));
+        }
+        block.extend(format!("{name}={value}").encode_utf16());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+/// The environment a command gets: the harness's own, without the hidden variables (matched
+/// ignoring case, as Windows matches names), with `TEMP` and `TMP` pointing at `temp`, the one
+/// folder outside the workspace the container may write.
+pub(crate) fn command_env(vars: Vec<(String, String)>, hidden: &[String], temp: &str) -> Vec<(String, String)> {
+    let dropped = |name: &str| {
+        hidden.iter().any(|h| h.eq_ignore_ascii_case(name))
+            || name.eq_ignore_ascii_case("TEMP")
+            || name.eq_ignore_ascii_case("TMP")
+    };
+    let mut env: Vec<(String, String)> = vars.into_iter().filter(|(name, _)| !dropped(name)).collect();
+    env.push(("TEMP".into(), temp.into()));
+    env.push(("TMP".into(), temp.into()));
+    env
+}
+
+/// Names Windows maps to devices in every directory, with or without an extension.
+const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+
+/// Characters Win32 treats as wildcards or that no file name may hold.
+const NOT_IN_NAMES: [char; 7] = ['<', '>', '"', '|', '?', '*', ':'];
+
+/// A workspace-relative path the agent gave, checked against what Windows reads differently
+/// from what it looks like: returns it with `/` separators and no `.` or empty parts, or why it
+/// is refused. Refused: an absolute path, drive, UNC or `\\?\` path; any `..`; a `:` (a drive
+/// or an alternate data stream); a part ending in a dot or space (Win32 drops them, so it names
+/// another file); a device name (`NUL`, `COM1.txt`, `conout$`…); an 8.3 short name (`PROGRA~1`,
+/// which can alias a long name the rules don't see); a wildcard or control character.
+pub(crate) fn check_path(path: &str) -> Result<String, String> {
+    if path.starts_with(['/', '\\']) {
+        return Err(format!("`{path}` is absolute; paths are relative to the workspace"));
+    }
+    let mut parts = Vec::new();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => return Err(format!("`{path}` leaves the workspace through `..`")),
+            part => {
+                check_part(part).map_err(|why| format!("`{path}`: {why}"))?;
+                parts.push(part);
+            }
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn check_part(part: &str) -> Result<(), String> {
+    if let Some(c) = part.chars().find(|c| NOT_IN_NAMES.contains(c) || c.is_control()) {
+        return Err(if c == ':' {
+            "a `:` names a drive or an alternate data stream".into()
+        } else {
+            format!("`{}` can't be in a file name", c.escape_default())
+        });
+    }
+    if part.ends_with(['.', ' ']) {
+        return Err(format!("`{part}` ends in a dot or space, which Windows drops"));
+    }
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ').to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            let mut chars = n.chars();
+            matches!((chars.next(), chars.next()), (Some('0'..='9' | '¹' | '²' | '³'), None))
+        })
+    };
+    if DEVICES.contains(&stem.as_str()) || numbered("COM") || numbered("LPT") {
+        return Err(format!("`{part}` is a device name"));
+    }
+    if part.split('~').skip(1).any(|after| after.starts_with(|c: char| c.is_ascii_digit())) {
+        return Err(format!("`{part}` looks like an 8.3 short name, which can stand for another name"));
+    }
+    Ok(())
+}
+
+/// The AppContainer profile name for a workspace: the same workspace (compared ignoring case,
+/// as NTFS does) gets the same profile, so a crashed run's profile is reused, not piled up.
+/// At most 64 characters, as `CreateAppContainerProfile` requires.
+pub(crate) fn profile_name(root: &Path) -> String {
+    let key = root.to_string_lossy().to_lowercase();
+    let hash = Sha256::digest(key.as_bytes());
+    let hex: String = hash.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    format!("nixxa.sandbox.{hex}")
+}
+
+/// `JOB_OBJECT_LIMIT_PROCESS_TIME`: user-mode CPU time per process.
+pub(crate) const LIMIT_PROCESS_TIME: u32 = 0x0000_0002;
+/// `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`: processes in the job at once.
+pub(crate) const LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
+/// `JOB_OBJECT_LIMIT_PROCESS_MEMORY`: committed memory per process.
+pub(crate) const LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
+/// `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`: no error dialog waiting for a click.
+pub(crate) const LIMIT_DIE_ON_UNHANDLED_EXCEPTION: u32 = 0x0000_0400;
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing the job's last handle kills every process.
+pub(crate) const LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+/// What one command's Job Object is asked to enforce, the same limits as the Linux sandbox's
+/// rlimits (512 processes, 4 GiB of memory per process, CPU time up to the time limit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct JobPlan {
+    /// The `LimitFlags` of `JOBOBJECT_BASIC_LIMIT_INFORMATION`.
+    pub(crate) flags: u32,
+    /// Processes at once.
+    pub(crate) active_processes: u32,
+    /// Bytes of committed memory per process.
+    pub(crate) process_memory: u64,
+    /// User-mode CPU time per process, in 100 ns units.
+    pub(crate) process_time_100ns: i64,
+}
+
+/// Processes one command may have at once.
+const ACTIVE_PROCESSES: u32 = 512;
+/// Committed memory per process.
+const PROCESS_MEMORY: u64 = 4 * 1024 * 1024 * 1024;
+
+impl JobPlan {
+    /// The limits for a command that may run for `limit`.
+    pub(crate) fn for_limit(limit: Duration) -> Self {
+        let ticks = i64::try_from(limit.as_nanos() / 100).unwrap_or(i64::MAX).max(10_000_000);
+        Self {
+            flags: LIMIT_KILL_ON_JOB_CLOSE
+                | LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+                | LIMIT_ACTIVE_PROCESS
+                | LIMIT_PROCESS_MEMORY
+                | LIMIT_PROCESS_TIME,
+            active_processes: ACTIVE_PROCESSES,
+            process_memory: PROCESS_MEMORY,
+            process_time_100ns: ticks,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `CommandLineToArgvW`'s rules (after the program name), the reader every C program uses.
+    fn argv(line: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut chars = line.chars().peekable();
+        loop {
+            while chars.peek().is_some_and(|c| *c == ' ' || *c == '\t') {
+                chars.next();
+            }
+            if chars.peek().is_none() {
+                return args;
+            }
+            let (mut arg, mut quoted, mut backslashes) = (String::new(), false, 0usize);
+            while let Some(&c) = chars.peek() {
+                match c {
+                    '\\' => backslashes += 1,
+                    '"' => {
+                        arg.extend(std::iter::repeat_n('\\', backslashes / 2));
+                        if backslashes % 2 == 1 {
+                            arg.push('"');
+                        } else if quoted && chars.clone().nth(1) == Some('"') {
+                            arg.push('"');
+                            chars.next();
+                        } else {
+                            quoted = !quoted;
+                        }
+                        backslashes = 0;
+                    }
+                    ' ' | '\t' if !quoted => break,
+                    c => {
+                        arg.extend(std::iter::repeat_n('\\', backslashes));
+                        backslashes = 0;
+                        arg.push(c);
+                    }
+                }
+                chars.next();
+            }
+            arg.extend(std::iter::repeat_n('\\', backslashes));
+            args.push(arg);
+        }
+    }
+
+    #[test]
+    fn a_quoted_argument_reads_back_as_itself_and_never_as_more() {
+        let hostile = [
+            "plain",
+            "",
+            "two words",
+            "C:\\Program Files\\x\\",
+            "ends in a backslash\\",
+            "quote\" --injected",
+            "\\\"",
+            "a\\\\\"b c",
+            "tab\there",
+            "\" && calc.exe && \"",
+            "trailing\\\\",
+        ];
+        for arg in hostile {
+            let line = format!("{} {}", quote_arg(arg).unwrap(), quote_arg("next").unwrap());
+            assert_eq!(argv(&line), vec![arg.to_string(), "next".to_string()], "{arg:?} as {line:?}");
+        }
+        assert!(quote_arg("nul\0inside").is_err());
+    }
+
+    #[test]
+    fn the_shell_line_quotes_the_program_and_keeps_the_command_as_written() {
+        let line = shell_line("C:\\Windows\\System32\\cmd.exe", "echo a && exit 3").unwrap();
+        assert_eq!(line, "C:\\Windows\\System32\\cmd.exe /d /s /c \"echo a && exit 3\"");
+        let spaced = shell_line("C:\\Win dows\\cmd.exe", "dir").unwrap();
+        assert_eq!(argv(&spaced)[0], "C:\\Win dows\\cmd.exe");
+        assert!(shell_line("cmd.exe", "echo\0x").is_err());
+    }
+
+    #[test]
+    fn the_environment_block_is_sorted_terminated_and_refuses_what_it_cannot_say() {
+        let vars = [("path".to_string(), "C:\\bin".to_string()), ("Alpha".to_string(), "1".to_string())];
+        let block = String::from_utf16(&env_block(&vars).unwrap()).unwrap();
+        assert_eq!(block, "Alpha=1\0path=C:\\bin\0\0");
+        assert_eq!(env_block(&[]).unwrap(), vec![0, 0]);
+        for bad in [("", "x"), ("A=B", "x"), ("A\0", "x"), ("A", "x\0y")] {
+            assert!(env_block(&[(bad.0.to_string(), bad.1.to_string())]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hidden_variables_are_dropped_whatever_their_case_and_temp_is_the_containers() {
+        let vars = [("Anthropic_Api_Key", "sk-secret"), ("PATH", "C:\\bin"), ("tmp", "C:\\Users\\me\\Temp")];
+        let vars = vars.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        let env = command_env(vars, &["ANTHROPIC_API_KEY".into()], "C:\\ac\\Temp");
+        assert!(!env.iter().any(|(_, v)| v == "sk-secret"), "{env:?}");
+        let temps: Vec<&str> =
+            env.iter().filter(|(n, _)| n.eq_ignore_ascii_case("tmp")).map(|(_, v)| v.as_str()).collect();
+        assert_eq!(temps, ["C:\\ac\\Temp"]);
+        assert!(env.contains(&("PATH".into(), "C:\\bin".into())));
+    }
+
+    #[test]
+    fn paths_that_windows_reads_as_somewhere_else_are_refused() {
+        let refused = [
+            "..",
+            "a/../../b",
+            "a\\..\\b",
+            "/etc",
+            "\\Windows",
+            "\\\\server\\share\\x",
+            "\\\\?\\C:\\x",
+            "C:\\x",
+            "C:x",
+            "file.txt:secret",
+            "file.txt::$DATA",
+            "NUL",
+            "nul.txt",
+            "src/CON",
+            "Com1.log",
+            "lpt9",
+            "COM¹",
+            "conout$",
+            "AUX .txt",
+            "PROGRA~1/x",
+            "dir/SECRET~12.TXT",
+            "trailing.",
+            "trailing ",
+            "star*",
+            "what?",
+            "pipe|x",
+            "bell\x07",
+        ];
+        for path in refused {
+            assert!(check_path(path).is_err(), "{path:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn ordinary_paths_pass_normalised() {
+        assert_eq!(check_path("").unwrap(), "");
+        assert_eq!(check_path("./src//main.rs").unwrap(), "src/main.rs");
+        assert_eq!(check_path("src\\lib.rs").unwrap(), "src/lib.rs");
+        for fine in ["console.rs", "nullable", "COM10", "lpt", "~backup", "a~b", ".gitignore", "con-fig", "v1.2.3"] {
+            assert_eq!(check_path(fine).unwrap(), fine, "{fine:?} must pass");
+        }
+    }
+
+    #[test]
+    fn a_workspace_keeps_one_profile_whatever_its_case() {
+        let a = profile_name(Path::new("C:\\Users\\me\\Project"));
+        assert_eq!(a, profile_name(Path::new("c:\\users\\ME\\project")));
+        assert_ne!(a, profile_name(Path::new("C:\\Users\\me\\Other")));
+        assert!(a.len() <= 64 && a.starts_with("nixxa.sandbox."));
+    }
+
+    #[test]
+    fn every_job_limit_is_requested() {
+        let plan = JobPlan::for_limit(Duration::from_secs(120));
+        for flag in [
+            LIMIT_KILL_ON_JOB_CLOSE,
+            LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+            LIMIT_ACTIVE_PROCESS,
+            LIMIT_PROCESS_MEMORY,
+            LIMIT_PROCESS_TIME,
+        ] {
+            assert_eq!(plan.flags & flag, flag, "flag {flag:#x} must be set");
+        }
+        assert_eq!(plan.active_processes, 512);
+        assert_eq!(plan.process_memory, 4 * 1024 * 1024 * 1024);
+        assert_eq!(plan.process_time_100ns, 120 * 10_000_000);
+        assert_eq!(JobPlan::for_limit(Duration::ZERO).process_time_100ns, 10_000_000, "never below a second");
+    }
+}

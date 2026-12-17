@@ -49,6 +49,21 @@ landlock = "0.4"
 libc = "0.2"
 seccompiler = "0.5"
 
+[target.'cfg(windows)'.dependencies]
+# The Windows sandbox (D-172): an AppContainer profile, the workspace's ACL, one Job Object per
+# command, and CreateProcessW with the container's security capabilities.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 nixxa-contracts = { workspace = true, features = ["conformance"] }
 tokio = { workspace = true }

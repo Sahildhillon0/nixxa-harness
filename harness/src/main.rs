@@ -14,7 +14,7 @@ mod ci;
 mod cloud;
 mod commands;
 mod config;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod copy;
 mod knowledge_view;
 mod logging;

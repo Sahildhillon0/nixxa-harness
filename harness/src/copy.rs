@@ -75,7 +75,15 @@ fn copy_entries(src: &Path, dst: &Path) -> io::Result<()> {
         // `file_type` doesn't follow symlinks.
         let kind = entry.file_type()?;
         if kind.is_symlink() {
+            #[cfg(unix)]
             std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            // Making a link needs a privilege most Windows users lack, and following it could
+            // copy what is outside: the copy is refused instead.
+            #[cfg(windows)]
+            return Err(io::Error::other(format!(
+                "{} is a symbolic link or junction, which the copy can't keep on Windows",
+                from.display()
+            )));
         } else if kind.is_dir() {
             fs::create_dir(&to)?;
             copy_entries(&from, &to)?;
@@ -87,7 +95,8 @@ fn copy_entries(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+// The fixtures are Unix symlinks and a FIFO.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
