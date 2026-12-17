@@ -1120,6 +1120,19 @@ their stage.
   section 3 updated in the same commit.
 - **Open points** are in DESIGN.md section 6 (how git is driven, how a project is identified).
 
+### #18 Single-column UI and Auto by default (harness) *(planned, Stage 16)*
+- **What:** the TUI drops the Activity and Detail panes for one column in the style of Claude
+  Code: the transcript, each action a one-line entry whose full output expands inline, an input
+  box, and one status line. The terminal (`ctrl+t`) becomes a full-screen toggle. A session starts
+  in Auto, in every place, with the starting mode a `config.toml` setting. See DESIGN.md (Layout,
+  Approval modes) and D-163.
+- **Where it lives:** the harness only (`ui.rs`, `app.rs`, `tui.rs`, `settings.rs`). The controller,
+  the contracts and the events are unchanged: the entries are drawn from the `Event`s the
+  controller already sends, and the approval modes keep their meaning. No change to the dependency
+  rule.
+- **Unchanged on purpose:** mandatory prompts (D-076), LOCKED, plan approval, budgets, `never_send`
+  and `deny_tools`, the sandbox, the audit.
+
 ---
 
 ## Stages
@@ -1413,15 +1426,18 @@ Every stage ends with something that runs and a checklist that must be true befo
   - a GitHub Action run takes a task, works in the sandbox under policy and a budget, and opens
     a PR with the audit log attached.
 
-### Stage 16 — Every OS, and agent memory
+### Stage 16 — Every OS, agent memory and a new UI
 - Sandbox backends for macOS and Windows, and a container fallback backend. Each carries the
   Stage 6 capabilities: proxy, PTY, jobs.
 - Agent memory (#17): layered git notes, user and project, as the `knowledge` adapter in section 5.
   Planned only; nothing of it is built yet.
+- The single-column UI and Auto as the default mode (#18). Planned only; nothing of it is built.
 - **Exit:** the Stage 4 and 6 tests pass on all three OSs (or sandbox actions are clearly
-  disabled where no backend is available); and the agent keeps a note in a layer in one session,
+  disabled where no backend is available); the agent keeps a note in a layer in one session,
   finds it in the next, the commit shows in `git log` of that layer, a secret in the text is
-  scrubbed before it is written, and LOCKED refuses the write.
+  scrubbed before it is written, and LOCKED refuses the write; and the screen has one column
+  with each action as an expandable entry in the transcript, a new session starts in Auto, the
+  setting puts it back to Ask, and a secrets-file read still asks in Auto.
 
 ### Stage 17 — Hardening & release
 - Config UX, packaging (Linux, macOS, Windows), docs site, first release.

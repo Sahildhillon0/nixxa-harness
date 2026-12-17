@@ -100,6 +100,8 @@ conversation, and the status bar shows the backend, e.g. `bubblewrap ● isolate
 
 Narrow terminals (< 100 columns) collapse to a single column with Activity behind a tab.
 
+**Planned, Stage 16 (D-163; not built): a single-column layout like Claude Code's.** The Activity and Detail panes go away. The transcript fills the screen; each action is a one-line entry in it (status icon, kind, short target, timing, e.g. `✓ Read a.txt`, `✓ Ran cargo test  1.2 s`, `● Ran cargo build  running…`), and its full output opens under that line with one key and folds again with the same key, so nothing is only in a side pane. Below the transcript are the input box and one status line (backend and its isolation state, account and model, mode, knowledge sources, budget used). The approval prompt, the plan view, replay and the other views stay as views over the transcript. The `ctrl+t` terminal becomes a full-screen toggle instead of replacing the Detail pane (D-067). Everything the Activity pane showed (job ends, wake-ups, the notification badge) moves into the transcript and the status line. The look is plain text with little chrome, close to Claude Code's.
+
 ### Approval prompt
 
 When the controller returns `Ask`, a modal appears over the activity pane:
@@ -131,6 +133,8 @@ The mode is always shown in the hint bar and changeable with one key.
 directory** (no isolation), switching to Auto takes a second `shift-tab` within 5 seconds. Today
 Ask prompts for every action; in Auto, reading a file that usually holds secrets still asks
 (D-076). **Since Stage 8 (D-083):** `shift-tab` cycles Ask → **Plan** → Auto. In Plan the agent only reads until it proposes one plan, which the user approves once (D-084); it is shown as `mode: plan`. **Since Stage 14:** `m` cycles Ask → Plan → Auto → **LOCKED** → Ask (the only way in or out of LOCKED; `shift-tab` says it can't change there). In LOCKED the controller denies every write or exec, and every knowledge write or mutating tool, without asking, a step of a plan approved before included (entering LOCKED mid-plan stops it at its next write), and an approval prompt still open is refused; in This directory `m` into Auto takes the same second press as `shift-tab`; reads still go by the gate (a file that usually holds secrets asks). Also since Stage 14, a source the policy sets to never send is out of reach in every mode (D-152), and the configured budgets are checked between steps (D-153).
+
+**Planned, Stage 16 (D-163; not built): Auto is the default mode, in every place.** A session starts in Auto instead of Ask, including in This directory, where commands run on the host with no isolation (the status line keeps showing `host ○ NOT ISOLATED`). What does not change: reading a file that usually holds secrets and any other mandatory prompt still ask (D-076), LOCKED still denies writes, a plan still runs only once approved, and the budgets, `never_send`, `deny_tools` and the sandbox limits apply as before. Switching to Auto by hand in This directory keeps its second press. The starting mode becomes a setting (`config.toml`), so it can be put back to Ask. This replaces "every launch starts in Ask" above when built.
 
 ### Keybindings (initial)
 
@@ -484,6 +488,7 @@ run failures. A budget stop still leaves a verified audit and patch for review.
 | D-160 | **Publish only from trusted manual dispatches.** Require the clean default-branch SHA, refuse PR events before secrets, run with bubblewrap, and publish a nonempty successful patch only after audit upload. | Fork code must never see a secret; the provider and GitHub tokens belong in different steps. | 15 |
 | D-161 | **CI uses D-102 read-only environment accounts.** Use the only configured provider key or require an explicit matching `--provider` when several exist. `NIXXA_MODEL` replaces the picker; only Anthropic has a default. Pass just one provider secret to the Action. | Never silently choose who receives the task or which account pays. The model selection stays in memory and all supplied keys are fingerprinted. | 15 |
 | D-162 | **Planned: agent memory as layered git notes, in Stage 16.** A `knowledge` adapter keeps the agent's own notes as Markdown in a git repository per layer: a user layer and a project layer under `<data dir>/nixxa/memory/`, the project layer winning on the same path. The `system/` notes are loaded at session start, the rest on demand; every write is a commit; text is scrubbed before it is written; writes follow the record/write policy (denied in LOCKED). Not built yet. | The agent should remember across sessions in a form the user can read, diff and revert, without a new service. Kept outside the workspace so the sandbox can't read it and it can't be committed to the project. Different from claude-mem (session summaries) and the vault (the user's notes). | 16 (planned) |
+| D-163 | **Planned: a single-column, Claude Code-style UI, and Auto as the default mode, in Stage 16.** The Activity and Detail panes are removed; actions are one-line entries in the transcript with their output expanding inline under them, a full-screen terminal toggle replaces the Detail-pane terminal, and the starting mode is Auto in every place, set by a `config.toml` setting. Mandatory prompts (D-076), LOCKED, plan approval, budgets and policy are unchanged. The editor (ACP, D-156) and CI (D-158) keep their own starting modes: an editor session starts in Ask until the editor picks one, and CI has no prompts at all. Supersedes the "every launch starts in Ask" part of D-052 and the pane layout above when built. Not built yet. | A familiar, quiet layout where the conversation is the whole screen and nothing important hides in a side pane; and a default that doesn't prompt for every action, since the sandbox and the policy already limit what an action can do. In This directory there is no sandbox, so that default there is a deliberate choice by the user, not something the sandbox makes safe. | 16 (planned) |
 
 New decisions get the next ID. A reversed decision is struck through, not deleted.
 
@@ -514,6 +519,12 @@ New decisions get the next ID. A reversed decision is struck through, not delete
   all the others. A project-layer write stays where it was made.
 - Agent memory: should the project layer be shareable with a team later (a remote, or a folder
   in the repository), given that a note is never an instruction to another user's agent?
+- UI redesign (Stage 16, D-163): which key expands and folds an action's output, and does it
+  work on the selected entry or the latest? Where do job ends, wake-ups and the notification
+  badge live once the Activity pane is gone: transcript lines, the status line, or both?
+- UI redesign: with Auto the default, should the first launch say so once (and where the
+  setting is), and should This directory show the missing isolation more strongly than the status
+  line does today?
 - More network presets (Go proxy, Maven Central, RubyGems)? Git over SSH stays unsupported (D-064:
   tunnels must carry TLS); rules narrowed to URL paths would only work for plain HTTP.
 - ~~Checkpoints (Stage 7): a shadow git object store per session, or a content-addressed copy?
