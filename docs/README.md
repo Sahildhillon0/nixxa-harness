@@ -1,7 +1,7 @@
 # Nixxa user guide
 
 Nixxa runs an AI coding agent inside a sandbox, and you drive and watch it from a terminal UI.
-Every action it wants to take goes through a policy you control: it asks first, follows the rules in your `AGENTS.md` and `policy.toml`, and stops at the budgets you set.
+Every action it wants to take goes through a policy you control: it follows the rules in your `AGENTS.md` and `policy.toml`, asks when the mode or a rule says so, and stops at the budgets you set.
 Each session is saved, and you can replay it or export it as a tamper-evident audit log.
 
 ## Pages

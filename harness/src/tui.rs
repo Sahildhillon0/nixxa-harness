@@ -10,11 +10,11 @@ use crossterm::event::{
 };
 use futures::StreamExt;
 use nixxa_contracts::Credentials;
-use nixxa_contracts::Knowledge;
 use nixxa_contracts::{
     AccountRef, ActionId, Brain, KnowledgeEntry, OpenTerminal, Sandbox, SessionId, SourceId, SourceStatus, Store,
     TerminalEvent, TerminalSize, WorkspaceInfo,
 };
+use nixxa_contracts::{ApprovalMode, Knowledge};
 use nixxa_controller::Command;
 use nixxa_controller::scrub::Scrubber;
 use nixxa_knowledge::fake::FakeKnowledge;
@@ -230,10 +230,12 @@ fn new_tab(
     commands: &crate::commands::Commands,
     blocked: &[(Place, String)],
     notify: crate::notify::Channels,
+    mode: ApprovalMode,
     ui: &mpsc::UnboundedSender<(TabId, UiEvent)>,
     term: &mpsc::Sender<(TabId, TermMsg)>,
 ) -> Tab {
     let mut app = App::new(color);
+    app.start_in(mode);
     app.directory = workspace.root.display().to_string();
     app.root = workspace.root.clone();
     app.commands = commands.clone();
@@ -456,7 +458,7 @@ fn start_session(
     resume: Option<SessionId>,
     services: Services,
 ) -> Session {
-    let (commands, rx) = mpsc::channel(32);
+    let (commands, rx) = command_channel(services.mode);
     let personal = services.personal.clone();
     let sources = Arc::clone(&services.sources);
     let mut controller = wiring::controller(brain.clone(), account.clone(), workspace, workplace, store, ui, services);
@@ -475,6 +477,14 @@ fn start_session(
         controller.run(rx).await;
     });
     Session { commands, task, brain, account, personal, sources }
+}
+
+/// The channel to a new controller. Its first command is the mode the screen shows, so the
+/// controller and the UI agree from the first turn (D-163); a new channel has room for it.
+fn command_channel(mode: ApprovalMode) -> (mpsc::Sender<Command>, mpsc::Receiver<Command>) {
+    let (commands, rx) = mpsc::channel(32);
+    commands.try_send(Command::Mode(mode)).expect("a new channel has room for its first command");
+    (commands, rx)
 }
 
 /// A new session's scrubber (D-074) and library documentation (D-135), knowing every secret Nixxa holds (D-075), shared with the
@@ -664,7 +674,7 @@ async fn session_services(
     app.knowledge_sources = Some(Arc::clone(&sources));
     app.knowledge_details = details;
     app.knowledge = None;
-    Some(Services { scrubber, sources, personal, instructions })
+    Some(Services { scrubber, sources, personal, instructions, mode: app.mode })
 }
 
 /// Gives `scrubber` the fingerprints of every secret Nixxa holds now. With `--fake` it holds
@@ -816,10 +826,20 @@ fn short(text: &str, cap: usize) -> String {
     format!("{}…", text.chars().take(cap).collect::<String>())
 }
 
-/// Where the agent works, in words for the conversation once the start-up question is answered.
-fn place_note(workplace: &Workplace, workspace: &WorkspaceInfo) -> String {
+/// Where the agent works and the mode it starts in, in words for the conversation once the
+/// start-up question is answered.
+fn place_note(workplace: &Workplace, workspace: &WorkspaceInfo, mode: ApprovalMode) -> String {
     let root = workspace.root.display();
-    let modes = "Every action asks first; shift-tab switches between Ask, Plan and Auto.";
+    let modes = match mode {
+        ApprovalMode::Auto => {
+            "Auto mode: actions run without asking, except reading a secrets file and what your policy says \
+             asks; shift-tab switches to Ask (default_mode in config.toml sets the start)."
+        }
+        ApprovalMode::Plan => "Plan mode: the agent reads, then proposes one plan for you; shift-tab switches mode.",
+        ApprovalMode::Ask | ApprovalMode::Locked => {
+            "Every action asks first; shift-tab switches between Ask, Plan and Auto."
+        }
+    };
     match workplace.place {
         _ if workplace.is_fake() => {
             format!("Working in the demo's in-memory sandbox: nothing on this machine is read or changed. {modes}")
@@ -1002,7 +1022,17 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
     let worktrees = crate::worktree::Worktrees::discover(&workspace.root);
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(TabId, UiEvent)>();
     let (term_tx, mut term_rx) = mpsc::channel::<(TabId, TermMsg)>(TERMINAL_BACKLOG);
-    let mut tabs = Tabs::new(new_tab(1, color, &workspace, &commands, &blocked, settings.notify, &ui_tx, &term_tx));
+    let mut tabs = Tabs::new(new_tab(
+        1,
+        color,
+        &workspace,
+        &commands,
+        &blocked,
+        settings.notify,
+        config.default_mode,
+        &ui_tx,
+        &term_tx,
+    ));
     for problem in &config_problems {
         tabs.active_mut().app.note(format!("Config: {problem}"));
     }
@@ -1126,7 +1156,7 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                         }
                         (false, Some(TabKey::New)) => {
                             let id = tabs.new_id();
-                            tabs.add(new_tab(id, color, &workspace, &commands, &blocked, settings.notify, &ui_tx, &term_tx));
+                            tabs.add(new_tab(id, color, &workspace, &commands, &blocked, settings.notify, config.default_mode, &ui_tx, &term_tx));
                             if settings.fake {
                                 tabs.active_mut().waiting = Some(wiring::scripted());
                             } else if let Some(found) = &models {
@@ -1675,7 +1705,7 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                                 // Never a workplace: a worktree becomes one of the sandboxed places.
                                 Place::Worktree => Some(tab.workspace.root.clone()),
                             });
-                            tab.app.note(place_note(&chosen, &tab.workspace));
+                            tab.app.note(place_note(&chosen, &tab.workspace, tab.app.mode));
                             tab.app.policy_in_force(sources, protection);
                             // Confirmed checks go to the first session; others wait for the user.
                             let (found, confirmed) = find_checks(&chosen, &tab.workspace);
@@ -1887,7 +1917,7 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                             tab.waiting = None;
                             tab.continue_latest = false;
                             tab.app.start_over();
-                            tab.app.note(place_note(place, &tab.workspace));
+                            tab.app.note(place_note(place, &tab.workspace, tab.app.mode));
                             if let Some(services) = session_services(
                                 models.as_deref(),
                                 &tab.workspace,
@@ -2210,7 +2240,17 @@ mod tests {
         let (ui, _ui_rx) = mpsc::unbounded_channel();
         let (term, _term_rx) = mpsc::channel(4);
         let make = |id, ui: &_, term: &_| {
-            new_tab(id, false, &workspace, &commands, &blocked, crate::notify::Channels::Off, ui, term)
+            new_tab(
+                id,
+                false,
+                &workspace,
+                &commands,
+                &blocked,
+                crate::notify::Channels::Off,
+                ApprovalMode::Auto,
+                ui,
+                term,
+            )
         };
         let mut tabs = Tabs::new(make(1, &ui, &term));
         for id in [2, 3] {
@@ -2359,6 +2399,7 @@ mod tests {
         app.conversation.push(crate::app::Entry { speaker: Speaker::User, text: "fix the parser\nplease".into() });
         app.conversation.push(crate::app::Entry { speaker: Speaker::Agent, text: "Fixed it.".into() });
         app.activity.push(crate::app::Activity {
+            at: 2,
             request: nixxa_contracts::ActionRequest {
                 id: ActionId::new("a1"),
                 action: nixxa_contracts::Action::Sandbox {
@@ -2456,5 +2497,44 @@ mod tests {
         assert_eq!(*missing.written.lock().unwrap(), 0, "missing sources are left alone");
         assert_eq!(*broken.written.lock().unwrap(), 0, "a failing source writes nothing");
         assert_eq!(*after.written.lock().unwrap(), 0, "a source turned off gets no write-back");
+    }
+
+    #[tokio::test]
+    async fn a_new_tab_follows_the_start_mode_and_its_controller_is_told_the_same() {
+        let workspace = workspace();
+        let commands = crate::commands::Commands::default();
+        let (ui, _ui_rx) = mpsc::unbounded_channel();
+        let (term, _term_rx) = mpsc::channel(4);
+        for mode in [ApprovalMode::Auto, ApprovalMode::Ask, ApprovalMode::Plan] {
+            let tab = new_tab(1, false, &workspace, &commands, &[], crate::notify::Channels::Off, mode, &ui, &term);
+            assert_eq!(tab.app.mode, mode);
+            assert_eq!(tab.app.auto.is_on(), mode == ApprovalMode::Auto);
+            // The first thing the controller hears is the mode the screen shows.
+            let (_commands, mut rx) = command_channel(tab.app.mode);
+            assert!(matches!(rx.try_recv(), Ok(Command::Mode(told)) if told == tab.app.mode));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_started_in_auto_still_asks_before_reading_a_secrets_file() {
+        use nixxa_contracts::{Action, ActionId, ActionRequest, ApprovalPort, Asking, SandboxAction, Verdict};
+        let workspace = workspace();
+        let commands = crate::commands::Commands::default();
+        let (ui, _ui_rx) = mpsc::unbounded_channel();
+        let (term, _term_rx) = mpsc::channel(4);
+        let tab =
+            new_tab(1, false, &workspace, &commands, &[], crate::notify::Channels::Off, ApprovalMode::Auto, &ui, &term);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approvals = crate::ports::TuiApprovals::new(tx, tab.app.auto.clone());
+        let read = ActionRequest {
+            id: ActionId::new("a1"),
+            action: Action::Sandbox { action: SandboxAction::ReadFile { path: ".env".into() } },
+            reason: None,
+        };
+        let asking =
+            tokio::spawn(async move { approvals.ask(&read, "it usually holds secrets", Asking::Always).await });
+        let Some(UiEvent::Approval(prompt)) = rx.recv().await else { panic!("Auto must still ask") };
+        prompt.answer(Verdict::Deny("no".into()));
+        assert_eq!(asking.await.unwrap(), Verdict::Deny("no".into()));
     }
 }
