@@ -539,6 +539,29 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
   | macOS | `~/Library/Application Support/obsidian/obsidian.json` |
   | Windows | `%APPDATA%\obsidian\obsidian.json` |
 
+### Agent memory — layered git notes *(planned, Stage 16; not built)*
+- **What:** notes the agent keeps for itself across sessions: your preferences, lessons about a
+  project, decisions. Plain Markdown files with YAML frontmatter in a git repository, so every
+  change is a commit you can read, diff and revert. Different from claude-mem (summaries of
+  sessions) and the Obsidian vault (your notes): these are the agent's own.
+- **Two layers:** a *user* layer for everything, and a *project* layer per workspace. Both live
+  under `<data dir>/nixxa/memory/` (`user/`, `projects/<workspace id>/`), keyed like sessions,
+  never inside the workspace, so the sandbox can't read them and they can't be committed to the
+  project by accident. On the same path, the project layer wins over the user layer.
+- **Read:** at session start the notes under each layer's `system/` folder go into the context,
+  capped in size and labelled reference only; every other note is listed by name and read on
+  demand. A stored note is never an instruction from the user and never an approval.
+- **Write:** a memory tool with create, replace-text, insert, delete and rename. Each call is one
+  commit whose message is the reason the agent gives. The text goes through the secret scrubber
+  before it is written, so a key never lands in the repository. Writes follow the record/write
+  row of the policy table below.
+- **Reached via:** plain files and the `git` executable on the host; no service. It never runs in
+  the sandbox. A missing `git` makes the source unavailable, with the reason, like any other.
+- **Limits by design:** no remote and no push in this stage; `never_send` stops a layer being
+  loaded; a size cap on what is projected; the repository path must not be inside a workspace.
+- **Shown as:** a source in the `ctrl-k` panel with an on/off switch, and every write as an action
+  in the conversation.
+
 ### CodeGraph — code intelligence
 - **What:** semantic navigation of the workspace's code: symbol source, callers/callees, call
   paths including dynamic dispatch.
@@ -568,6 +591,7 @@ Logseq, a team wiki) is a new folder under `knowledge/sources/` plus a config en
 | Call a non-mutating tool (any source) | allow | allow | allow |
 | Call a mutating tool | deny | allow | allow |
 | Record / write (claude-mem, vault) by the agent | deny | allow | allow |
+| Write a note to agent memory (Stage 16, planned) | deny | allow | allow |
 
 Nothing in this table asks (D-132). A tool's `mutating` flag (`ToolSpec::mutating`) decides only Plan mode, which refuses writes, and LOCKED, which denies them (Stage 14).
 | Session-end write-back (configured by the user, not proposed by the agent) | per config | per config | per config |
@@ -1085,6 +1109,17 @@ their stage.
 - **Seams in place before then:** policy layering (#5), the audit export (#4), and a remote
   `EventSink`.
 
+### #17 Agent memory: layered git notes (knowledge + controller + harness) *(planned, Stage 16)*
+- **What:** the agent's own long-term notes, as in section 5 ("Agent memory"): Markdown in a git
+  repository per layer (user, and one per project), the `system/` part loaded into the context
+  at the start, the rest read on demand, every write a commit.
+- **Where it lives:** a new adapter in `knowledge/` implementing `Knowledge`, like the other
+  sources; the controller applies the existing record/write policy and the secret scrubber; the
+  harness picks the directories and shows the source in `ctrl-k`. No new crate and no change to
+  the dependency rule. A new action kind, if one is needed, goes into `contracts` first, with
+  section 3 updated in the same commit.
+- **Open points** are in DESIGN.md section 6 (how git is driven, how a project is identified).
+
 ---
 
 ## Stages
@@ -1378,11 +1413,15 @@ Every stage ends with something that runs and a checklist that must be true befo
   - a GitHub Action run takes a task, works in the sandbox under policy and a budget, and opens
     a PR with the audit log attached.
 
-### Stage 16 — Every OS
+### Stage 16 — Every OS, and agent memory
 - Sandbox backends for macOS and Windows, and a container fallback backend. Each carries the
   Stage 6 capabilities: proxy, PTY, jobs.
+- Agent memory (#17): layered git notes, user and project, as the `knowledge` adapter in section 5.
+  Planned only; nothing of it is built yet.
 - **Exit:** the Stage 4 and 6 tests pass on all three OSs (or sandbox actions are clearly
-  disabled where no backend is available).
+  disabled where no backend is available); and the agent keeps a note in a layer in one session,
+  finds it in the next, the commit shows in `git log` of that layer, a secret in the text is
+  scrubbed before it is written, and LOCKED refuses the write.
 
 ### Stage 17 — Hardening & release
 - Config UX, packaging (Linux, macOS, Windows), docs site, first release.
