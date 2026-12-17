@@ -637,7 +637,12 @@ mod tests {
         assert!(said(Place::SandboxHere).contains("change the user's real files"));
         assert!(said(Place::SandboxCopy).contains("real directory is not changed"));
         for p in [Place::Sandbox, Place::SandboxHere, Place::SandboxCopy] {
-            assert!(said(p).contains("/workspace") && said(p).contains("only localhost"), "{p:?}");
+            if cfg!(windows) {
+                // The Windows sandbox has its own wording (and says it is unverified).
+                assert!(said(p).contains("Windows AppContainer") && said(p).contains("not yet verified"), "{p:?}");
+            } else {
+                assert!(said(p).contains("/workspace") && said(p).contains("only localhost"), "{p:?}");
+            }
         }
     }
 
