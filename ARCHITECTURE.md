@@ -738,6 +738,11 @@ cloud accounts.
   WSL2/container — see open questions). Until an OS has a backend, Nixxa runs there with
   sandbox actions **disabled** (chat and knowledge still work) unless a container runtime
   (Docker/Podman) is available as a fallback backend.
+  *Windows, PR D (D-172 to D-174), unverified on real hardware:* `WindowsSandbox` runs each
+  command in an AppContainer with no capabilities and a Job Object of its own; the workspace is
+  granted through one ACL entry; files, undo and the repo map go through `HostSandbox` after
+  Windows' path tricks are refused (`winplan.rs`). No terminal, services, LSP or network
+  allowlist; protected paths are file actions only.
 
 ---
 
@@ -1429,6 +1434,8 @@ Every stage ends with something that runs and a checklist that must be true befo
 ### Stage 16 — Every OS, agent memory and a new UI
 - Sandbox backends for macOS and Windows, and a container fallback backend. Each carries the
   Stage 6 capabilities: proxy, PTY, jobs.
+  - PR D, Windows (D-172 to D-174): built, unverified on real hardware. Jobs and checkpoints
+    carried; no proxy (no network capability instead), no ConPTY terminal (#22 open).
 - Agent memory (#17): layered git notes, user and project, as the `knowledge` adapter in section 5.
   Planned only; nothing of it is built yet.
 - The single-column UI and Auto as the default mode (#18). Planned only; nothing of it is built.

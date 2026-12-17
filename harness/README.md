@@ -226,7 +226,7 @@ its fake (scripted brain, fake sandbox, in-memory store, fake knowledge).
 | `src/ports.rs` | `EventSink` and `ApprovalPort` over one unbounded channel to the UI loop |
 | `src/wiring.rs` | Composition root; holds the Stage 2 end-to-end test |
 | `src/place.rs` | The start-up question: the three choices, the second question, blocked choices |
-| `src/workplace.rs` | Builds the chosen place's sandbox and instructions; the workspace guard; finding the daemon |
+| `src/workplace.rs` | Builds the chosen place's sandbox and instructions (bubblewrap on Linux, `WindowsSandbox` on Windows, unverified, D-172); the workspace guard; finding the daemon |
 | `src/sessions.rs` | The session list (`ctrl-s`): rows, grouping, filtering, keys, and the timestamps replay and the audit show |
 | `src/network.rs` | The network settings (`ctrl+n`): modes, presets, hosts, recent requests, keys (D-065) |
 | `src/notify.rs` | Notifications (D-069): presence, the badge, the bell and desktop notifications, their safe text |

@@ -10,7 +10,7 @@ sudo pacman -S bubblewrap      # Arch
 sudo apt install bubblewrap    # Debian, Ubuntu
 ```
 
-The sandbox is Linux only. On macOS and Windows only the **This directory** workplace is offered, which runs with your real files and no isolation.
+The sandbox runs on Linux and, unverified so far, on Windows, where commands run in an AppContainer with no network and no terminal yet. On macOS only the **This directory** workplace is offered, which runs with your real files and no isolation.
 
 ## Build
 
