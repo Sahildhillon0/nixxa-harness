@@ -1051,13 +1051,14 @@ their stage.
   question.
 - **Mapping:**
   - prompts → turns;
-  - events → session updates (messages, tool calls with diffs, plans);
+  - events → session updates (complete scrubbed messages, never raw deltas; tool calls with diffs; plans);
   - approvals → the editor's permission requests;
   - plan mode → ACP plans.
 - **Where work happens:** execution stays in Nixxa's sandbox. The editor sees the changes on
   disk and as diffs. No editor filesystem calls, including unsaved-buffer reads (D-155).
 - `harness/src/acp.rs` owns the JSON-RPC connection. `acp/session.rs` starts a controller
-  per session and handles account/model and mode options. `acp/events.rs` implements both
+  per session and handles account/model changes between turns and mode changes even mid-turn.
+  `acp/events.rs` implements both
   ports; cancellation interrupts the controller even during permission requests (D-156, D-157).
 
 ### #12 GitHub Action / CI mode (harness)

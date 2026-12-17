@@ -38,14 +38,16 @@ nixxa --verify ../results/audit.jsonl
   costs are a floor: pair cost with a step cap.
 - Prompts are denied and recorded. `--allow-edits` pre-authorizes ordinary reads,
   listings, writes and patches as Auto. Mandatory asks, plans and shell commands are
-  still denied. Project restrictions apply, plus protection for Git metadata,
-  `.github`, `.gitmodules` and `.gitattributes`. No fallback to the host.
+  still denied. Project restrictions apply, plus protection for `.git`, `.gitmodules`
+  and `.gitattributes` at every depth and `.github` at the root. No fallback to the host.
 - Complete events go to stdout unless `--events` names a new file. `--output`
   (default `.nixxa-ci`) receives `audit.jsonl`, `summary.md` and `changes.patch`.
   Use fresh paths **outside** the checkout. The patch includes existing changes
   against HEAD and non-ignored new files, not the current output files. Use a clean
   workspace without secrets. Treat all artifacts as private; keep the summary's audit
-  head separately. A possible secret in a patch blocks publication.
+  head separately. A possible secret blocks publication, marks the summary failed
+  and exits 1. Text patches are redacted. Git binary patches are scanned using the
+  unencoded diff and withheld in full on a match.
 - Exit **0**: turn completed (individual actions can be denied); **1**: runtime,
   provider, sandbox or output failure; **2**: invalid invocation, task, policy or
   missing budget; **3**: stopped at a budget, with artifacts.
@@ -84,9 +86,10 @@ policy, protected paths, credential scrubber and session store apply. An unavail
 is an error, never a switch to host execution. No personal knowledge sources, editor MCP
 servers, unsaved buffers, session loading or autonomous wake-up turns in this frontend.
 
-Choose `model` (account with its saved model) and `mode` (`ask`, `plan`, `auto`, `locked`)
-through `session/set_config_option` between prompts. Send text or resource links in
-`session/prompt`. `session/update` streams messages, tools and plan progress. Answer
+Choose `model` (account with its saved model) between prompts through `session/set_config_option`.
+Change `mode` (`ask`, `plan`, `auto`, `locked`) even during a turn using that method or
+`session/set_mode`. Send text or resource links in `session/prompt`. `session/update` reports
+complete scrubbed messages, tool calls and plan progress, never raw text deltas. Answer
 `session/request_permission` with Allow once or Reject; plan consent covers the whole plan.
 `session/cancel` interrupts a pending turn, including an unanswered permission request.
 The prompt returns `cancelled` or `end_turn` after the final updates.
