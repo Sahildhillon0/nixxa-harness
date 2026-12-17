@@ -508,6 +508,10 @@ New decisions get the next ID. A reversed decision is struck through, not delete
   executable is smaller and matches how worktrees work (D-150), but then a missing `git` disables
   the source. And how is a workspace identified for the project layer (canonical path, as
   sessions are, or the git remote)? A moved or cloned project would lose its notes by path.
+- Agent memory: should a write to the *user* layer ask, or at least be shown apart from project
+  notes? Unlike a project note, it reaches every later session in every project, so text the agent
+  read in one repository (a README, a fetched page) could shape its notes, and so its work, in
+  all the others. A project-layer write stays where it was made.
 - Agent memory: should the project layer be shareable with a team later (a remote, or a folder
   in the repository), given that a note is never an instruction to another user's agent?
 - More network presets (Go proxy, Maven Central, RubyGems)? Git over SSH stays unsupported (D-064:
