@@ -1496,6 +1496,7 @@ pub(crate) mod tests {
                 sources: Arc::new(Sources::new(vec![memory as Arc<dyn Knowledge>])),
                 personal: Vec::new(),
                 instructions: String::new(),
+                mode: nixxa_contracts::ApprovalMode::Ask,
             };
             let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
             (controller(brain, scripted().1, workspace, &place, store, &link, services), ui)
