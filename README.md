@@ -236,7 +236,8 @@ nixxa-sandboxd` (or `cargo build --workspace`) once. Without them, the sandboxed
 as unavailable, with the reason. Without `bwrap`, a podman or docker container can stand in
 (weaker: the engine is trusted too): build `scripts/build-static-daemon.sh`, put
 `target/static/nixxa-sandboxd-static` beside `nixxa`, and have `debian:bookworm-slim` pulled.
-On macOS and Windows only **This directory** is available for now.
+On macOS and Windows the sandboxed choices use Docker Desktop or Podman the same way, with no
+network (UNVERIFIED on real machines so far): see [Quick start](docs/quick-start.md#macos-and-windows-docker-desktop-or-podman).
 
 **Keys worth knowing:** `shift-tab` switches between Ask (every action asks first) and Auto (no
 prompts); `ctrl-a` accounts; `ctrl-c` interrupts (twice: quit).

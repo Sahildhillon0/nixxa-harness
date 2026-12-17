@@ -740,7 +740,9 @@ cloud accounts.
   (Docker/Podman) is available as a fallback backend. *Done on Linux (PR E, D-175 to D-177):*
   the same client starts the same daemon (a static build) with `podman|docker run --rm -i`
   instead of bubblewrap, used only when `bwrap` is missing. Weaker than bubblewrap: the engine
-  is trusted too. Not yet on macOS and Windows, where the client is still Linux-only.
+  is trusted too. *PR F (D-178 to D-180):* the client builds on macOS and Windows too and uses the
+  container there (paths translated for the engine's VM, the daemon built for its architecture,
+  no network: the proxy is Linux-only). UNVERIFIED on real Macs and Windows machines.
 
 ---
 
@@ -1432,8 +1434,9 @@ Every stage ends with something that runs and a checklist that must be true befo
 ### Stage 16 — Every OS, agent memory and a new UI
 - Sandbox backends for macOS and Windows, and a container fallback backend. Each carries the
   Stage 6 capabilities: proxy, PTY, jobs. *PR E, the container fallback (D-175 to D-177):*
-  built and passing the conformance suite on Linux with podman and docker; offered on macOS
-  and Windows once the daemon client is ported there.
+  built and passing the conformance suite on Linux with podman and docker. *PR F (D-178 to
+  D-180):* offered on macOS and Windows through Docker Desktop or Podman, network off;
+  cross-checked with clippy for both targets, UNVERIFIED on real hardware.
 - Agent memory (#17): layered git notes, user and project, as the `knowledge` adapter in section 5.
   Planned only; nothing of it is built yet.
 - The single-column UI and Auto as the default mode (#18). Planned only; nothing of it is built.
