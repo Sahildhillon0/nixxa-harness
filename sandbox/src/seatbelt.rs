@@ -56,7 +56,9 @@ impl std::error::Error for BadPath {}
 /// `path` as an SBPL string literal, quotes included.
 pub fn literal(path: &Path) -> Result<String, BadPath> {
     let text = path.to_str().ok_or_else(|| BadPath(format!("{} is not valid UTF-8", path.display())))?;
-    if !path.is_absolute() || !text.starts_with('/') {
+    // A macOS profile names macOS paths, so this is a string check: `Path::is_absolute` would
+    // refuse `/Users/me` on a Windows host, where the generator's tests also run.
+    if !text.starts_with('/') {
         return Err(BadPath(format!("{text:?} is not an absolute path")));
     }
     if text.chars().any(char::is_control) {
