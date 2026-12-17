@@ -22,7 +22,12 @@ Linux, macOS and Windows. See
 - Sessions start in Auto in every place, This directory included; `default_mode` in
   `config.toml` (`auto`, `ask`, `plan`) changes it, and the controller is told the same mode
   first. Secret-file reads and `ask_commands` still ask in Auto.
-- Still planned in Stage 16: macOS and Windows sandbox backends, agent memory (#17).
+- Still planned in Stage 16: macOS and Windows sandbox backends.
+
+**Stage 16 PR B, agent memory: done.** The `memory` adapter in `knowledge` (D-166 to
+D-168): `user-memory` and `project-memory`, git repositories under `<data dir>/nixxa/memory/`,
+`system/` notes in the primer, a `write` tool whose every call is one commit, git isolated from the
+user's config, a lock per layer. The controller's `own_sources` makes those writes free and scrubbed.
 
 **Stage 15, editor and CI: done.**
 - `nixxa acp` (D-155 to D-157): Nixxa as an ACP agent over stdio JSON-RPC. Prompts become turns,
