@@ -7,7 +7,8 @@
 //!
 //! The sandboxed places need Linux, `bwrap` and the `nixxa-sandboxd` binary (D-050); without
 //! `bwrap`, a podman or docker container running a static `nixxa-sandboxd-static` instead
-//! (D-175 to D-177; bubblewrap always wins when it is installed). A place
+//! (D-175 to D-177; bubblewrap always wins when it is installed). On macOS and Windows the
+//! container is the only way (D-178 to D-180), unverified on those machines so far. A place
 //! that can't be used is reported by [`blocked`] and never replaced by something less isolated
 //! (D-008); the in-memory `FakeSandbox` is only used with `--fake` and in tests. The workspace
 //! guard ([`guard`], D-049) keeps the agent out of the home directory and the places that hold
@@ -84,20 +85,19 @@ const SECRET_ENV: [&str; 1] = ["ANTHROPIC_API_KEY"];
 #[cfg(target_os = "linux")]
 const DAEMON: &str = "nixxa-sandboxd";
 /// The static Linux daemon the container runs (D-176).
-#[cfg(target_os = "linux")]
 const CONTAINER_DAEMON: &str = "nixxa-sandboxd-static";
+/// Where a prebuilt static daemon is, when it isn't beside `nixxa` or on `PATH` (D-180).
+const CONTAINER_DAEMON_VAR: &str = "NIXXA_CONTAINER_DAEMON";
 /// The image the container runs in; it must already be on the machine (D-176).
-#[cfg(target_os = "linux")]
 const CONTAINER_IMAGE: &str = "docker.io/library/debian:bookworm-slim";
 /// CPUs the container may use.
-#[cfg(target_os = "linux")]
 const CONTAINER_CPUS: u32 = 2;
 
 /// What runs the sandboxed places' daemon.
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub(crate) enum Backend {
     /// `nixxa-sandboxd` under bubblewrap.
+    #[cfg(target_os = "linux")]
     Bwrap(PathBuf),
     /// The static daemon in a podman or docker container (D-175).
     Container(nixxa_sandbox::container::Container, PathBuf),
@@ -303,16 +303,6 @@ fn remove_old_stores(root: &Path, now: std::time::SystemTime, running: &dyn Fn(u
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn sandboxed(
-    _place: Place,
-    _workspace: &WorkspaceInfo,
-    _checkpoints: Option<CheckpointConfig>,
-) -> Result<Workplace, String> {
-    Err(NOT_LINUX.into())
-}
-
-#[cfg(target_os = "linux")]
 fn sandboxed(
     place: Place,
     workspace: &WorkspaceInfo,
@@ -324,30 +314,42 @@ fn sandboxed(
 }
 
 /// bubblewrap when it is installed (D-177), else a container engine that works, or why neither
-/// can be used.
-#[cfg(target_os = "linux")]
+/// can be used. On macOS and Windows only the container (D-178).
 fn backend() -> Result<Backend, String> {
+    use nixxa_sandbox::container::HostOs;
+
     let path = std::env::var_os("PATH");
     let dirs: Vec<PathBuf> = std::env::split_paths(&path.clone().unwrap_or_default()).collect();
     let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    #[cfg(target_os = "linux")]
     if dirs.iter().any(|dir| dir.join("bwrap").is_file()) {
         let daemon = find_daemon(exe_dir.as_deref(), path, DAEMON).ok_or(DAEMON_MISSING)?;
         return Ok(Backend::Bwrap(daemon));
     }
-    let Some(daemon) = find_daemon(exe_dir.as_deref(), path, CONTAINER_DAEMON) else {
-        return Err(format!("{BWRAP_MISSING}; {CONTAINER_DAEMON_MISSING}"));
-    };
-    let env = ["XDG_RUNTIME_DIR", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "CONTAINER_HOST"]
-        .iter()
-        .filter_map(|name| Some((name.to_string(), std::env::var_os(name)?)))
-        .collect();
-    nixxa_sandbox::container::detect(&dirs, env, CONTAINER_IMAGE, CONTAINER_CPUS)
+    let daemon = container_daemon(std::env::var_os(CONTAINER_DAEMON_VAR), exe_dir.as_deref(), path)
+        .map_err(|why| format!("{NO_BWRAP}{why}"))?;
+    let os = HostOs::current();
+    let env = os.engine_env().iter().filter_map(|name| Some((name.to_string(), std::env::var_os(name)?))).collect();
+    nixxa_sandbox::container::detect(os, &dirs, env, CONTAINER_IMAGE, CONTAINER_CPUS)
         .map(|container| Backend::Container(container, daemon))
-        .map_err(|why| format!("{BWRAP_MISSING}; and {why}"))
+        .map_err(|why| format!("{NO_BWRAP}{NO_ENGINE_JOIN}{why}"))
+}
+
+/// The static daemon: where `NIXXA_CONTAINER_DAEMON` says (refused if nothing is there, never
+/// looked for elsewhere instead), else beside `nixxa` or on `PATH`.
+fn container_daemon(var: Option<OsString>, exe_dir: Option<&Path>, path: Option<OsString>) -> Result<PathBuf, String> {
+    if let Some(set) = var.filter(|v| !v.is_empty()) {
+        let set = PathBuf::from(set);
+        return if set.is_file() {
+            Ok(set)
+        } else {
+            Err(format!("{CONTAINER_DAEMON_VAR} is {}, which isn't a file", set.display()))
+        };
+    }
+    find_daemon(exe_dir, path, CONTAINER_DAEMON).ok_or_else(|| CONTAINER_DAEMON_MISSING.to_string())
 }
 
 /// A sandboxed place, with the daemon binary and scratch root given.
-#[cfg(target_os = "linux")]
 pub(crate) fn sandboxed_with(
     place: Place,
     workspace: &WorkspaceInfo,
@@ -383,12 +385,13 @@ pub(crate) fn sandboxed_with(
     Ok(Workplace { place, sandbox, copy, undo_off: None, policy: Arc::default(), checks: Arc::default(), fake: false })
 }
 
-#[cfg(target_os = "linux")]
 fn bwrap(dir: &Path, backend: &Backend, checkpoints: Option<CheckpointConfig>) -> Result<Arc<dyn Sandbox>, String> {
     use nixxa_sandbox::bwrap::{BwrapConfig, BwrapSandbox};
 
     let daemon = match backend {
-        Backend::Bwrap(daemon) | Backend::Container(_, daemon) => daemon,
+        #[cfg(target_os = "linux")]
+        Backend::Bwrap(daemon) => daemon,
+        Backend::Container(_, daemon) => daemon,
     };
     let mut config = BwrapConfig::new(dir, daemon);
     config.checkpoints = checkpoints;
@@ -398,6 +401,7 @@ fn bwrap(dir: &Path, backend: &Backend, checkpoints: Option<CheckpointConfig>) -
     config.runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     config.jobs = job_limits();
     let sandbox = match backend {
+        #[cfg(target_os = "linux")]
         Backend::Bwrap(_) => BwrapSandbox::new(config),
         Backend::Container(container, _) => BwrapSandbox::in_container(config, container.clone()),
     }
@@ -406,32 +410,39 @@ fn bwrap(dir: &Path, backend: &Backend, checkpoints: Option<CheckpointConfig>) -
 }
 
 /// `<data dir>/nixxa/scratch`, where the sandbox's scratch folders live.
-#[cfg(target_os = "linux")]
 fn scratch_root() -> Option<PathBuf> {
     paths::data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("scratch"))
 }
 
 /// Removes scratch folders left by earlier runs (older than a few days).
 pub(crate) fn remove_old_scratch() {
-    #[cfg(target_os = "linux")]
     if let Some(root) = scratch_root() {
         crate::copy::remove_old(&root, crate::copy::MAX_AGE);
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-const NOT_LINUX: &str = "needs Linux for now; macOS and Windows sandboxes come in a later stage";
+/// What starts a reason the sandboxed places can't be used: on Linux, that bubblewrap is
+/// missing; elsewhere, that they need a container engine (unverified there, D-178).
 #[cfg(target_os = "linux")]
-const BWRAP_MISSING: &str = "bubblewrap isn't installed (`pacman -S bubblewrap` or `apt install bubblewrap`)";
+const NO_BWRAP: &str = "bubblewrap isn't installed (`pacman -S bubblewrap` or `apt install bubblewrap`); ";
+#[cfg(not(target_os = "linux"))]
+const NO_BWRAP: &str = "needs Docker Desktop or Podman here (UNVERIFIED on this OS): ";
+/// Between [`NO_BWRAP`] and why no engine works.
+#[cfg(target_os = "linux")]
+const NO_ENGINE_JOIN: &str = "and ";
+#[cfg(not(target_os = "linux"))]
+const NO_ENGINE_JOIN: &str = "";
 #[cfg(target_os = "linux")]
 const DAEMON_MISSING: &str =
     "nixxa-sandboxd wasn't found; build it with `cargo build -p nixxa-sandbox --bin nixxa-sandboxd`";
 #[cfg(target_os = "linux")]
 const CONTAINER_DAEMON_MISSING: &str = "a container can't be used instead either: nixxa-sandboxd-static wasn't found \
      (build it with `scripts/build-static-daemon.sh` and put it beside nixxa or on PATH)";
+#[cfg(not(target_os = "linux"))]
+const CONTAINER_DAEMON_MISSING: &str = "the static Linux daemon nixxa-sandboxd-static wasn't found (build it with \
+     `scripts/build-static-daemon-in-container.sh` and set NIXXA_CONTAINER_DAEMON to it, or put it beside nixxa)";
 
 /// Looks for the daemon binary `name` next to the harness executable, then on `PATH` (D-050).
-#[cfg(target_os = "linux")]
 fn find_daemon(exe_dir: Option<&Path>, path: Option<OsString>, name: &str) -> Option<PathBuf> {
     let beside = exe_dir.map(|dir| dir.join(name)).filter(|p| p.is_file());
     beside.or_else(|| std::env::split_paths(&path.unwrap_or_default()).map(|dir| dir.join(name)).find(|p| p.is_file()))
@@ -439,22 +450,27 @@ fn find_daemon(exe_dir: Option<&Path>, path: Option<OsString>, name: &str) -> Op
 
 /// Why the sandboxed places can't be used on this machine, if they can't.
 fn sandbox_unavailable() -> Option<String> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        Some(NOT_LINUX.into())
+    match backend() {
+        Ok(Backend::Container(container, _)) => {
+            let _ = CONTAINER_LABEL.set(container_note(&container));
+            None
+        }
+        #[cfg(target_os = "linux")]
+        Ok(Backend::Bwrap(_)) => None,
+        Err(why) => Some(why),
     }
-    #[cfg(target_os = "linux")]
-    {
-        match backend() {
-            Ok(Backend::Container(container, _)) => {
-                let _ = CONTAINER_LABEL.set(format!(
-                    "{} isolated: weaker than bubblewrap (shared kernel, the engine is trusted)",
-                    container.backend_name()
-                ));
-                None
-            }
-            Ok(Backend::Bwrap(_)) => None,
-            Err(why) => Some(why),
+}
+
+/// The place picker's line about a container sandbox (D-177, D-178).
+fn container_note(container: &nixxa_sandbox::container::Container) -> String {
+    use nixxa_sandbox::container::HostOs;
+    let name = container.backend_name();
+    match container.os {
+        HostOs::Linux => format!("{name} isolated: weaker than bubblewrap (shared kernel, the engine is trusted)"),
+        HostOs::Mac | HostOs::Windows => {
+            format!(
+                "{name} isolated: in the engine's Linux VM, the engine is trusted; no network here (the allowlist needs Linux)"
+            )
         }
     }
 }
@@ -631,15 +647,41 @@ mod tests {
         assert!(err.starts_with("can't work in this directory"), "{err}");
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn sandboxed_places_say_why_they_are_unavailable() {
-        let real = blocked(&std::env::temp_dir(), false);
-        for place in [Place::Sandbox, Place::SandboxHere, Place::SandboxCopy] {
-            assert!(real.iter().any(|(p, why)| *p == place && why.contains("Linux")), "{place:?}");
+    fn the_picker_marks_a_container_off_linux_as_unverified_and_offline() {
+        use nixxa_sandbox::container::{Arch, Container, Engine, HostOs};
+        let on = |os| Container {
+            engine: Engine::Docker,
+            program: "docker".into(),
+            image: "img".into(),
+            rootless: false,
+            env: Vec::new(),
+            cpus: 1,
+            os,
+            arch: Arch::X86_64,
+        };
+        let linux = container_note(&on(HostOs::Linux));
+        assert!(linux.starts_with("container (docker) isolated: weaker than bubblewrap"), "{linux}");
+        for (os, name) in [(HostOs::Mac, "macOS"), (HostOs::Windows, "Windows")] {
+            let note = container_note(&on(os));
+            assert!(note.starts_with(&format!("container (docker, UNVERIFIED on {name}) isolated")), "{note}");
+            assert!(note.contains("no network"), "{note}");
         }
-        let fake = blocked(&std::env::temp_dir(), true);
-        assert!(!fake.iter().any(|(p, _)| *p == Place::Sandbox), "the demo's sandbox is the fake one");
+    }
+
+    #[test]
+    fn a_set_container_daemon_variable_is_used_or_refused_never_passed_over() {
+        let dir = std::env::temp_dir().join(format!("nixxa-daemon-var-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(CONTAINER_DAEMON), "").unwrap();
+        let path = Some(std::env::join_paths([&dir]).unwrap());
+        let given = dir.join("prebuilt");
+        let err = container_daemon(Some(given.clone().into()), None, path.clone()).unwrap_err();
+        assert!(err.contains(CONTAINER_DAEMON_VAR), "a missing file isn't replaced by the one on PATH: {err}");
+        std::fs::write(&given, "").unwrap();
+        assert_eq!(container_daemon(Some(given.clone().into()), None, path.clone()), Ok(given));
+        assert_eq!(container_daemon(None, None, path), Ok(dir.join(CONTAINER_DAEMON)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "linux")]

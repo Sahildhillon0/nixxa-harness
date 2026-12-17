@@ -36,7 +36,7 @@ fn setup() -> Option<(Container, PathBuf)> {
         .iter()
         .filter_map(|name| Some((name.to_string(), std::env::var_os(name)?)))
         .collect();
-    match container::detect(&path, env, &image, 2) {
+    match container::detect(container::HostOs::Linux, &path, env, &image, 2) {
         Ok(container) => Some((container, daemon)),
         Err(why) => skip(why),
     }
