@@ -88,7 +88,7 @@ servers, unsaved buffers, session loading or autonomous wake-up turns in this fr
 
 Choose `model` (account with its saved model) between prompts through `session/set_config_option`.
 Change `mode` (`ask`, `plan`, `auto`, `locked`) even during a turn using that method or
-`session/set_mode`. Send text or resource links in `session/prompt`. `session/update` reports
+`session/set_mode`; switching to `locked` refuses a permission request still open. Send text or resource links in `session/prompt`. `session/update` reports
 complete scrubbed messages, tool calls and plan progress, never raw text deltas. Answer
 `session/request_permission` with Allow once or Reject; plan consent covers the whole plan.
 `session/cancel` interrupts a pending turn, including an unanswered permission request.

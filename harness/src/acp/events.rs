@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use nixxa_contracts::{
@@ -30,7 +32,13 @@ pub(super) struct Ports {
     pub key: String,
     pub tx: mpsc::UnboundedSender<(String, Notice)>,
     pub auto: AutoApprove,
+    /// Counts switches into LOCKED. An answer to a request asked before the latest switch
+    /// is refused, as the TUI refuses open prompts when LOCKED begins (Stage 14).
+    pub locks: Arc<AtomicU64>,
 }
+
+/// Why a request answered after the editor switched to LOCKED is refused.
+pub(super) const LOCKED: &str = "LOCKED mode began while this was waiting for the editor";
 
 impl EventSink for Ports {
     fn emit(&self, event: Event) {
@@ -43,9 +51,13 @@ impl EventSink for Ports {
 }
 
 impl Ports {
-    async fn permission(&self, subject: Subject) -> bool {
+    /// `Err` when the editor switched to LOCKED while the request was open.
+    async fn permission(&self, subject: Subject) -> Result<bool, ()> {
+        let before = self.locks.load(Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.tx.send((self.key.clone(), Notice::Permission(subject, tx))).is_ok() && matches!(rx.await, Ok(true))
+        let allowed =
+            self.tx.send((self.key.clone(), Notice::Permission(subject, tx))).is_ok() && matches!(rx.await, Ok(true));
+        if self.locks.load(Ordering::SeqCst) != before { Err(()) } else { Ok(allowed) }
     }
 }
 
@@ -57,17 +69,17 @@ impl ApprovalPort for Ports {
         }
         let mut call = tool(request);
         call["content"] = json!([text(reason), text(&call["rawInput"].to_string())]);
-        if self.permission(Subject::Action(call)).await {
-            Verdict::Allow
-        } else {
-            Verdict::Deny("Not approved by editor".into())
+        match self.permission(Subject::Action(call)).await {
+            Ok(true) => Verdict::Allow,
+            Ok(false) => Verdict::Deny("Not approved by editor".into()),
+            Err(()) => Verdict::Deny(LOCKED.into()),
         }
     }
 
     async fn ask_plan(&self, plan: &Plan) -> PlanVerdict {
         let call = json!({"title":format!("Approve entire plan: {}",plan.summary),
             "kind":"think","status":"pending","rawInput":plan,"content":[text(&json!(plan).to_string())]});
-        if self.permission(Subject::Plan(call)).await {
+        if self.permission(Subject::Plan(call)).await == Ok(true) {
             PlanVerdict::Approved(plan.clone())
         } else {
             PlanVerdict::Rejected
