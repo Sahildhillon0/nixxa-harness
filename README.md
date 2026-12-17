@@ -63,6 +63,13 @@ Replace one, and the rest never notice.
 > can also outlive the TUI: `nixxa --serve` runs the engine as a background service,
 > `nixxa --attach` joins it (starting it if needed), `ctrl-q` detaches, and `nixxa --stop` ends it.
 >
+> **Stage 15 — Editor and CI: done.** `nixxa acp` runs Nixxa as an Agent Client Protocol agent
+> over stdio, so an ACP editor drives a session: approvals arrive as the editor's permission
+> requests, changes as diffs, and the editor never writes (the sandbox does). `nixxa run --ci
+> --task <text|file>` runs headless with no human: anything policy doesn't allow is denied,
+> budgets are mandatory, and it writes JSONL events, a verified audit file, a patch and a
+> summary. `action.yml` wraps it as a GitHub Action (see `docs/examples/nixxa.yml`).
+>
 > **Stage 14 — Policy, replay and audit: done.** `m` cycles Ask → Plan → Auto → **LOCKED**
 > (talk and read only: writes, exec and mutating knowledge tools are denied without asking).
 > `AGENTS.md` (or your `policy.toml`) can silence a source (`never_send = ["vault"]`: its tools

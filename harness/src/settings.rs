@@ -6,7 +6,11 @@ use nixxa_contracts::Secret;
 
 pub(crate) const USAGE: &str = "\
 Usage: nixxa [--continue] [--fake] [--attach | --serve | --stop]
+       nixxa acp [--fake]
        nixxa --export <session> [--verify <file>]
+       nixxa run --ci --task <text|file> [--fake] [--events <file>] [--output <dir>]
+                 [--provider anthropic|gemini|openai|mistral|groq]
+                 [--steps N] [--tokens N] [--minutes N] [--cost-usd N] [--allow-edits]
 
   --continue   Resume the latest conversation started in this directory (a new one if there
                is none).
@@ -33,7 +37,7 @@ Environment:
   ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, MISTRAL_API_KEY, GROQ_API_KEY
                       Use this key for that provider (read-only; never saved).
                       GOOGLE_API_KEY is not read: it is often another Google service's key.
-  NIXXA_MODEL         Model to use (default: claude-sonnet-5-5).
+  NIXXA_MODEL         Model to use (Claude default: claude-sonnet-5-5; required for other CI providers).
   NIXXA_EFFORT        low | medium | high | xhigh | max (default: the model's own).
   NIXXA_LOG           Log level: error | warn | info | debug | trace (default: info).
   NIXXA_NOTIFY        When a job or a turn finishes while you're away: desktop (a desktop
@@ -44,6 +48,8 @@ Environment:
 /// Settings for one run.
 #[derive(Debug, Default)]
 pub(crate) struct Settings {
+    pub(crate) acp: bool,
+    pub(crate) run: Option<Box<crate::ci::Run>>,
     /// Use the scripted brain instead of a real model.
     pub(crate) fake: bool,
     /// Resume the latest session for the current directory (`--continue`).
@@ -93,7 +99,22 @@ pub(crate) fn parse(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Parsed, String> {
     let mut settings = Settings::default();
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    if args.next_if(|arg| arg == "acp").is_some() {
+        settings.acp = true;
+        for flag in args.by_ref() {
+            match flag.as_str() {
+                "--fake" => settings.fake = true,
+                "-h" | "--help" => return Ok(Parsed::Help),
+                _ => return Err(format!("unknown acp argument `{flag}`\n\n{USAGE}")),
+            }
+        }
+    }
+    if args.peek().is_some_and(|arg| arg == "run") {
+        let run = crate::ci::parse(args.by_ref().skip(1))?;
+        settings.fake = run.fake;
+        settings.run = Some(Box::new(run));
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fake" => settings.fake = true,

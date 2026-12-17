@@ -5,10 +5,12 @@
 //! and sessions kept in SQLite; knowledge is CodeGraph beside a fake. See ARCHITECTURE.md § Stages.
 
 mod accounts_view;
+mod acp;
 mod app;
 mod audit;
 mod browser;
 mod checks;
+mod ci;
 mod cloud;
 mod commands;
 mod config;
@@ -71,8 +73,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(run) = &settings.run {
+        return runtime.block_on(ci::run(run, &settings));
+    }
     // The audit commands work without the TUI: export a session, or check an export's chain.
-    let outcome: Result<(), String> = if settings.export.is_some() || settings.verify.is_some() {
+    let outcome: Result<(), String> = if settings.acp {
+        runtime.block_on(acp::run(settings))
+    } else if settings.export.is_some() || settings.verify.is_some() {
         runtime.block_on(audit_command(&settings))
     } else {
         runtime.block_on(tui::run(settings)).map_err(|err| err.to_string())

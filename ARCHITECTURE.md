@@ -682,7 +682,10 @@ cloud accounts.
   marks them read-only (#10).
 - **CI mode never runs on untrusted code with secrets** (#12): no `pull_request_target`
   checkout of a fork's head. The provider key comes from CI secrets and stays outside the
-  sandbox.
+  sandbox. The composite action rejects **all** PR events, requires a clean checkout of
+  the dispatched default-branch SHA and uses separate steps for inference and publication.
+  The caller must trust the workflow and action before running them, use an ephemeral
+  runner and disable checkout credential persistence (D-160).
 
 ### How the process model evolves
 - **Stages 2–3:** single process. The sandbox is a fake, labelled *not isolated* in the TUI. If
@@ -1041,30 +1044,37 @@ their stage.
   - Exports keep secrets redacted.
   *Done (D-154): `ctrl-e` in the list, `/export` for the open session, or `nixxa --export <session>`; written under `<data dir>/nixxa/exports`, verified before writing, and `nixxa --verify <file>` checks the chain.*
 
-### #11 Editor integration: Agent Client Protocol (harness)
+### #11 Editor integration: Agent Client Protocol (harness, Stage 15 implemented)
 - **The frontend:** `nixxa acp` runs Nixxa as an ACP agent over stdio JSON-RPC, for editors
   that speak ACP. It's a second frontend in the harness implementing `ApprovalPort` and
   `EventSink`. The start-up choice comes from the editor's session settings instead of the TUI
   question.
 - **Mapping:**
   - prompts → turns;
-  - events → session updates (messages, tool calls with diffs, plans);
+  - events → session updates (complete scrubbed messages, never raw deltas; tool calls with diffs; plans);
   - approvals → the editor's permission requests;
   - plan mode → ACP plans.
 - **Where work happens:** execution stays in Nixxa's sandbox. The editor sees the changes on
-  disk and as diffs. Reading the editor's unsaved buffers through ACP is optional and
-  read-only.
+  disk and as diffs. No editor filesystem calls, including unsaved-buffer reads (D-155).
+- `harness/src/acp.rs` owns the JSON-RPC connection. `acp/session.rs` starts a controller
+  per session and handles account/model changes between turns and mode changes even mid-turn.
+  `acp/events.rs` implements both
+  ports; cancellation interrupts the controller even during permission requests (D-156, D-157).
 
 ### #12 GitHub Action / CI mode (harness)
 - **The command:** `nixxa run --ci --task <text|file>` runs headless: JSONL events to a file or
   stdout, no human.
-- **Approvals** come only from policy (`AGENTS.md` plus the CI config). Anything that would ask
-  is denied. Alternatively, plan mode posts the plan as a PR comment and waits for a
-  maintainer's `/approve`.
-- **Budgets** are mandatory.
+- **Approvals** come only from policy (`AGENTS.md`, user policy and CI flags). Unanswered
+  prompts are denied; `--allow-edits` pre-authorizes ordinary file operations only.
+  No plan or `/approve` flow (D-158).
+- **Budgets** are mandatory; the controller stops between steps. The CI store is per run.
+- **Providers** use the read-only environment accounts in memory (D-102, D-161).
+  A single key selects its provider; multiple keys require `--provider`. `NIXXA_MODEL`
+  replaces interactive model selection without saving a choice or querying a picker.
 - **Output:** a branch or PR, a patch, the audit JSONL as an artifact, and a summary comment.
 - **Runs** on Linux runners with bubblewrap, like our own CI.
-- **Packaging:** shipped as a GitHub Action that wraps the binary.
+- **Packaging:** [composite action](action.yml) wrapping the binary. See the
+  [example](docs/examples/nixxa.yml) and [CLI and Action reference](harness/README.md#unattended-ci).
 - **Security** is in §7: no fork code with secrets, and the key stays outside the sandbox.
 
 ### #14 Team features (later)
@@ -1363,7 +1373,8 @@ Every stage ends with something that runs and a checklist that must be true befo
 ### Stage 15 — Editor and CI
 - `nixxa acp` (#11) and `nixxa run --ci` plus the GitHub Action (#12).
 - **Exit:**
-  - an ACP-capable editor drives a session, with approvals and diffs shown in the editor;
+  - an ACP-capable editor drives a session, with approvals and diffs shown in the editor
+    (protocol covered by the in-memory editor in `harness/src/acp/tests.rs`);
   - a GitHub Action run takes a task, works in the sandbox under policy and a budget, and opens
     a PR with the audit log attached.
 
