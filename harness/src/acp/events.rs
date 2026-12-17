@@ -1,0 +1,247 @@
+//! Controller events and permission requests use the same queue so a request cannot
+//! overtake its proposal, nor a prompt response its final tool update.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use nixxa_contracts::{
+    Action, ActionId, ActionRequest, ApprovalPort, Asking, Content, Event, EventSink, Outcome, Plan, PlanOutcome,
+    PlanVerdict, Role, SandboxAction, Verdict,
+};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use super::{session::Session, success};
+use crate::ports::AutoApprove;
+
+pub(super) enum Notice {
+    Event(Box<Event>),
+    Permission(Value, oneshot::Sender<bool>),
+}
+
+pub(super) struct Ports {
+    pub key: String,
+    pub tx: mpsc::UnboundedSender<(String, Notice)>,
+    pub auto: AutoApprove,
+}
+
+impl EventSink for Ports {
+    fn emit(&self, event: Event) {
+        let _ = self.tx.send((self.key.clone(), Notice::Event(Box::new(event))));
+    }
+}
+
+impl Ports {
+    async fn permission(&self, call: Value) -> bool {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send((self.key.clone(), Notice::Permission(call, tx))).is_ok() && matches!(rx.await, Ok(true))
+    }
+}
+
+#[async_trait]
+impl ApprovalPort for Ports {
+    async fn ask(&self, request: &ActionRequest, reason: &str, asking: Asking) -> Verdict {
+        if asking == Asking::ByMode && self.auto.is_on() {
+            return Verdict::Allow;
+        }
+        let mut call = tool(request);
+        call["content"] = json!([text(reason), text(&call["rawInput"].to_string())]);
+        if self.permission(call).await { Verdict::Allow } else { Verdict::Deny("Not approved by editor".into()) }
+    }
+
+    async fn ask_plan(&self, plan: &Plan) -> PlanVerdict {
+        let call = json!({"title":format!("Approve entire plan: {}",plan.summary),
+            "kind":"think","status":"pending","rawInput":plan,"content":[text(&json!(plan).to_string())]});
+        if self.permission(call).await { PlanVerdict::Approved(plan.clone()) } else { PlanVerdict::Rejected }
+    }
+}
+
+fn text(s: &str) -> Value {
+    json!({"type":"content","content":{"type":"text","text":s}})
+}
+
+fn describe(action: &Action) -> (&'static str, String) {
+    match action {
+        Action::Sandbox { action } => match action {
+            SandboxAction::Exec { command, .. } => ("execute", command.clone()),
+            SandboxAction::WriteFile { path, .. } => ("edit", format!("Write {path}")),
+            SandboxAction::Patch { path, .. } => ("edit", format!("Patch {path}")),
+            SandboxAction::ReadFile { path } => ("read", format!("Read {path}")),
+            SandboxAction::ListDir { path } => ("search", format!("List {path}")),
+            _ => ("other", format!("{:?}", action.kind())),
+        },
+        Action::Knowledge { action } => (
+            "other",
+            match action {
+                nixxa_contracts::KnowledgeAction::Call { source, tool, .. } => format!("{source}.{tool}"),
+                nixxa_contracts::KnowledgeAction::Record { source, .. } => format!("Record in {source}"),
+            },
+        ),
+        Action::Unavailable { tool, .. } => ("other", tool.clone()),
+    }
+}
+
+fn tool(request: &ActionRequest) -> Value {
+    let (kind, title) = describe(&request.action);
+    json!({"toolCallId":request.id,"title":title,"kind":kind,"status":"pending","rawInput":request.action})
+}
+
+pub(super) struct View {
+    root: PathBuf,
+    actions: HashMap<ActionId, Action>,
+    plan: Option<Plan>,
+    plan_call: Option<String>,
+    streamed: bool,
+}
+
+impl View {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root, actions: HashMap::new(), plan: None, plan_call: None, streamed: false }
+    }
+
+    // Use the controller's inputs and observations only. In particular, don't open
+    // a model-supplied path on the host to recover the old contents of a file.
+    fn content(&mut self, id: &ActionId, outcome: &Outcome) -> Vec<Value> {
+        let mut parts = Vec::new();
+        if let Some(Action::Sandbox { action }) = self.actions.remove(id) {
+            match (action, outcome) {
+                (SandboxAction::WriteFile { path, content }, Outcome::Written { .. }) => {
+                    parts.push(json!({"type":"diff","path":self.root.join(path),"newText":content}));
+                }
+                (SandboxAction::Patch { path, edits, .. }, Outcome::Patched { diff, .. }) => {
+                    for edit in edits {
+                        parts.push(json!({"type":"diff","path":self.root.join(&path),"oldText":edit.search,"newText":edit.replace}));
+                    }
+                    parts.push(text(diff));
+                }
+                _ => {}
+            }
+        }
+        if parts.is_empty() {
+            parts.push(text(&json!(outcome).to_string()));
+        }
+        parts
+    }
+
+    fn entries(&self, active: Option<&str>, finished: bool) -> Value {
+        let Some(plan) = &self.plan else { return json!([]) };
+        let current = active.and_then(|id| plan.steps.iter().position(|s| s.id() == id));
+        plan.steps
+            .iter()
+            .enumerate()
+            .map(|(i, step)| {
+                let status = if finished || current.is_some_and(|j| i < j) {
+                    "completed"
+                } else if current == Some(i) {
+                    "in_progress"
+                } else {
+                    "pending"
+                };
+                json!({"content":describe(&step.action()).1,"priority":"medium","status":status})
+            })
+            .collect()
+    }
+}
+
+impl Session {
+    pub fn notice(
+        &mut self,
+        key: &str,
+        notice: Notice,
+        sequence: u64,
+        send: &mut impl FnMut(Value) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut update = |body: Value| {
+            send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":key,"update":body}}))
+        };
+        let view = &mut self.view;
+        let event = match notice {
+            Notice::Event(e) => *e,
+            Notice::Permission(mut call, reply) => {
+                if self.cancelled || reply.is_closed() {
+                    return Ok(());
+                }
+                let id = json!(format!("permission-{sequence}"));
+                if let Some(plan) = &view.plan_call {
+                    call["toolCallId"] = json!(plan);
+                }
+                self.pending = Some((id.clone(), reply));
+                return send(json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission",
+                "params":{"sessionId":key,"toolCall":call,"options":[
+                    {"optionId":"allow","name":"Allow once","kind":"allow_once"},
+                    {"optionId":"deny","name":"Reject","kind":"reject_once"}
+                ]}}));
+            }
+        };
+        let message =
+            |text: String| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
+        match event {
+            Event::TextDelta { text, .. } => {
+                view.streamed = true;
+                update(message(text))
+            }
+            Event::Message { message: m, .. } if m.role == Role::Agent => {
+                if let Content::Text { text } = m.content {
+                    if !std::mem::take(&mut view.streamed) {
+                        update(message(text))?;
+                    }
+                }
+                Ok(())
+            }
+            Event::ActionProposed { request, .. } => {
+                let mut call = tool(&request);
+                call["sessionUpdate"] = json!("tool_call");
+                view.actions.insert(request.id, request.action);
+                update(call)
+            }
+            Event::ActionStarted { action_id, .. } => {
+                update(json!({"sessionUpdate":"tool_call_update","toolCallId":action_id,"status":"in_progress"}))
+            }
+            Event::ActionFinished { observation, .. } => {
+                let failed = match &observation.outcome {
+                    Outcome::Denied { .. } | Outcome::Failed { .. } => true,
+                    Outcome::Exec { exit_code, .. } => *exit_code != Some(0),
+                    _ => false,
+                };
+                let content = view.content(&observation.action_id, &observation.outcome);
+                update(json!({"sessionUpdate":"tool_call_update","toolCallId":observation.action_id,
+                    "status":if failed {"failed"}else{"completed"},"content":content,"rawOutput":observation.outcome}))
+            }
+            Event::PlanProposed { plan, .. } => {
+                let id = format!("plan-{sequence}");
+                update(
+                    json!({"sessionUpdate":"tool_call","toolCallId":id,"kind":"think","status":"pending","title":plan.summary}),
+                )?;
+                view.plan_call = Some(id);
+                view.plan = Some(plan);
+                update(json!({"sessionUpdate":"plan","entries":view.entries(None,false)}))
+            }
+            Event::PlanStepStarted { step, .. } => {
+                update(json!({"sessionUpdate":"plan","entries":view.entries(Some(&step),false)}))
+            }
+            Event::PlanEnded { outcome, .. } => {
+                if let Some(id) = view.plan_call.take() {
+                    let done = outcome == PlanOutcome::Finished;
+                    let entries = if done { view.entries(None, true) } else { json!([]) };
+                    update(json!({"sessionUpdate":"plan","entries":entries}))?;
+                    update(json!({"sessionUpdate":"tool_call_update","toolCallId":id,
+                        "status":if done {"completed"}else{"failed"},"rawOutput":outcome}))?;
+                    view.plan = None;
+                }
+                Ok(())
+            }
+            Event::Error { message: why, .. } => update(message(format!("Nixxa: {why}"))),
+            Event::TurnDone { .. } => {
+                view.streamed = false;
+                self.pending = None;
+                if let Some(id) = self.prompt.take() {
+                    send(success(&id, json!({"stopReason":if self.cancelled {"cancelled"}else{"end_turn"}})))?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}

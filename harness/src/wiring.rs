@@ -332,15 +332,19 @@ pub(crate) struct Overview {
 }
 
 impl Models {
-    /// The real thing: the OS keychain and the network.
-    pub(crate) fn new(settings: &Settings) -> Result<Self, String> {
-        let env_keys = settings
+    fn env_keys(settings: &Settings) -> Vec<EnvKey> {
+        settings
             .env_keys
             .iter()
             .map(|(provider, secret)| (*provider, secret))
             .chain(settings.docs_key.as_ref().map(|secret| (DOCS_PROVIDER, secret)))
             .map(|(provider, secret)| EnvKey { provider: ProviderId::new(provider), secret: secret.clone() })
-            .collect();
+            .collect()
+    }
+
+    /// The real thing: the OS keychain and the network.
+    pub(crate) fn new(settings: &Settings) -> Result<Self, String> {
+        let env_keys = Self::env_keys(settings);
         let cloud = CloudCli::all();
         // Anthropic sign-ins (D-136) renew and revoke through this; it does nothing until an
         // Anthropic sign-in account exists.
@@ -723,16 +727,58 @@ impl Models {
 
     /// The account for a provider's key from the environment (`GEMINI_API_KEY`…): read-only,
     /// so only its model choice is ever saved (D-102).
-    fn env_account(provider: KeyProvider) -> AccountRef {
-        AccountRef::new(provider.id, ENV_ACCOUNT)
+    fn env_client(
+        credentials: Arc<dyn Credentials>,
+        hosted: &HostedFactory,
+        provider: KeyProvider,
+        model: &str,
+    ) -> Result<(Hosted, AccountRef), String> {
+        let account = AccountRef::new(provider.id, ENV_ACCOUNT);
+        let brain = hosted(credentials, hosting(provider, model, None)?)
+            .map_err(|err| format!("could not set up the {} client: {err}", provider.name))?;
+        Ok((brain, account))
+    }
+
+    /// CI uses the same read-only accounts without an OS keychain, picker or saved choice.
+    pub(crate) async fn for_ci(
+        settings: &Settings,
+        scrubber: &Scrubber,
+        hosted: &HostedFactory,
+    ) -> Result<(Arc<dyn Brain>, AccountRef), String> {
+        let credentials = Arc::new(KeychainCredentials::in_memory(KeychainConfig {
+            env_keys: Self::env_keys(settings),
+            ..KeychainConfig::default()
+        }));
+        scrubber.set_known(credentials.fingerprints().await.map_err(|_| "cannot fingerprint CI credentials")?);
+        if settings.fake {
+            return Ok(scripted());
+        }
+        let selected = settings.run.as_ref().and_then(|run| run.provider.as_deref());
+        let provider = match (selected, settings.env_keys.as_slice()) {
+            (_, []) => {
+                let names = crate::settings::ENV_VARS.map(|(_, name)| name).join(", ");
+                return Err(format!("set a provider key ({names}) or use --fake"));
+            }
+            (None, [(id, _)]) => *id,
+            (None, _) => return Err("multiple provider keys set: use --provider or supply only one key".into()),
+            (Some(id), keys) if keys.iter().any(|(name, _)| *name == id) => id,
+            (Some(_), _) => return Err("no environment key for the selected --provider".into()),
+        };
+        if provider == ANTHROPIC {
+            let brain = hosted(credentials, crate::providers::Hosting::Anthropic(Box::new(config(settings))))
+                .map_err(|err| format!("could not set up the Anthropic client: {err}"))?;
+            return Ok((brain.brain(), AccountRef::new(ANTHROPIC, ENV_ACCOUNT)));
+        }
+        let provider = key_provider(provider).ok_or("unsupported CI provider")?;
+        let model = settings.model.as_deref().ok_or_else(|| format!("set NIXXA_MODEL for {}", provider.name))?;
+        let (brain, account) = Self::env_client(credentials, hosted, provider, model)?;
+        Ok((brain.brain(), account))
     }
 
     /// The models a provider offers the key in the environment, for the picker. The key is
     /// read from the environment account; it is never typed or stored.
     pub(crate) async fn list_env_models(&self, provider: KeyProvider) -> Result<Vec<ModelInfo>, String> {
-        let account = Self::env_account(provider);
-        let brain = (self.hosted)(self.credentials.clone(), hosting(provider, "", None)?)
-            .map_err(|err| format!("could not set up the {} client: {err}", provider.name))?;
+        let (brain, account) = Self::env_client(self.credentials.clone(), &*self.hosted, provider, "")?;
         brain.list_models(&account).await.map_err(|err| local_words(&err))
     }
 
@@ -740,9 +786,7 @@ impl Models {
     /// model choice for `<provider>:env` and makes it the account sessions start with. The key
     /// itself is never written anywhere.
     pub(crate) async fn save_env_model(&self, provider: KeyProvider, model: &str) -> Result<AccountInfo, String> {
-        let account = Self::env_account(provider);
-        let brain = (self.hosted)(self.credentials.clone(), hosting(provider, model, None)?)
-            .map_err(|err| format!("could not set up the {} client: {err}", provider.name))?;
+        let (brain, account) = Self::env_client(self.credentials.clone(), &*self.hosted, provider, model)?;
         if let Err(err) = brain.verify(&account).await {
             tracing::warn!(provider = provider.id, reason = kind(&err), "environment key or model check failed");
             return Err(local_words(&err));
