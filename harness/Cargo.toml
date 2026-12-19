@@ -22,6 +22,8 @@ nixxa-db = { workspace = true }
 nixxa-knowledge = { workspace = true }
 nixxa-sandbox = { workspace = true }
 ratatui = { workspace = true }
+# The update check and `nixxa update` (D-189): GitHub's releases API and the release's files.
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

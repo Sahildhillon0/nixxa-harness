@@ -102,7 +102,27 @@ async fn checks(settings: &Settings) -> Vec<Check> {
     checks.push(if started { accounts(settings).await } else { accounts_before_start(settings) });
     checks.push(git(on_path("git")));
     checks.push(service(crate::serve::is_running().await));
+    checks.push(update().await);
     checks
+}
+
+/// Whether a newer release is out (D-189). When the update check is turned off, GitHub isn't
+/// asked here either: turning it off means no request at all, `nixxa update` aside.
+async fn update() -> Check {
+    let config_off = crate::config::read(crate::paths::config_file().as_deref()).0.update_check_off;
+    if !crate::update::enabled(false, config_off, &|name| std::env::var(name).ok()) {
+        return Check::ok("update", "the check is off (run nixxa update to look now)");
+    }
+    let current = crate::update::Version::current();
+    match crate::update::latest().await {
+        Ok(latest) if latest.version > current => Check::warn(
+            "update",
+            format!("{} is available (this is {current}): {}", latest.version, latest.url),
+            "run `nixxa update`",
+        ),
+        Ok(_) => Check::ok("update", format!("{current} is the latest release")),
+        Err(why) => Check::ok("update", format!("couldn't check for a newer release: {why}")),
+    }
 }
 
 /// `config.toml`: absent is fine. One that can't be read or isn't TOML fails, since nothing

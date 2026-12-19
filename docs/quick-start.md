@@ -138,3 +138,19 @@ nixxa --continue    # resume the latest conversation started in this directory
 Sessions are stored in `~/.local/share/nixxa/nixxa.db` on Linux (or `$XDG_DATA_HOME/nixxa/nixxa.db`), `~/Library/Application Support/nixxa/nixxa.db` on macOS, and `%LOCALAPPDATA%\nixxa\nixxa.db` on Windows.
 
 Run `nixxa --help` for every flag.
+
+## Updating
+
+```sh
+nixxa update
+```
+
+`nixxa update` installs the latest release over your copy, after checking it against the release's `SHA256SUMS`. If Homebrew, Scoop, winget or cargo installed Nixxa, it prints that tool's update command instead. Running the install script again does the same as `nixxa update`.
+
+You don't have to watch for releases. Once a day Nixxa asks GitHub whether a newer one is out, and if so the status line shows `⬆ <version> available` and the conversation says how to update. The request carries nothing about you or your projects, but GitHub sees your IP address. To turn the check off, set `NIXXA_NO_UPDATE_CHECK=1`, or put this in `config.toml`:
+
+```toml
+update_check = false
+```
+
+`nixxa doctor` also has an `update` line saying whether you're on the latest release. When the check is off, doctor doesn't ask GitHub either.
