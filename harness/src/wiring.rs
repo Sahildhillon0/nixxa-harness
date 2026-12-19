@@ -111,6 +111,7 @@ pub(crate) fn controller(
             let mut config = ControllerConfig::new(workspace, account, instructions, services.scrubber);
             config.policy = workplace.policy();
             config.checks = workplace.checks();
+            config.own_sources = nixxa_knowledge::Memory::source_ids();
             // Read again right before they run: an agent that rewrote the script behind
             // `npm test` in this turn must not have it run as confirmed (D-085).
             config.checks_still_confirmed = Some(StillConfirmed(Arc::new(move |commands: &[String]| {
@@ -1432,6 +1433,105 @@ pub(crate) mod tests {
             };
             Ok(Box::pin(futures::stream::iter([Ok(BrainEvent::Intent { intent })])))
         }
+    }
+
+    /// Keeps one note in the user's memory, with a key in its text, then is done.
+    #[derive(Default)]
+    struct NoteKeeper {
+        step: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Brain for NoteKeeper {
+        fn describe(&self) -> nixxa_contracts::BrainInfo {
+            ScriptedBrain.describe()
+        }
+
+        async fn think(&self, _context: nixxa_contracts::Context) -> Result<nixxa_contracts::BrainStream, BrainError> {
+            use nixxa_contracts::{Action, ActionId, ActionRequest, BrainEvent, Intent, KnowledgeAction, SourceId};
+            let mut step = self.step.lock().unwrap();
+            *step += 1;
+            let intent = if *step == 1 {
+                Intent::Act {
+                    request: ActionRequest {
+                        id: ActionId::new("m1"),
+                        action: Action::Knowledge {
+                            action: KnowledgeAction::Call {
+                                source: SourceId::new("user-memory"),
+                                tool: "write".into(),
+                                args: serde_json::json!({
+                                    "op": "create",
+                                    "path": "system/deploy.md",
+                                    "text": "Deploy with blue-green. Key: AKIAIOSFODNN7EXAMPLE",
+                                    "reason": "Remember how this user deploys"
+                                }),
+                            },
+                        },
+                        reason: None,
+                    },
+                }
+            } else {
+                Intent::Done { summary: "noted".into() }
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(BrainEvent::Intent { intent })])))
+        }
+    }
+
+    /// Stage 16 exit criterion (#17): a note the agent keeps in one session, through the real
+    /// wiring and without asking in Ask mode, is in the next session's primer with its key
+    /// scrubbed, and is one commit in the layer's `git log`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stage_sixteen_a_note_kept_in_one_session_is_found_in_the_next() {
+        let scratch = Scratch::new("e2e16-memory");
+        let (user, project) =
+            (scratch.0.join("memory").join("user"), scratch.0.join("memory").join("projects").join("p"));
+        let session = |brain: Arc<dyn Brain>| {
+            let workspace = scratch.workspace();
+            let place = Workplace::new(crate::place::Place::Here, &workspace).unwrap();
+            let memory = Arc::new(nixxa_knowledge::Memory::discover(user.clone(), project.clone(), &workspace.root));
+            let (ui_tx, ui) = mpsc::unbounded_channel();
+            let link = UiLink::new(ui_tx, AutoApprove::default());
+            let services = Services {
+                scrubber: test_scrubber(),
+                sources: Arc::new(Sources::new(vec![memory as Arc<dyn Knowledge>])),
+                personal: Vec::new(),
+                instructions: String::new(),
+                mode: nixxa_contracts::ApprovalMode::Ask,
+            };
+            let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+            (controller(brain, scripted().1, workspace, &place, store, &link, services), ui)
+        };
+
+        let (mut first, mut ui) = session(Arc::new(NoteKeeper::default()));
+        first.start_session().await.unwrap();
+        let (commands, rx) = mpsc::channel(8);
+        let task = tokio::spawn(async move { first.run(rx).await });
+        let mut app = App::new(false);
+        app.scrubber = Some(test_scrubber());
+        drive(&mut app, &mut ui, &commands, "remember how I deploy").await;
+        commands.send(Command::Shutdown).await.unwrap();
+        task.await.unwrap();
+
+        let brain = Arc::new(Recording::default());
+        let (mut second, mut ui) = session(brain.clone());
+        second.start_session().await.unwrap();
+        let (commands, rx) = mpsc::channel(8);
+        let task = tokio::spawn(async move { second.run(rx).await });
+        drive(&mut app, &mut ui, &commands, "how do I deploy?").await;
+        commands.send(Command::Shutdown).await.unwrap();
+        task.await.unwrap();
+
+        let primer = serde_json::to_string(&brain.seen()[0].primer).unwrap();
+        assert!(primer.contains("Deploy with blue-green"), "the next session finds the note: {primer}");
+        assert!(!primer.contains("IOSFODNN7"), "the key was scrubbed before it was written: {primer}");
+        let note = std::fs::read_to_string(user.join("system").join("deploy.md")).unwrap();
+        assert!(!note.contains("IOSFODNN7"), "the key never landed in the repository: {note}");
+        let log =
+            std::process::Command::new("git").args(["log", "--format=%h %an: %s"]).current_dir(&user).output().unwrap();
+        let log = String::from_utf8_lossy(&log.stdout).into_owned();
+        println!("git log of the user layer:\n{log}");
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("Nixxa agent memory: Remember how this user deploys"), "{log}");
     }
 
     /// Stage 7 exit criterion (#3): a fake key planted in a file never reaches the provider (a

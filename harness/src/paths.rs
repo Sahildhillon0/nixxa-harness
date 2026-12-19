@@ -2,7 +2,9 @@
 //! on every OS.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 /// The operating systems Nixxa places files for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +67,30 @@ pub(crate) fn exports_dir() -> Option<PathBuf> {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn serve_socket() -> Option<PathBuf> {
     data_dir(Platform::current(), &|name| std::env::var_os(name)).map(|dir| dir.join("nixxa").join("serve.sock"))
+}
+
+/// Agent memory's two layers (D-166): `<data dir>/nixxa/memory/user` and
+/// `<data dir>/nixxa/memory/projects/<workspace id>` for the workspace at `root`.
+pub(crate) fn memory_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let memory = data_dir(Platform::current(), &|name| std::env::var_os(name))?.join("nixxa").join("memory");
+    Some((memory.join("user"), memory.join("projects").join(workspace_id(root))))
+}
+
+/// A workspace's id for its memory (D-166): its folder's name, made safe for every OS, then the
+/// first 16 hex digits of the SHA-256 of its path as sessions record it. The name is for people
+/// looking at the folder; the hash keeps two projects of the same name apart.
+pub(crate) fn workspace_id(root: &Path) -> String {
+    let name: String = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
+        .take(40)
+        .collect();
+    let digest = Sha256::digest(root.to_string_lossy().as_bytes());
+    let hash: String = digest[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    if name.is_empty() { hash } else { format!("{name}-{hash}") }
 }
 
 /// The user's own policy (#5, D-079): `<config dir>/nixxa/policy.toml`.
@@ -177,6 +203,16 @@ mod tests {
         let home = env(&[("HOME", abs("home"))]);
         assert_eq!(config_dir(Platform::Linux, &home), Some(abs("home").join(".config")));
         assert_eq!(config_dir(Platform::Windows, &env(&[("APPDATA", abs("roaming"))])), Some(abs("roaming")));
+    }
+
+    #[test]
+    fn a_workspace_id_is_its_safe_name_and_a_hash_of_its_path() {
+        let id = workspace_id(&abs("my project"));
+        assert!(id.starts_with("my-project-"), "{id}");
+        assert_eq!(id.len(), "my-project-".len() + 16);
+        assert_eq!(id, workspace_id(&abs("my project")), "the same path, the same id");
+        assert_ne!(workspace_id(&abs("a").join("w")), workspace_id(&abs("b").join("w")), "same name, other path");
+        assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "{id}");
     }
 
     #[test]

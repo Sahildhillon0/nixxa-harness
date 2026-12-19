@@ -530,6 +530,8 @@ impl Store for MemoryStore {
 /// `notes`: `search` reads, `write` changes things.
 pub struct Notes {
     pub calls: Mutex<Vec<String>>,
+    /// The arguments of each call, as the source got them.
+    pub args: Mutex<Vec<serde_json::Value>>,
 }
 
 pub fn spec(name: &str, mutating: bool) -> ToolSpec {
@@ -567,9 +569,10 @@ impl Knowledge for Notes {
         id: ActionId,
         _source: &SourceId,
         tool: &str,
-        _args: serde_json::Value,
+        args: serde_json::Value,
     ) -> Result<Observation, KnowledgeError> {
         self.calls.lock().unwrap().push(tool.into());
+        self.args.lock().unwrap().push(args);
         Ok(Observation::new(id, Outcome::Text { content: "notes".into() }))
     }
 
@@ -732,7 +735,7 @@ impl Rig {
             tokens: setup.tokens,
             cost: setup.cost,
         });
-        let notes = Arc::new(Notes { calls: Mutex::default() });
+        let notes = Arc::new(Notes { calls: Mutex::default(), args: Mutex::default() });
         let approvals = Arc::new(setup.approvals);
         let sink = Arc::new(Sink::default());
         let store = setup.store.unwrap_or_default();

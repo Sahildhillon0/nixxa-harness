@@ -13,6 +13,7 @@ Each session is saved, and you can replay it or export it as a tamper-evident au
 - [Audit and replay](audit-and-replay.md): replay a session, export it, and verify the export.
 - [Editor (ACP)](editor-acp.md): drive Nixxa from an editor that speaks the Agent Client Protocol.
 - [CI and the GitHub Action](ci-and-github-action.md): run Nixxa headless with `nixxa run --ci`.
+- [Agent memory](agent-memory.md): the notes the agent keeps for itself, where they live and how to read, undo or turn them off.
 
 ## More
 
