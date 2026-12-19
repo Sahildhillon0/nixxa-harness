@@ -19,10 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::event::Event as TermEvent;
-use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, EventStream,
-};
-use futures::StreamExt;
+use crossterm::event::{DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange};
 use ratatui::backend::{Backend, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Rect, Size};
@@ -557,7 +554,7 @@ where
         _ => (80, 24),
     };
     let _ = outgoing.send(ClientMessage::Input(WireInput::Resize { columns, rows }));
-    let mut keys = EventStream::new();
+    let mut keys = crate::paste::Keys::new();
     let result = loop {
         tokio::select! {
             message = incoming.recv() => match message {
