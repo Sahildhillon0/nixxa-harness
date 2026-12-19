@@ -22,6 +22,18 @@ cargo build --workspace
 
 `cargo build --workspace` also builds the sandbox daemon, `nixxa-sandboxd`. Nixxa looks for it next to the `nixxa` binary or on `PATH`. If `bwrap` or the daemon is missing, the sandboxed choices show as unavailable, with the reason.
 
+### No bubblewrap? Use podman or docker
+
+On Linux without `bwrap`, Nixxa can run the sandbox in a container instead. You need a working podman or docker, a static build of the daemon, and the image already pulled (Nixxa never pulls one itself):
+
+```sh
+./scripts/build-static-daemon.sh                       # makes target/static/nixxa-sandboxd-static
+cp target/static/nixxa-sandboxd-static target/debug/   # beside nixxa, or anywhere on PATH
+podman pull docker.io/library/debian:bookworm-slim     # or: docker pull debian:bookworm-slim
+```
+
+The start screen then shows `Sandbox  container (podman) isolated: ...` and the status line `container (podman) ● isolated`. It's a real sandbox, but a weaker one than bubblewrap: you're trusting the container engine too. Commands only get the tools that are in the image. When `bwrap` is installed it's always used instead.
+
 ## Try it offline first
 
 ```sh

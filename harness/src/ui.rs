@@ -1270,8 +1270,11 @@ fn draw_place(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
         Line::default(),
         Line::raw(question),
         Line::from(vec![Span::styled("Directory  ", theme.dim()), Span::raw(safe::line(&app.directory))]),
-        Line::default(),
     ];
+    if let Some(label) = crate::workplace::container_label() {
+        lines.push(Line::from(vec![Span::styled("Sandbox    ", theme.dim()), Span::raw(label)]));
+    }
+    lines.push(Line::default());
     for (i, (_row, name, detail)) in picker.rows().iter().enumerate() {
         let chosen = i == picker.selected;
         let marker = if chosen { "›" } else { " " };
