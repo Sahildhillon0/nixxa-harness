@@ -48,17 +48,17 @@ use crate::job::{End, Handles, Job, Table, Tail, no_such_job};
 use crate::lsp::{Files, Lsp, LspConfig, Spawn, Transport, on_path};
 
 /// The time limit when the action asks for none.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// The most time any one command gets, whatever it asks for.
-const MAX_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(600);
 /// How much of each of stdout and stderr is kept.
 const OUTPUT_CAP: usize = 64 * 1024;
 /// The largest file `ReadFile` returns.
 const READ_CAP: u64 = 1024 * 1024;
 /// How long a job's finished shell's pipes may stay open before its leftovers are killed.
-const LINGER: Duration = Duration::from_millis(250);
+pub(crate) const LINGER: Duration = Duration::from_millis(250);
 /// How long a job's output readers get once it has been killed.
-const DRAIN: Duration = Duration::from_secs(2);
+pub(crate) const DRAIN: Duration = Duration::from_secs(2);
 
 /// Settings for [`HostSandbox`]. The harness fills them in; this module reads no config.
 #[derive(Debug, Clone)]
@@ -169,7 +169,7 @@ impl HostSandbox {
     }
 
     /// The host path for a workspace-relative, `/`-separated path, if it stays inside the root.
-    fn resolve(&self, path: &str) -> Option<PathBuf> {
+    pub(crate) fn resolve(&self, path: &str) -> Option<PathBuf> {
         if path.starts_with('/') || path.starts_with('\\') {
             return None;
         }
@@ -552,7 +552,7 @@ fn kill_group(pid: u32) {
 }
 
 /// Reads a stream to its end into `tail`.
-async fn keep_last(stream: Option<impl AsyncRead + Unpin>, tail: Arc<Mutex<Tail>>) {
+pub(crate) async fn keep_last(stream: Option<impl AsyncRead + Unpin>, tail: Arc<Mutex<Tail>>) {
     let Some(mut stream) = stream else { return };
     let mut chunk = [0u8; 8192];
     loop {
@@ -568,7 +568,7 @@ async fn keep_last(stream: Option<impl AsyncRead + Unpin>, tail: Arc<Mutex<Tail>
 }
 
 /// Reads a stream to its end, keeping the first [`OUTPUT_CAP`] bytes.
-async fn capped(mut stream: impl AsyncRead + Unpin) -> String {
+pub(crate) async fn capped(mut stream: impl AsyncRead + Unpin) -> String {
     let mut kept = Vec::new();
     let mut dropped = 0usize;
     let mut chunk = [0u8; 8192];
@@ -595,7 +595,7 @@ async fn capped(mut stream: impl AsyncRead + Unpin) -> String {
     text
 }
 
-fn failed(message: impl Into<String>) -> Outcome {
+pub(crate) fn failed(message: impl Into<String>) -> Outcome {
     Outcome::Failed { message: message.into() }
 }
 

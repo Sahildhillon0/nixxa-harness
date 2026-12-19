@@ -35,6 +35,11 @@ mod proxy;
 mod proxy;
 mod repomap;
 pub mod seatbelt;
+#[cfg(windows)]
+pub mod windows;
+// Pure, so its tests run everywhere; only the Windows backend calls it.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod winplan;
 
 pub use lsp::{LspConfig, LspLanguage};
 

@@ -747,6 +747,11 @@ cloud accounts.
   is trusted too. *PR F (D-178 to D-180):* the client builds on macOS and Windows too and uses the
   container there (paths translated for the engine's VM, the daemon built for its architecture,
   no network: the proxy is Linux-only). UNVERIFIED on real Macs and Windows machines.
+  *Windows without a container engine, PR D (D-172 to D-174), unverified by hand:* `WindowsSandbox` runs each
+  command in an AppContainer with no capabilities and a Job Object of its own; the workspace is
+  granted through one ACL entry; files, undo and the repo map go through `HostSandbox` after
+  Windows' path tricks are refused (`winplan.rs`). No terminal, services, LSP or network
+  allowlist; protected paths are file actions only.
 
 ---
 
@@ -1443,6 +1448,8 @@ Every stage ends with something that runs and a checklist that must be true befo
   built and passing the conformance suite on Linux with podman and docker. *PR F (D-178 to
   D-180):* offered on macOS and Windows through Docker Desktop or Podman, network off;
   cross-checked with clippy for both targets, UNVERIFIED on real hardware.
+  - PR D, Windows (D-172 to D-174): built, the fallback when no container engine works; unverified by hand. Jobs and checkpoints
+    carried; no proxy (no network capability instead), no ConPTY terminal (#22 open).
 - Agent memory (#17): layered git notes, user and project, as the `knowledge` adapter in section 5.
   Built in PR B (D-166 to D-168).
 - The single-column UI and Auto as the default mode (#18). **Done in PR A.**

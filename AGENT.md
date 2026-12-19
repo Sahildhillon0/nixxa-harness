@@ -44,6 +44,14 @@ existing client. The harness uses it on Linux only when `bwrap` is missing, and 
 `container (<engine>)`. Tests: `sandbox/tests/container.rs` (conformance and each guarantee) with
 `NIXXA_CONTAINER_DAEMON` and `NIXXA_CONTAINER_IMAGE`. Not yet on macOS and Windows.
 
+**Stage 16 PR D, the Windows sandbox: built, unverified on real hardware** (D-172 to D-174).
+`WindowsSandbox`, used only on Windows when no container engine works (the container wins):
+an AppContainer with no capabilities and a Job Object per command; files through
+`HostSandbox` after `winplan.rs`'s path checks; jobs and checkpoints carried; no terminal (#22
+open), services, LSP or network allowlist. `unsafe_code` is now `deny`, allowed only in
+`sandbox/src/windows/container.rs`. Its conformance and isolation tests run (and pass) only on the
+`windows-latest` CI job. Commands get only the system's environment variables.
+
 **Stage 15, editor and CI: done.**
 - `nixxa acp` (D-155 to D-157): Nixxa as an ACP agent over stdio JSON-RPC. Prompts become turns,
   events become session updates (messages, tool calls with diffs, plans), approvals become the

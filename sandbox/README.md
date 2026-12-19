@@ -24,6 +24,21 @@ as Seatbelt resolves it (`..`, `//`, `/tmp` for `/private/tmp`), is refused. Its
 on every OS and check the profile text, nothing more. No place uses it yet, because
 `nixxa-sandboxd` is still Linux-only. Apple has deprecated `sandbox-exec`.
 
+**The Windows sandbox (Stage 16 PR D, D-172 to D-174), unverified on real hardware.**
+The harness uses it only on Windows when no container engine works (the container wins).
+`windows::WindowsSandbox` runs each command in `cmd.exe` in an AppContainer with no capabilities
+and a Job Object of its own (kill on close, 512 processes, 4 GiB per process, CPU time up to the
+time limit, UI restrictions); the workspace is granted to the container through one inherited ACL
+entry, removed on drop. Files, undo and the repo map go through `HostSandbox`, after
+`winplan::check_path` refuses `..`, drives, UNC, streams, trailing dots, device and 8.3 names.
+It doesn't stop reads of what every AppContainer may read (most of `C:\Windows`), kernel or
+Win32k attacks, or commands changing protected paths; it has no terminal, services, LSP or
+network allowlist, and reports the network as `Unrestricted`. The pure parts (`src/winplan.rs`)
+are tested on every OS; `tests/windows_conformance.rs` runs only on the `windows-latest` CI job.
+Commands see only the system's environment variables (`winplan::command_env`), as Linux's
+`--clearenv`; two sandboxes on one workspace in one process share its profile and grant.
+The Win32 calls live in `src/windows/container.rs`, the workspace's only `unsafe` (D-174).
+
 **Cuts keep whole lines and never split a token (Stage 7, D-074).** Wherever output is cut to
 fit a cap (a command's first 64 KiB, a job's last bytes, a patch's diff), the cut moves to a line
 break within 4 KiB (so a value keeps the name on its line), or else off any token, back to the
