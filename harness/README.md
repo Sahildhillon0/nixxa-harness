@@ -148,7 +148,7 @@ fragments and the sandbox's unified diff. The editor watches the real files on d
 - **Approval modes:** `shift-tab` switches Ask ↔ Auto (`ports::AutoApprove`); in Auto,
   `TuiApprovals` approves at once and the action is marked `auto`. D-052.
 - **Start account:** the one set up last (the `active_account` setting), else the first provider
-  with a default account, in the order Anthropic, Gemini, OpenAI, Mistral, Groq, custom, local,
+  with a default account, in the order Anthropic, Gemini, OpenAI, Mistral, Groq, custom, OpenCode Go, local,
   OpenRouter (a stored key or an environment key). A local account without a
   model reopens setup on its server.
 - **Accounts screen (`accounts_view.rs`, D-106):** `ctrl-a`. Rows come from `Models::overview`
@@ -171,13 +171,13 @@ fragments and the sandbox's unified diff. The editor watches the real files on d
      `verify` → saved as `local:default` with the model.
   3. **OpenRouter sign-in** (below).
   4. **Anthropic sign-in:** a Claude subscription or a Console-created API key (below).
-  5. to 9. **Gemini, OpenAI, Mistral, Groq, another OpenAI-compatible server** (D-102,
+  5. to 10. **Gemini, OpenAI, Mistral, Groq, another OpenAI-compatible server, OpenCode Go** (D-102, D-181,
      `providers.rs`): the key (masked) → the provider's models listed with it (the free check of
      the key; models that can't use tools are hidden) → the pick is checked with `verify` →
      saved as `<provider>:default` with the model, and a custom server's URL as the account's
      `url` setting. A custom server asks for its URL first. The brain is picked from the account's
      provider (`wiring::Models::brain_for`).
-  10. to 12. **Amazon Bedrock, Google Vertex AI, Azure / Microsoft Foundry** (`cloud.rs`, D-114,
+  11. to 13. **Amazon Bedrock, Google Vertex AI, Azure / Microsoft Foundry** (`cloud.rs`, D-114,
       D-115): one form each: the profile (AWS profile, gcloud configuration, Entra tenant), where
       it points (region; project and location; endpoint and API) and the model or deployment.
       `Models::save_cloud` gets a session through a throwaway in-memory account and checks the

@@ -8,7 +8,7 @@ Press `ctrl-a`, then `a`, to open the setup screen. It opens on its own the firs
 
 | Kind | Providers | What you give Nixxa |
 |---|---|---|
-| API key | Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, any OpenAI-compatible endpoint | The key (masked). Nixxa checks it with a cheap test call, then you pick a model from the provider's list |
+| API key | Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, OpenCode Go, any OpenAI-compatible endpoint | The key (masked). Nixxa checks it with a cheap test call, then you pick a model from the provider's list |
 | Sign-in | OpenRouter; Anthropic (a Claude subscription or a Console account) | A browser login |
 | Local | LM Studio, Ollama, llama.cpp server | A base URL, no secret |
 | Cloud | Claude on Amazon Bedrock; Gemini or Claude on Google Vertex AI; OpenAI models or Claude on Azure / Microsoft Foundry | Your AWS profile, gcloud configuration or Entra tenant |
@@ -31,6 +31,10 @@ Nixxa first shows what leaves your machine and asks you to confirm. Everything i
 ### Anthropic sign-in
 
 Choose a Claude subscription or a Console account, approve in the browser, and paste back the code it shows. A subscription is saved as `anthropic:claude`; a Console sign-in creates an API key saved as `anthropic:console`.
+
+### OpenCode Go
+
+Choose **OpenCode Go API key** and paste the key from your Go subscription ([opencode.ai/console/go](https://opencode.ai/console/go)). Nixxa lists Go's models (decision and embedding models are left out, since they can't act) and talks to the one you pick through Go's OpenAI-compatible API, `https://opencode.ai/inference/go/openai/v1`. Requests count against your plan's limits; Nixxa doesn't estimate a cost. A pay-as-you-go OpenCode key is served from another address and won't work here, so `OPENCODE_API_KEY` isn't read from the environment.
 
 ### Cloud routes
 
@@ -69,6 +73,7 @@ nixxa
 | `enter` | Switch the open session to this account, even another provider. The conversation goes on |
 | `d` | Make it the default |
 | `p` | Pin it to the current directory, so sessions started there use it |
+| `m` | Change its model, from the models its provider lists (not a cloud account: remove it and add it again). Used from the next turn |
 | `r` | Rename |
 | `x` | Remove |
 | `a` | Add an account |

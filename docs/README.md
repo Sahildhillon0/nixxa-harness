@@ -7,7 +7,7 @@ Each session is saved, and you can replay it or export it as a tamper-evident au
 ## Pages
 
 - [Quick start](quick-start.md): install what Nixxa needs, run it, and give it a first task.
-- [Accounts and providers](accounts-and-providers.md): Claude, Gemini, OpenAI, Mistral, Groq, OpenRouter, local models and cloud accounts.
+- [Accounts and providers](accounts-and-providers.md): Claude, Gemini, OpenAI, Mistral, Groq, OpenCode Go, OpenRouter, local models and cloud accounts.
 - [Modes and approvals](modes-and-approvals.md): Ask, Plan, Auto and LOCKED, plus undo and secret redaction.
 - [Policy and budgets](policy-and-budgets.md): the `nixxa-policy` block, protected paths, denied tools and spending limits.
 - [Audit and replay](audit-and-replay.md): replay a session, export it, and verify the export.
