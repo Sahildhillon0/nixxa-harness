@@ -43,6 +43,27 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test --workspace --all-features
 
+  # The release's scripts, without a release (D-187): they parse, and the package manifests
+  # render from a SHA256SUMS (and refuse one that misses an archive).
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh -n scripts/install.sh
+      - run: pwsh -NoProfile -Command '$null = [scriptblock]::Create((Get-Content -Raw scripts/install.ps1))'
+      - name: Render the manifests
+        run: |
+          i=0
+          for t in aarch64-apple-darwin.tar.gz x86_64-apple-darwin.tar.gz aarch64-unknown-linux-gnu.tar.gz \
+                   x86_64-unknown-linux-gnu.tar.gz x86_64-pc-windows-msvc.zip; do
+            i=$((i + 1)); printf '%064d  nixxa-0.0.1-%s\n' "$i" "$t" >> sums
+          done
+          ./packaging/render.sh 0.0.1 sums out
+          python3 -c 'import json; json.load(open("out/nixxa.json"))'
+          ruby -c out/nixxa.rb
+          head -n 4 sums > partial
+          if ./packaging/render.sh 0.0.1 partial out2; then echo "a missing checksum must fail"; exit 1; fi
+
   check-deps:
     runs-on: ubuntu-latest
     steps:

@@ -1461,7 +1461,7 @@ Every stage ends with something that runs and a checklist that must be true befo
   setting puts it back to Ask, and a secrets-file read still asks in Auto.
 
 ### Stage 17 — Hardening & release
-- Config UX, packaging (Linux, macOS, Windows), docs site, first release.
+- Config UX, packaging (Linux, macOS, Windows), docs site, first release. *PR A (D-186):* `nixxa doctor`. *PR B (D-187):* the release workflow, install scripts, Homebrew, Scoop and winget manifests, and version 0.1.0.
 - **Exit:** `v0.1.0` tagged and installable on all three OSs.
 
 ### Stage 18 — Team (later)

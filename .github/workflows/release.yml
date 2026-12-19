@@ -1,0 +1,256 @@
+name: Release
+
+# A `v*` tag builds every platform's archive, publishes a GitHub Release with them and their
+# checksums, then updates the Homebrew tap, the Scoop bucket and winget (D-187). Each package
+# manager step is skipped, with a note, until its token secret is set.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "An existing v* tag to rebuild and publish"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - id: check
+        name: The tag matches the workspace version
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::the tag is $TAG but Cargo.toml says $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # Linux: nixxa, the bubblewrap daemon, and the static daemon (the container route's, and the
+  # one macOS and Windows archives carry for the engine's VM). Built on 22.04 so the dynamic
+  # binaries run on glibc 2.35 and later.
+  linux:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: |
+          cargo build --release --locked -p nixxa-harness --bin nixxa -p nixxa-sandbox --bin nixxa-sandboxd
+          ./scripts/build-static-daemon.sh
+      - name: Package
+        run: |
+          name="nixxa-${{ needs.version.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp target/release/nixxa target/release/nixxa-sandboxd target/static/nixxa-sandboxd-static \
+             README.md LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cp target/static/nixxa-sandboxd-static "dist/nixxa-sandboxd-static-${{ matrix.target }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/nixxa-sandboxd-static-*
+
+  # macOS: nixxa (both CPUs built on the Apple silicon runner), and the static Linux daemon for the engine's VM (arm64 on Apple silicon,
+  # x86_64 on Intel), so the container route works without building anything (D-180).
+  macos:
+    needs: [version, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            daemon: aarch64-unknown-linux-gnu
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            daemon: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-${{ matrix.daemon }}
+          path: linux
+      # Both on the Apple silicon runner: Intel is cross-compiled (Xcode builds for both).
+      - name: Build
+        run: cargo build --release --locked -p nixxa-harness --bin nixxa --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          name="nixxa-${{ needs.version.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/nixxa" README.md LICENSE "dist/$name/"
+          cp "linux/nixxa-sandboxd-static-${{ matrix.daemon }}" "dist/$name/nixxa-sandboxd-static"
+          chmod +x "dist/$name/nixxa-sandboxd-static"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  # Windows: nixxa.exe, and the x86_64 static Linux daemon for Docker Desktop or Podman.
+  windows:
+    needs: [version, linux]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64-unknown-linux-gnu
+          path: linux
+      - name: Build
+        run: cargo build --release --locked -p nixxa-harness --bin nixxa
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "nixxa-${{ needs.version.outputs.version }}-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item target/release/nixxa.exe, README.md, LICENSE "dist/$name/"
+          Copy-Item linux/nixxa-sandboxd-static-x86_64-unknown-linux-gnu "dist/$name/nixxa-sandboxd-static"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+
+  release:
+    needs: [version, linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums and manifests
+        run: |
+          mkdir -p upload
+          cp artifacts/*.tar.gz artifacts/*.zip upload/
+          cp scripts/install.sh scripts/install.ps1 upload/
+          (cd upload && sha256sum nixxa-* > SHA256SUMS)
+          cat upload/SHA256SUMS
+          ./packaging/render.sh "${{ needs.version.outputs.version }}" upload/SHA256SUMS packaging-out
+          cp packaging-out/nixxa.json upload/nixxa.scoop.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaging
+          path: packaging-out
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" upload/* --clobber
+          else
+            gh release create "$TAG" upload/* --title "Nixxa $TAG" --notes-file packaging-out/notes.md
+          fi
+
+  homebrew:
+    needs: [version, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packaging
+          path: packaging-out
+      - name: Update the tap
+        env:
+          TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN isn't set: the tap wasn't updated (packaging-out/nixxa.rb is in the artifacts)"
+            exit 0
+          fi
+          git clone "https://x-access-token:$TOKEN@github.com/${{ github.repository_owner }}/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp packaging-out/nixxa.rb tap/Formula/nixxa.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/nixxa.rb
+          git commit -m "nixxa ${{ needs.version.outputs.version }}" || exit 0
+          git push
+
+  scoop:
+    needs: [version, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packaging
+          path: packaging-out
+      - name: Update the bucket
+        env:
+          TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::notice::SCOOP_BUCKET_TOKEN isn't set: the bucket wasn't updated (nixxa.scoop.json is on the release)"
+            exit 0
+          fi
+          git clone "https://x-access-token:$TOKEN@github.com/${{ github.repository_owner }}/scoop-bucket.git" bucket
+          mkdir -p bucket/bucket
+          cp packaging-out/nixxa.json bucket/bucket/nixxa.json
+          cd bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/nixxa.json
+          git commit -m "nixxa ${{ needs.version.outputs.version }}" || exit 0
+          git push
+
+  # winget takes a pull request to microsoft/winget-pkgs; wingetcreate opens it from the
+  # manifests rendered above, with a token that can fork that repository.
+  winget:
+    needs: [version, release]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packaging
+          path: packaging-out
+      - name: Submit to winget
+        shell: pwsh
+        env:
+          TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if (-not $env:TOKEN) {
+            Write-Output "::notice::WINGET_TOKEN isn't set: nothing was submitted to winget (the manifests are in the artifacts)"
+            exit 0
+          }
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          ./wingetcreate.exe submit --token $env:TOKEN packaging-out/winget
