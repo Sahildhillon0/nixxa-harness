@@ -1497,7 +1497,7 @@ pub(crate) mod tests {
             let intent = match *step {
                 1 => act(SandboxAction::ReadFile { path: ".env".into() }),
                 2 => act(SandboxAction::Exec {
-                    command: "cat .env".into(),
+                    command: if cfg!(windows) { "type .env" } else { "cat .env" }.into(),
                     cwd: None,
                     timeout_ms: None,
                     background: false,

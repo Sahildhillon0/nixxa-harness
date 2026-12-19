@@ -16,8 +16,8 @@ pub mod container;
 mod cut;
 mod events;
 pub mod fake;
+mod group;
 pub mod host;
-#[cfg(unix)]
 mod host_service;
 #[cfg(unix)]
 mod host_terminal;

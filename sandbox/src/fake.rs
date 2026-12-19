@@ -110,6 +110,13 @@ impl Scripted {
                                 self.send(&format!("{} {}\r\n", size.rows, size.cols));
                             }
                         }
+                        // What the conformance suite asks on Windows.
+                        "mode con" => {
+                            let size = self.open.as_ref().map(|(_, size, _)| *size);
+                            if let Some(size) = size {
+                                self.send(&format!("    Lines:  {}\r\n    Columns:  {}\r\n", size.rows, size.cols));
+                            }
+                        }
                         _ => self.send("(the demo's terminal runs nothing)\r\n"),
                     }
                     self.send(PROMPT);
@@ -496,7 +503,8 @@ impl Sandbox for FakeSandbox {
         let mut state = self.services.lock().map_err(|_| SandboxError::Unavailable("the service broke".into()))?;
         state.opened += 1;
         let number = state.opened;
-        if spec.program == "cat" {
+        // The suite's echo service: `cat`, or on Windows a PowerShell loop.
+        if spec.program == "cat" || spec.program == "powershell" {
             state.open.insert(number, tx);
         } else {
             let _ = tx.send(ServiceEvent::Closed { reason: format!("`{}` was not found", spec.program) });

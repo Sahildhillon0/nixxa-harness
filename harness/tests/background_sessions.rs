@@ -4,14 +4,12 @@
 //!
 //! The wire types are the harness's own source, compiled into this test: the binary has no
 //! library to import them from, and the test speaks exactly what the service speaks.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 #[path = "../src/wire.rs"]
 #[allow(dead_code)]
 mod wire;
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -43,6 +41,7 @@ impl Service {
             .args(["--serve", "--fake"])
             .env("XDG_DATA_HOME", &data)
             .env("HOME", &data)
+            .env("LOCALAPPDATA", &data)
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("GEMINI_API_KEY")
             .env_remove("OPENAI_API_KEY")
@@ -59,25 +58,27 @@ impl Service {
         service
     }
 
-    fn socket(&self) -> PathBuf {
-        // Where Nixxa keeps its data with HOME (and XDG_DATA_HOME) set to `data`.
+    /// Where the service keeps its socket or pipe file, with HOME, XDG_DATA_HOME and
+    /// LOCALAPPDATA set to `data`.
+    fn dir(&self) -> PathBuf {
         let dir = if cfg!(target_os = "macos") {
             self.data.join("Library").join("Application Support")
         } else {
             self.data.clone()
         };
-        dir.join("nixxa").join("serve.sock")
+        dir.join("nixxa")
     }
 
     fn wait_ready(&self) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {
-            if UnixStream::connect(self.socket()).is_ok() {
+            if runtime.block_on(connect(&self.dir())).is_ok() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("the service didn't listen at {}", self.socket().display());
+        panic!("the service didn't listen in {}", self.dir().display());
     }
 
     fn running(&mut self) -> bool {
@@ -106,41 +107,97 @@ impl Drop for Service {
     }
 }
 
-/// An attached client: writes the wire to the service, reads its messages on a thread.
+/// A connection to the service, whichever transport this OS has.
+trait Duplex: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Duplex for T {}
+
+/// What `serve.pipe` holds on Windows (D-184).
+#[cfg(windows)]
+#[derive(serde::Deserialize)]
+struct PipeFile {
+    pipe: String,
+    token: String,
+}
+
+/// The service's address on Windows: the pipe and the token its Hello must carry.
+#[cfg(windows)]
+fn pipe_file(dir: &Path) -> Option<PipeFile> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join("serve.pipe")).ok()?).ok()
+}
+
+/// Connects to the service whose files are in `dir`.
+async fn connect(dir: &Path) -> std::io::Result<Box<dyn Duplex>> {
+    #[cfg(unix)]
+    {
+        Ok(Box::new(tokio::net::UnixStream::connect(dir.join("serve.sock")).await?))
+    }
+    #[cfg(windows)]
+    {
+        let file = pipe_file(dir).ok_or_else(|| std::io::Error::other("no serve.pipe yet"))?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&file.pipe) {
+                // ERROR_PIPE_BUSY: every instance is taken for a moment.
+                Err(err) if err.raw_os_error() == Some(231) && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                other => return Ok(Box::new(other?)),
+            }
+        }
+    }
+}
+
+/// An attached client: writes the wire to the service, reads its messages on a task.
 struct Client {
-    stream: UnixStream,
+    runtime: Option<tokio::runtime::Runtime>,
+    outgoing: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     incoming: Receiver<ServerMessage>,
 }
 
 impl Client {
-    fn attach(socket: &Path) -> Self {
-        let stream = UnixStream::connect(socket).expect("the service listens");
-        let reader = stream.try_clone().unwrap();
+    fn attach(dir: &Path) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let stream = runtime.block_on(connect(dir)).expect("the service listens");
+        let (read, mut write) = tokio::io::split(stream);
         let (tx, incoming) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(reader).lines() {
-                let Ok(line) = line else { break };
+        runtime.spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
                 let Ok(message) = serde_json::from_str::<ServerMessage>(&line) else { continue };
                 if tx.send(message).is_err() {
                     break;
                 }
             }
         });
-        let mut client = Self { stream, incoming };
+        let (outgoing, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        runtime.spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            while let Some(bytes) = rx.recv().await {
+                if write.write_all(&bytes).await.is_err() || write.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut client = Self { runtime: Some(runtime), outgoing, incoming };
         client.send(&ClientMessage::Hello { protocol: wire::PROTOCOL });
         client.send(&ClientMessage::Input(WireInput::Resize { columns: 100, rows: 30 }));
         client
     }
 
     /// Attaches once the previous client's connection has been let go of.
-    fn attach_when_free(socket: &Path) -> Self {
+    fn attach_when_free(dir: &Path) -> Self {
         let deadline = Instant::now() + WAIT;
         loop {
-            let mut client = Self::attach(socket);
+            let mut client = Self::attach(dir);
             match client.next(WAIT) {
-                Some(ServerMessage::Hello { protocol, directory }) => {
+                Some(ServerMessage::Hello { protocol, directory, token }) => {
                     assert_eq!(protocol, wire::PROTOCOL);
                     assert!(!directory.is_empty(), "the service says where it works");
+                    #[cfg(windows)]
+                    assert_eq!(Some(token), pipe_file(dir).map(|file| file.token), "the Hello proves the service");
+                    #[cfg(unix)]
+                    assert!(token.is_empty(), "no token on Unix");
                     return client;
                 }
                 Some(ServerMessage::Busy) if Instant::now() < deadline => {
@@ -154,7 +211,7 @@ impl Client {
     fn send(&mut self, message: &ClientMessage) {
         let mut bytes = serde_json::to_vec(message).unwrap();
         bytes.push(b'\n');
-        self.stream.write_all(&bytes).unwrap();
+        self.outgoing.send(bytes).unwrap();
     }
 
     fn next(&mut self, within: Duration) -> Option<ServerMessage> {
@@ -189,9 +246,12 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        // The reader thread holds a clone of the stream: shutting the connection down ends
-        // both, and the service sees the client go.
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        // Let what was sent go out, then drop both halves: the connection closes and the
+        // service sees the client go.
+        std::thread::sleep(Duration::from_millis(50));
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_millis(200));
+        }
     }
 }
 
@@ -213,7 +273,7 @@ fn key(code: WireKeyCode) -> ClientMessage {
 #[test]
 fn the_engine_keeps_running_after_the_client_leaves_and_reattaches() {
     let mut service = Service::start();
-    let mut client = Client::attach_when_free(&service.socket());
+    let mut client = Client::attach_when_free(&service.dir());
     let first = screen(&client.frame(WAIT));
     assert!(first.contains("Where should the agent work?"), "{first}");
 
@@ -228,7 +288,7 @@ fn the_engine_keeps_running_after_the_client_leaves_and_reattaches() {
     client.wait_frame(WAIT, |screen| screen.contains("> hi"));
 
     // Only one client at a time: a second attach is refused.
-    let mut second = Client::attach(&service.socket());
+    let mut second = Client::attach(&service.dir());
     assert_eq!(second.next(WAIT), Some(ServerMessage::Busy));
 
     // Detach; the engine goes on.
@@ -237,7 +297,7 @@ fn the_engine_keeps_running_after_the_client_leaves_and_reattaches() {
     assert!(service.running(), "the engine keeps running with no client attached");
 
     // Re-attach: the same screen, with what was typed, still there.
-    let mut again = Client::attach_when_free(&service.socket());
+    let mut again = Client::attach_when_free(&service.dir());
     let restored = screen(&again.frame(WAIT));
     assert!(restored.contains("> hi"), "{restored}");
     assert!(restored.contains("demo's in-memory sandbox"), "{restored}");
@@ -253,12 +313,12 @@ fn the_engine_keeps_running_after_the_client_leaves_and_reattaches() {
 #[test]
 fn the_engine_runs_with_no_client_attached() {
     let mut service = Service::start();
-    let client = Client::attach_when_free(&service.socket());
+    let client = Client::attach_when_free(&service.dir());
     drop(client);
     std::thread::sleep(Duration::from_millis(500));
     assert!(service.running(), "the service outlives its only client");
 
-    let mut again = Client::attach_when_free(&service.socket());
+    let mut again = Client::attach_when_free(&service.dir());
     let frame = screen(&again.frame(WAIT));
     assert!(frame.contains("Where should the agent work?"), "{frame}");
     again.send(&ClientMessage::Shutdown);
@@ -267,12 +327,41 @@ fn the_engine_runs_with_no_client_attached() {
 }
 
 /// The socket is the same user's only: a 0700 directory and a 0600 socket.
+#[cfg(unix)]
 #[test]
 fn the_socket_is_private_to_this_user() {
     use std::os::unix::fs::PermissionsExt;
     let service = Service::start();
-    let socket = service.socket();
-    let dir = socket.parent().unwrap();
-    assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700, "the directory");
+    let dir = service.dir();
+    let socket = dir.join("serve.sock");
+    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700, "the directory");
     assert_eq!(std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777, 0o600, "the socket");
+}
+
+/// On Windows (D-184) the pipe's name is random and the token long, both only in the user's
+/// file; a second service on the same data directory refuses to start; and stopping the
+/// service removes the file, so no client finds a pipe that isn't the service's.
+#[cfg(windows)]
+#[test]
+fn the_pipe_is_named_at_random_and_stopping_removes_its_file() {
+    let mut service = Service::start();
+    let file = pipe_file(&service.dir()).expect("serve.pipe");
+    let name = file.pipe.strip_prefix(r"\\.\pipe\nixxa-serve-").expect("a Nixxa pipe");
+    assert!(name.len() >= 32 && name.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+    assert!(file.token.len() >= 64 && file.token.chars().all(|c| c.is_ascii_hexdigit()));
+
+    let second = Command::new(env!("CARGO_BIN_EXE_nixxa"))
+        .args(["--serve", "--fake"])
+        .env("LOCALAPPDATA", &service.data)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the nixxa binary runs");
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already running"), "{second:?}");
+    assert!(service.running(), "the first service is untouched");
+
+    let mut client = Client::attach_when_free(&service.dir());
+    client.send(&ClientMessage::Shutdown);
+    drop(client);
+    service.wait_exit();
+    assert!(!service.dir().join("serve.pipe").exists(), "the pipe's file outlived the service");
 }

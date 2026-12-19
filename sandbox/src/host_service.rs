@@ -6,7 +6,8 @@
 //! environment (the same one the host MCP transport passes), never a stray secret of the
 //! harness's; the spec's variables (a configured server's credentials) are added. Ending it
 //! kills its process group, so what it started goes with it; a process that leaves the group
-//! (`setsid`) outlives it, one more way this mode isn't isolated. Its stderr's tail rides in
+//! (`setsid`) outlives it, one more way this mode isn't isolated. On Windows the group is a
+//! Job Object (D-182), which nothing it starts can leave. Its stderr's tail rides in
 //! the `Closed` reason, the way the host MCP transport keeps it, so a server that can't start
 //! says why.
 
@@ -21,6 +22,26 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 
 use nixxa_contracts::{OpenService, SandboxError, Service, ServiceEvent, ServiceSpec};
+
+use crate::group::{self, Group};
+
+/// The command for `program`. On Windows a batch file (`.cmd`, `.bat`, as `npx` is) runs
+/// through `cmd /C`, as the host MCP transport runs one: `CreateProcess` can't start it itself.
+fn program(program: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let batch = std::path::Path::new(program)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+        if batch {
+            let mut shell = Command::new("cmd");
+            shell.arg("/C").arg(program);
+            return shell;
+        }
+    }
+    Command::new(program)
+}
 
 /// How much of the program's stderr is kept, to say why it stopped.
 const STDERR_KEPT: usize = 2_000;
@@ -47,6 +68,7 @@ const PASSED_ON: [&str; 12] = [
 #[derive(Debug)]
 pub(crate) struct Running {
     pid: u32,
+    group: Arc<Group>,
     why: Why,
     done: watch::Receiver<bool>,
 }
@@ -62,7 +84,7 @@ pub(crate) async fn end(slot: &Slot, why: &str) {
     let running: Vec<Running> = slot.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default();
     for service in &running {
         set_why(&service.why, why);
-        kill_group(service.pid);
+        service.group.kill();
     }
     for mut service in running {
         let _ = tokio::time::timeout(PATIENCE, service.done.wait_for(|done| *done)).await;
@@ -74,7 +96,7 @@ pub(crate) fn end_now(slot: &Slot) {
     let running: Vec<Running> = slot.lock().map(|mut slot| std::mem::take(&mut *slot)).unwrap_or_default();
     for service in &running {
         set_why(&service.why, "the session ended");
-        kill_group(service.pid);
+        service.group.kill();
     }
 }
 
@@ -93,7 +115,7 @@ pub(crate) fn open(
 ) -> Result<OpenService, SandboxError> {
     let unavailable = |what: &str| SandboxError::Unavailable(what.to_string());
     spec.validate().map_err(|why| unavailable(&format!("the service can't start: {why}")))?;
-    let mut command = Command::new(&spec.program);
+    let mut command = program(&spec.program);
     command
         .args(&spec.args)
         .current_dir(root)
@@ -101,10 +123,9 @@ pub(crate) fn open(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .process_group(0)
         .env_clear();
     for name in PASSED_ON {
-        if hidden_env.iter().any(|hidden| hidden == name) {
+        if hidden_env.iter().any(|hidden| hidden.eq_ignore_ascii_case(name)) {
             continue;
         }
         if let Ok(value) = std::env::var(name) {
@@ -112,8 +133,9 @@ pub(crate) fn open(
         }
     }
     command.envs(spec.env.iter().map(|(name, value)| (name, value)));
-    let mut child =
-        command.spawn().map_err(|err| unavailable(&format!("the service `{}` can't start: {err}", spec.program)))?;
+    let (mut child, group) = group::spawn(&mut command)
+        .map_err(|err| unavailable(&format!("the service `{}` can't start: {err}", spec.program)))?;
+    let group = Arc::new(group);
     let pid = child.id().ok_or_else(|| unavailable("the service exited at once"))?;
     let (Some(stdin), Some(mut stdout), Some(mut stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -181,9 +203,10 @@ pub(crate) fn open(
         });
     }
     if let Ok(mut slot) = slot.lock() {
-        slot.push(Running { pid, why: Arc::clone(&why), done: done.clone() });
+        slot.push(Running { pid, group: Arc::clone(&group), why: Arc::clone(&why), done: done.clone() });
     }
-    let service = HostService { pid, why, done, writer: Arc::new(AsyncMutex::new(stdin)), slot: Arc::clone(slot) };
+    let service =
+        HostService { pid, group, why, done, writer: Arc::new(AsyncMutex::new(stdin)), slot: Arc::clone(slot) };
     let events = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|event| (event, rx)) });
     Ok(OpenService { service: Box::new(service), events: Box::pin(events) })
 }
@@ -199,16 +222,10 @@ fn with_tail(reason: String, said: &Mutex<String>) -> String {
     format!("{reason} ({tail})")
 }
 
-/// Kills the service's process group.
-fn kill_group(pid: u32) {
-    if let Some(group) = rustix::process::Pid::from_raw(pid as i32) {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-    }
-}
-
 /// The handle of a host service.
 struct HostService {
     pid: u32,
+    group: Arc<Group>,
     why: Why,
     done: watch::Receiver<bool>,
     writer: Arc<AsyncMutex<tokio::process::ChildStdin>>,
@@ -250,7 +267,7 @@ impl Service for HostService {
         self.leave_slot();
         if !*self.done.borrow() {
             set_why(&self.why, "it was closed");
-            kill_group(self.pid);
+            self.group.kill();
             let mut done = self.done.clone();
             let _ = tokio::time::timeout(PATIENCE, done.wait_for(|done| *done)).await;
         }
@@ -264,7 +281,7 @@ impl Drop for HostService {
         self.leave_slot();
         if !*self.done.borrow() {
             set_why(&self.why, "it was closed");
-            kill_group(self.pid);
+            self.group.kill();
         }
     }
 }

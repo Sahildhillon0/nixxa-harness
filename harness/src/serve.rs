@@ -1,122 +1,78 @@
 //! The background service and its attachable client (Stage 13, #9, D-151).
 //!
 //! `nixxa --serve` hosts the whole engine (every tab, session and controller) with a virtual
-//! screen instead of a terminal, and a Unix socket at `<data dir>/nixxa/serve.sock` (in a 0700
-//! directory, the socket 0600: the same user only). A TUI started while it runs (`nixxa`, or
-//! `nixxa --attach`) connects to it, draws the screen it is sent and forwards its keys: the
-//! engine keeps running when the client leaves, and the next client re-attaches to the same
-//! sessions. Only one client is attached at a time (a second is refused).
+//! screen instead of a terminal, and listens for clients: on a Unix socket at
+//! `<data dir>/nixxa/serve.sock`, or on Windows on a named pipe whose name and token are in a
+//! file only the user can read (D-184; see [`transport`]). A TUI started while it runs
+//! (`nixxa`, or `nixxa --attach`) connects to it, draws the screen it is sent and forwards its
+//! keys: the engine keeps running when the client leaves, and the next client re-attaches to
+//! the same sessions. Only one client is attached at a time (a second is refused).
 //!
 //! The wire format itself is in [`crate::wire`].
 
-// Until Stage 16 the socket half is Unix only; on other systems the engine's frontend types
-// stay for the run loop, and what only the socket path uses is unused.
-#![cfg_attr(not(unix), allow(dead_code))]
+mod transport;
 
 use std::io;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-#[cfg(unix)]
-use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicU64;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(unix)]
 use std::time::Duration;
 
 use crossterm::event::Event as TermEvent;
-#[cfg(unix)]
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, EventStream,
 };
-#[cfg(unix)]
 use futures::StreamExt;
 use ratatui::backend::{Backend, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Rect, Size};
-#[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
-#[cfg(unix)]
-use tokio::net::unix::OwnedWriteHalf;
-#[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::sync::{mpsc, watch};
 
-#[cfg(unix)]
 use crate::settings::Settings;
-use crate::wire::ServerMessage;
-#[cfg(unix)]
-use crate::wire::WireFrame;
-#[cfg(unix)]
-use crate::wire::{self, ClientMessage, WireInput};
+use crate::wire::{self, ClientMessage, ServerMessage, WireFrame, WireInput};
 
 /// How long a connection gets to say what it wants before it is dropped.
-#[cfg(unix)]
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long an attach waits for a service it just started to listen.
-#[cfg(unix)]
 const START_WAIT: Duration = Duration::from_secs(10);
-/// How often attaching retries the socket while the service starts.
-#[cfg(unix)]
+/// How often attaching retries while the service starts.
 const START_POLL: Duration = Duration::from_millis(50);
 /// The virtual screen's size before any client has said its own.
-#[cfg(unix)]
 const FIRST_SIZE: (u16, u16) = (120, 36);
 /// The most a client's terminal size is taken as, each side: far past any real terminal.
 const MAX_SIDE: u16 = 1_000;
 
-/// The socket the service listens on: `<data dir>/nixxa/serve.sock`.
-#[cfg(unix)]
-pub(crate) fn socket_path() -> io::Result<PathBuf> {
-    crate::paths::serve_socket().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "the background service needs a data directory (set XDG_DATA_HOME or HOME)",
-        )
-    })
+/// Connects to the running service, if there is one.
+async fn connect() -> io::Result<(transport::ClientConn, String)> {
+    let address = transport::address()?;
+    let stream = transport::connect(&address).await?;
+    Ok((stream, address.token().to_string()))
 }
 
 /// Whether a service is listening for this user now.
-#[cfg(unix)]
 pub(crate) async fn is_running() -> bool {
-    match socket_path() {
-        Ok(socket) => UnixStream::connect(socket).await.is_ok(),
-        Err(_) => false,
-    }
+    connect().await.is_ok()
 }
 
-#[cfg(not(unix))]
-pub(crate) async fn is_running() -> bool {
-    false
-}
-
-/// `nixxa --serve`: hosts the engine and the socket until stopped (`nixxa --stop`, or a
+/// `nixxa --serve`: hosts the engine and listens until stopped (`nixxa --stop`, or on Unix a
 /// SIGINT/SIGTERM). Runs headless: it never takes a terminal.
-#[cfg(unix)]
 pub(crate) async fn run_service(settings: Settings) -> io::Result<()> {
-    let socket = socket_path()?;
-    let dir = socket.parent().expect("the socket has a directory");
-    std::fs::create_dir_all(dir)?;
-    set_mode(dir, 0o700)?;
-    // One service per data directory, even when two start at once: an exclusive `flock` on
-    // a lock file, held for the service's life. The kernel releases it when the service ends
-    // however it ends, so there is no stale lock to take over (and no pid to reuse). The file
-    // itself stays: removing it would let a waiting opener lock an unlinked file.
-    let Some(_lock) = take_service_lock(dir)? else {
+    let dir = transport::dir()?;
+    std::fs::create_dir_all(&dir)?;
+    transport::make_private(&dir)?;
+    // One service per data directory, even when two start at once: a lock held for the
+    // service's life, which the OS releases however it ends, so there is no stale lock to take
+    // over (and no pid to reuse).
+    let Some(_lock) = transport::take_lock(&dir)? else {
         eprintln!("nixxa: a Nixxa service is already running (or starting) for this data directory");
         return Ok(());
     };
-    if UnixStream::connect(&socket).await.is_ok() {
+    if is_running().await {
         eprintln!("nixxa: a Nixxa service is already running for this data directory");
         return Ok(());
     }
-    // Nothing answered: a socket a dead service left behind.
-    let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket)?;
-    set_mode(&socket, 0o600)?;
+    let listener = transport::listen(&dir)?;
 
     let (events, events_rx) = mpsc::unbounded_channel();
     let (stop, stop_rx) = mpsc::unbounded_channel();
@@ -129,62 +85,41 @@ pub(crate) async fn run_service(settings: Settings) -> io::Result<()> {
         stop,
         next_client: AtomicU64::new(1),
         directory: std::env::current_dir().map(|dir| dir.display().to_string()).unwrap_or_default(),
+        token: listener.token(),
     });
     let side =
         Side { screen: ServiceScreen::new(state.clone()), events: events_rx, stop: stop_rx, state: state.clone() };
+    tracing::info!(at = %listener.describe(), "the Nixxa service is listening");
     let accepting = tokio::spawn(accept_loop(listener, state.clone()));
     let signals = tokio::spawn(watch_signals(state.clone()));
-    tracing::info!(socket = %socket.display(), "the Nixxa service is listening");
     let result = crate::tui::run_engine(settings, crate::tui::Frontend::service(side)?).await;
+    // Dropping the listener removes the socket or the pipe's file.
     accepting.abort();
+    let _ = accepting.await;
     signals.abort();
-    let _ = std::fs::remove_file(&socket);
     result
-}
-
-/// The service lock in `dir`, held while the returned file is open; `None` when another
-/// process holds it.
-#[cfg(unix)]
-fn take_service_lock(dir: &Path) -> io::Result<Option<std::fs::File>> {
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("serve.lock"))?;
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(file)),
-        Err(err) if err == rustix::io::Errno::WOULDBLOCK => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-#[cfg(not(unix))]
-pub(crate) async fn run_service(_settings: crate::settings::Settings) -> io::Result<()> {
-    Err(unsupported())
 }
 
 /// `nixxa --attach`: joins the running service, starting one with this launch's settings
 /// when none is running.
-#[cfg(unix)]
 pub(crate) async fn attach(settings: &Settings) -> io::Result<()> {
-    let socket = socket_path()?;
-    let stream = match UnixStream::connect(&socket).await {
-        Ok(stream) => stream,
+    let (stream, token) = match connect().await {
+        Ok(connected) => connected,
         Err(_) => {
             spawn_service(settings)?;
-            connect_waiting(&socket).await?
+            connect_waiting().await?
         }
     };
-    run_client(stream, settings.attach).await
-}
-
-#[cfg(not(unix))]
-pub(crate) async fn attach(_settings: &crate::settings::Settings) -> io::Result<()> {
-    Err(unsupported())
+    run_client(stream, &token, settings.attach).await
 }
 
 /// `nixxa --stop`: asks the service to end, and with it the sessions it hosts.
-#[cfg(unix)]
 pub(crate) async fn stop() -> io::Result<()> {
-    let socket = socket_path()?;
-    match UnixStream::connect(&socket).await {
-        Ok(mut stream) => stream.write_all(&wire::encode(&ClientMessage::Shutdown)).await,
+    match connect().await {
+        Ok((mut stream, _)) => {
+            stream.write_all(&wire::encode(&ClientMessage::Shutdown)).await?;
+            stream.flush().await
+        }
         Err(_) => {
             println!("nixxa: no Nixxa service is running");
             Ok(())
@@ -192,37 +127,22 @@ pub(crate) async fn stop() -> io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) async fn stop() -> io::Result<()> {
-    Err(unsupported())
-}
-
-#[cfg(not(unix))]
-fn unsupported() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "background sessions need Unix sockets, which this build doesn't have yet (Stage 16)",
-    )
-}
-
-/// Starts the same binary as a service, detached from this terminal: null streams and its own
-/// process group, so hanging up the terminal that started it doesn't end it.
-#[cfg(unix)]
+/// Starts the same binary as a service, detached from this terminal (null streams, a process
+/// group of its own), so closing the terminal that started it doesn't end it.
 fn spawn_service(_settings: &Settings) -> io::Result<()> {
     let mut args: Vec<std::ffi::OsString> =
         std::env::args_os().skip(1).filter(|arg| arg != "--attach" && arg != "--serve" && arg != "--stop").collect();
     args.push("--serve".into());
     let mut command = Command::new(std::env::current_exe()?);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
-    command.spawn().map(|_child| ())
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    transport::detach(&mut command).map(|_child| ())
 }
 
-#[cfg(unix)]
-async fn connect_waiting(socket: &Path) -> io::Result<UnixStream> {
+async fn connect_waiting() -> io::Result<(transport::ClientConn, String)> {
     let mut last = None;
     for _ in 0..(START_WAIT.as_millis() / START_POLL.as_millis()) {
-        match UnixStream::connect(socket).await {
-            Ok(stream) => return Ok(stream),
+        match connect().await {
+            Ok(connected) => return Ok(connected),
             Err(err) => last = Some(err),
         }
         tokio::time::sleep(START_POLL).await;
@@ -262,6 +182,8 @@ pub(crate) struct ServiceState {
     /// Where the service works, told to clients so one launched elsewhere doesn't join it
     /// by accident.
     directory: String,
+    /// What proves to a client that the service is this user's (Windows, D-184); empty on Unix.
+    token: String,
 }
 
 /// The screen as the engine last drew it, ready to become a [`WireFrame`] for a client.
@@ -393,18 +315,11 @@ impl Backend for ServiceScreen {
     }
 }
 
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-}
-
 /// Takes connections for as long as the service runs.
-#[cfg(unix)]
-async fn accept_loop(listener: UnixListener, state: Arc<ServiceState>) {
+async fn accept_loop(mut listener: transport::Listener, state: Arc<ServiceState>) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
+            Ok(stream) => {
                 tokio::spawn(handle_client(stream, state.clone()));
             }
             Err(err) => {
@@ -417,9 +332,11 @@ async fn accept_loop(listener: UnixListener, state: Arc<ServiceState>) {
 
 /// One client connection: say Hello, then bring its input to the engine and the engine's
 /// screen back, until it goes.
-#[cfg(unix)]
-async fn handle_client(stream: UnixStream, state: Arc<ServiceState>) {
-    let (read, mut write) = stream.into_split();
+async fn handle_client<S>(stream: S, state: Arc<ServiceState>)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (read, mut write) = tokio::io::split(stream);
     let mut lines = TokioBufReader::new(read).lines();
     let first = match tokio::time::timeout(HELLO_TIMEOUT, lines.next_line()).await {
         Ok(Ok(Some(line))) => line,
@@ -454,7 +371,11 @@ async fn handle_client(stream: UnixStream, state: Arc<ServiceState>) {
         return;
     }
     // Hello first; the writer then sends the screen as it is at attach, and the latest after.
-    let hello = ServerMessage::Hello { protocol: wire::PROTOCOL, directory: state.directory.clone() };
+    let hello = ServerMessage::Hello {
+        protocol: wire::PROTOCOL,
+        directory: state.directory.clone(),
+        token: state.token.clone(),
+    };
     if write_message(&mut write, &hello).await.is_err() {
         state.clear_client(id);
         return;
@@ -486,12 +407,13 @@ async fn handle_client(stream: UnixStream, state: Arc<ServiceState>) {
 }
 
 /// Sends one client its control messages and the latest screen.
-#[cfg(unix)]
-async fn write_client(
-    mut write: OwnedWriteHalf,
+async fn write_client<W>(
+    mut write: W,
     mut control: mpsc::UnboundedReceiver<ServerMessage>,
     mut frames: watch::Receiver<Option<Screen>>,
-) {
+) where
+    W: AsyncWrite + Unpin,
+{
     // The frame as it was at attach: the client shows it while the engine redraws.
     let current = frames.borrow_and_update().clone();
     if let Some(screen) = current {
@@ -526,9 +448,9 @@ async fn write_client(
     }
 }
 
-#[cfg(unix)]
-async fn write_message(write: &mut OwnedWriteHalf, message: &ServerMessage) -> io::Result<()> {
-    write.write_all(&wire::encode(message)).await
+async fn write_message<W: AsyncWrite + Unpin>(write: &mut W, message: &ServerMessage) -> io::Result<()> {
+    write.write_all(&wire::encode(message)).await?;
+    write.flush().await
 }
 
 /// Keeps the service alive with no terminal to return to, and ends it cleanly on SIGINT or
@@ -555,68 +477,97 @@ async fn watch_signals(state: Arc<ServiceState>) {
     }
 }
 
+/// On Windows the service has no console, so no console signals reach it: `nixxa --stop` ends
+/// it, and a shutdown or logoff ends it as it ends every process.
+#[cfg(not(unix))]
+async fn watch_signals(_state: Arc<ServiceState>) {}
+
 /// The client: draws the service's screen in this terminal and sends it this terminal's input.
 ///
 /// Unless the user asked for it (`--attach`), it refuses a service working in another
 /// directory: joining it would show another project's sessions, and a place picked there
-/// would be that project's, not this directory's (D-151).
-#[cfg(unix)]
-async fn run_client(stream: UnixStream, explicit: bool) -> io::Result<()> {
-    let (read, write) = stream.into_split();
+/// would be that project's, not this directory's (D-151). On Windows it refuses a service
+/// whose `Hello` lacks the token in the user's private file (D-184): nothing typed is sent and
+/// nothing shown before that.
+async fn run_client<S>(stream: S, token: &str, explicit: bool) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (read, write) = tokio::io::split(stream);
     let (outgoing, outgoing_rx) = mpsc::unbounded_channel::<ClientMessage>();
     let writer = tokio::spawn(write_inputs(write, outgoing_rx));
     let mut incoming = read_messages(read);
+    let _ = outgoing.send(ClientMessage::Hello { protocol: wire::PROTOCOL });
+    // The service's Hello first, before this terminal is taken or anything typed is sent.
+    let note = match tokio::time::timeout(START_WAIT, incoming.recv()).await {
+        Ok(Some(ServerMessage::Hello { protocol, .. })) if protocol != wire::PROTOCOL => {
+            writer.abort();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the Nixxa service speaks version {protocol}, this Nixxa version {}", wire::PROTOCOL),
+            ));
+        }
+        Ok(Some(ServerMessage::Hello { token: given, .. })) if given != token => {
+            writer.abort();
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "whatever answered as the Nixxa service didn't prove it is yours: not joining it",
+            ));
+        }
+        Ok(Some(ServerMessage::Hello { directory, .. })) => {
+            let here = std::env::current_dir().map(|dir| dir.display().to_string()).unwrap_or_default();
+            if directory != here && !explicit {
+                writer.abort();
+                return Err(io::Error::other(format!(
+                    "a Nixxa service is running for {directory}, not for this directory: not joining it (nixxa --attach joins it on purpose)"
+                )));
+            }
+            (directory != here).then(|| format!("joining the Nixxa service for {directory}"))
+        }
+        Ok(Some(ServerMessage::Incompatible { protocol })) => {
+            writer.abort();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the Nixxa service speaks version {protocol}, this Nixxa version {}; stop it with `nixxa --stop`",
+                    wire::PROTOCOL
+                ),
+            ));
+        }
+        Ok(Some(ServerMessage::Busy)) => {
+            writer.abort();
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another Nixxa client is attached to the service; detach it first",
+            ));
+        }
+        Ok(Some(_)) | Ok(None) => {
+            writer.abort();
+            return Err(io::Error::other("the Nixxa service ended the connection"));
+        }
+        Err(_) => {
+            writer.abort();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "the Nixxa service didn't answer"));
+        }
+    };
     let mut terminal = ratatui::init();
     let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
     let (columns, rows) = match crossterm::terminal::size() {
         Ok((columns, rows)) if columns > 0 && rows > 0 => (columns, rows),
         _ => (80, 24),
     };
-    let _ = outgoing.send(ClientMessage::Hello { protocol: wire::PROTOCOL });
     let _ = outgoing.send(ClientMessage::Input(WireInput::Resize { columns, rows }));
     let mut keys = EventStream::new();
-    // Said once the terminal is restored, never over the screen.
-    let mut note: Option<String> = None;
     let result = loop {
         tokio::select! {
             message = incoming.recv() => match message {
-                Some(ServerMessage::Hello { protocol, .. }) if protocol != wire::PROTOCOL => {
-                    break Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("the Nixxa service speaks version {protocol}, this Nixxa version {}", wire::PROTOCOL),
-                    ));
-                }
-                Some(ServerMessage::Hello { directory, .. }) => {
-                    let here = std::env::current_dir().map(|dir| dir.display().to_string()).unwrap_or_default();
-                    if directory != here {
-                        if !explicit {
-                            // An error, so the launch exits non-zero; printed once the terminal is restored.
-                            break Err(io::Error::other(format!(
-                                "a Nixxa service is running for {directory}, not for this directory: not joining it (nixxa --attach joins it on purpose)"
-                            )));
-                        }
-                        note = Some(format!("joining the Nixxa service for {directory}"));
-                    }
-                }
-                Some(ServerMessage::Incompatible { protocol }) => {
-                    break Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("the Nixxa service speaks version {protocol}, this Nixxa version {}; stop it with `nixxa --stop`", wire::PROTOCOL),
-                    ));
-                }
-                Some(ServerMessage::Busy) => {
-                    break Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "another Nixxa client is attached to the service; detach it first",
-                    ));
-                }
                 Some(ServerMessage::Detached) | None => break Ok(()),
                 Some(ServerMessage::Frame(frame)) => {
                     if let Err(err) = draw_frame(&mut terminal, &frame) {
                         break Err(err);
                     }
                 }
-
+                Some(_) => {}
             },
             event = keys.next() => match event {
                 Some(Ok(event)) => {
@@ -639,7 +590,6 @@ async fn run_client(stream: UnixStream, explicit: bool) -> io::Result<()> {
 }
 
 /// Draws one whole frame in the real terminal (ratatui diffs it against the last).
-#[cfg(unix)]
 fn draw_frame(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>,
     frame: &WireFrame,
@@ -656,10 +606,9 @@ fn draw_frame(
 }
 
 /// Sends the client's messages to the service, in order.
-#[cfg(unix)]
-async fn write_inputs(mut write: OwnedWriteHalf, mut outgoing: mpsc::UnboundedReceiver<ClientMessage>) {
+async fn write_inputs<W: AsyncWrite + Unpin>(mut write: W, mut outgoing: mpsc::UnboundedReceiver<ClientMessage>) {
     while let Some(message) = outgoing.recv().await {
-        if write.write_all(&wire::encode(&message)).await.is_err() {
+        if write.write_all(&wire::encode(&message)).await.is_err() || write.flush().await.is_err() {
             return;
         }
     }
@@ -667,8 +616,7 @@ async fn write_inputs(mut write: OwnedWriteHalf, mut outgoing: mpsc::UnboundedRe
 }
 
 /// Reads the service's messages, in order.
-#[cfg(unix)]
-fn read_messages(read: tokio::net::unix::OwnedReadHalf) -> mpsc::UnboundedReceiver<ServerMessage> {
+fn read_messages<R: AsyncRead + Unpin + Send + 'static>(read: R) -> mpsc::UnboundedReceiver<ServerMessage> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut lines = TokioBufReader::new(read).lines();
@@ -688,8 +636,6 @@ mod tests {
     use ratatui::style::Color;
 
     use super::*;
-    #[cfg(not(unix))]
-    use crate::wire::WireFrame;
 
     fn state() -> (Arc<ServiceState>, mpsc::UnboundedReceiver<TermEvent>, mpsc::UnboundedReceiver<()>) {
         let (events, events_rx) = mpsc::unbounded_channel();
@@ -703,24 +649,23 @@ mod tests {
             stop,
             next_client: AtomicU64::new(1),
             directory: "/somewhere".into(),
+            token: String::new(),
         });
         (state, events_rx, stop_rx)
     }
 
-    /// The virtual screen publishes the whole buffer on flush, cursor and all, and follows
-    /// the attached client's size.
-    #[cfg(unix)]
+    /// One service per data directory: the lock is held until its holder ends.
     #[test]
     fn one_service_holds_the_lock_until_it_ends() {
         let dir = std::env::temp_dir().join(format!("nixxa-serve-lock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let first = take_service_lock(&dir).unwrap().expect("the first start takes it");
-        assert!(take_service_lock(&dir).unwrap().is_none(), "a second start at once is refused");
+        let first = transport::take_lock(&dir).unwrap().expect("the first start takes it");
+        assert!(transport::take_lock(&dir).unwrap().is_none(), "a second start at once is refused");
         drop(first);
         // Briefly retried: a process another test is starting holds a copy of every descriptor
         // between its fork and exec (close-on-exec closes it only then).
         let free = (0..100).any(|_| {
-            let taken = take_service_lock(&dir).unwrap().is_some();
+            let taken = transport::take_lock(&dir).unwrap().is_some();
             if !taken {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }

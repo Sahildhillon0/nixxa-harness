@@ -10,7 +10,7 @@ sudo pacman -S bubblewrap      # Arch
 sudo apt install bubblewrap    # Debian, Ubuntu
 ```
 
-The sandbox needs bubblewrap on Linux; on macOS and Windows it runs in a container (below). On Windows without a container engine, commands run in an AppContainer instead: weaker than the container, with no network and no terminal, and unverified so far.
+The sandbox needs bubblewrap on Linux; on macOS and Windows it runs in a container (below). On Windows without a container engine, commands run in an AppContainer instead: weaker than the container, and with no network.
 
 ## Build
 

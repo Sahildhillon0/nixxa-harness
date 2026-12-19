@@ -282,6 +282,13 @@ impl JobPlan {
             process_time_100ns: ticks,
         }
     }
+
+    /// The limits for the user's terminal in the sandbox: a command's, but no CPU time limit,
+    /// since it stays open as long as the user wants (as on Linux, D-066).
+    pub(crate) fn for_terminal() -> Self {
+        let plan = Self::for_limit(Duration::from_secs(1));
+        Self { flags: plan.flags & !LIMIT_PROCESS_TIME, process_time_100ns: 0, ..plan }
+    }
 }
 
 #[cfg(test)]

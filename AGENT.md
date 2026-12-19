@@ -47,8 +47,8 @@ existing client. The harness uses it on Linux only when `bwrap` is missing, and 
 **Stage 16 PR D, the Windows sandbox: built, unverified on real hardware** (D-172 to D-174).
 `WindowsSandbox`, used only on Windows when no container engine works (the container wins):
 an AppContainer with no capabilities and a Job Object per command; files through
-`HostSandbox` after `winplan.rs`'s path checks; jobs and checkpoints carried; no terminal (#22
-open), services, LSP or network allowlist. `unsafe_code` is now `deny`, allowed only in
+`HostSandbox` after `winplan.rs`'s path checks; jobs and checkpoints carried; the `ctrl+t` terminal on a ConPTY in the container (D-183); no
+services, LSP or network allowlist. `unsafe_code` is now `deny`, allowed only in
 `sandbox/src/windows/container.rs`. Its conformance and isolation tests run (and pass) only on the
 `windows-latest` CI job. Commands get only the system's environment variables.
 
