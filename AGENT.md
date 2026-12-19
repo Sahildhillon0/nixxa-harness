@@ -28,7 +28,8 @@ Linux, macOS and Windows. See
 `WindowsSandbox`: an AppContainer with no capabilities and a Job Object per command; files through
 `HostSandbox` after `winplan.rs`'s path checks; jobs and checkpoints carried; no terminal (#22
 open), services, LSP or network allowlist. `unsafe_code` is now `deny`, allowed only in
-`sandbox/src/windows/container.rs`. Its conformance tests run only on the `windows-latest` CI job.
+`sandbox/src/windows/container.rs`. Its conformance and isolation tests run (and pass) only on the
+`windows-latest` CI job. Commands get only the system's environment variables.
 
 **Stage 15, editor and CI: done.**
 - `nixxa acp` (D-155 to D-157): Nixxa as an ACP agent over stdio JSON-RPC. Prompts become turns,
