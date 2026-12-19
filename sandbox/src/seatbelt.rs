@@ -1,4 +1,4 @@
-//! The macOS sandbox's Seatbelt profile (Stage 16 PR C, D-169..D-171). UNVERIFIED on real
+//! The macOS sandbox's Seatbelt profile (Stage 16 PR C, D-169). UNVERIFIED on real
 //! hardware: nothing here has run under `sandbox-exec`; the tests below only check the text
 //! of the generated profile.
 //!
@@ -10,8 +10,9 @@
 //! arguments.
 //!
 //! Every path goes into the profile as an SBPL string literal. A path that can't be written as
-//! one safely (not absolute, or holding a control character such as a newline or NUL) is
-//! refused, never altered; quotes and backslashes are escaped, and parentheses are harmless
+//! one safely (not absolute, holding a control character such as a newline or NUL, or not
+//! written the way Seatbelt matches it: `//`, `.`, `..`, a trailing `/`, or the `/tmp`, `/var`
+//! and `/etc` links into `/private`) is refused, never altered; quotes and backslashes are escaped, and parentheses are harmless
 //! inside a literal.
 //!
 //! These functions are plain and cross-platform, so their tests run on Linux too.
@@ -63,6 +64,17 @@ pub fn literal(path: &Path) -> Result<String, BadPath> {
     }
     if text.chars().any(char::is_control) {
         return Err(BadPath(format!("{text:?} holds a control character")));
+    }
+    // Seatbelt matches a rule against the path with symbolic links resolved, so a path written
+    // any other way never matches: harmless for an allow, but a deny (a protected path) that
+    // never matches leaves the path writable. `/tmp`, `/var` and `/etc` are links into
+    // `/private` on macOS.
+    let parts: Vec<&str> = text.split('/').skip(1).collect();
+    if text != "/" && parts.iter().any(|c| c.is_empty() || *c == "." || *c == "..") {
+        return Err(BadPath(format!("{text:?} is not a normalised path (`//`, `.`, `..` or a trailing `/`)")));
+    }
+    if matches!(parts.first(), Some(&("tmp" | "var" | "etc"))) {
+        return Err(BadPath(format!("{text:?} goes through a symbolic link; name it under /private")));
     }
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -183,6 +195,26 @@ mod tests {
         for bad in ["/a\n(allow default)", "/a\0b", "/a\rb", "relative/path"] {
             assert!(profile(&ProfileSpec { workspace: bad.into(), ..spec() }).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_path_seatbelt_would_never_match_is_refused() {
+        // Seatbelt compares resolved paths, so a protected path written another way would never
+        // be denied: refuse it rather than emit a rule that silently does nothing.
+        for bad in [
+            "/Users/me/project/sub/../.env",
+            "/Users/me/project/./.env",
+            "/Users/me/project//.env",
+            "/Users/me/project/.env/",
+            "/tmp/project/.env",
+            "/var/folders/xx/.env",
+            "/etc/hosts",
+        ] {
+            let spec = ProfileSpec { protected: vec![bad.into()], ..spec() };
+            assert!(profile(&spec).is_err(), "{bad:?}");
+        }
+        assert!(literal(Path::new("/private/tmp/project/.env")).is_ok());
+        assert!(literal(Path::new("/Users/me/tmp/a..b")).is_ok());
     }
 
     #[test]
