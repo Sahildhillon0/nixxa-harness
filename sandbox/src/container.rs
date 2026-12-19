@@ -153,7 +153,14 @@ pub fn detect(
 ) -> Result<Container, String> {
     let mut why = Vec::new();
     for engine in Engine::ALL {
-        let Some(program) = search_path.iter().map(|dir| dir.join(exe(engine.name()))).find(|p| p.is_file()) else {
+        // Only absolute directories: an empty or relative `PATH` entry (`.`, a trailing `:`) means
+        // the launch directory, and a `podman` planted in the project must never run on the host.
+        let Some(program) = search_path
+            .iter()
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(exe(engine.name())))
+            .find(|p| p.is_file())
+        else {
             why.push(format!("{} is not installed", engine.name()));
             continue;
         };
@@ -298,7 +305,9 @@ impl Container {
         );
         args.extend(["--pids-limit".into(), run.pids.to_string()]);
         args.extend(["--memory".into(), run.memory.to_string(), "--memory-swap".into(), run.memory.to_string()]);
-        args.extend(["--cpus".into(), self.cpus.to_string()]);
+        // docker refuses more CPUs than the machine has, so a small machine gets what it has.
+        let available = std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
+        args.extend(["--cpus".into(), cpus_within(self.cpus, available).to_string()]);
         args.extend(["--user".into(), format!("{}:{}", run.user.0, run.user.1)]);
         if self.rootless {
             args.extend(["--userns".into(), "keep-id".into()]);
@@ -315,6 +324,11 @@ impl Container {
         args.extend(["--entrypoint".into(), run.daemon.clone(), self.image.clone()]);
         Ok(args)
     }
+}
+
+/// `wanted` CPUs, but at least one and no more than the `available` ones.
+fn cpus_within(wanted: u32, available: u32) -> u32 {
+    wanted.min(available).max(1)
 }
 
 /// The user and group that own `path`: commands in the container run as them, so files they
@@ -434,6 +448,30 @@ mod tests {
         let err = detect(std::slice::from_ref(&empty), Vec::new(), "img", 1).unwrap_err();
         assert!(err.contains("podman is not installed") && err.contains("docker is not installed"), "{err}");
         let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn never_more_cpus_than_the_machine_has() {
+        assert_eq!(cpus_within(2, 1), 1, "docker refuses `--cpus 2` on one CPU");
+        assert_eq!(cpus_within(2, 8), 2);
+        assert_eq!(cpus_within(0, 8), 1);
+        let mut many = podman(false);
+        many.cpus = u32::MAX;
+        let args = many.run_args(&run(Vec::new())).unwrap();
+        let cpus = args.windows(2).find(|w| w[0] == "--cpus").map(|w| w[1].parse::<usize>().unwrap()).unwrap();
+        assert!(cpus <= std::thread::available_parallelism().unwrap().get(), "{cpus}");
+    }
+
+    #[test]
+    fn an_engine_in_a_relative_path_entry_is_never_run() {
+        // A relative `PATH` entry resolves against the launch directory, which the project owns.
+        let rel = PathBuf::from(format!("nixxa-rel-engines-{}", std::process::id()));
+        std::fs::create_dir_all(&rel).unwrap();
+        std::fs::write(rel.join(exe("podman")), "").unwrap();
+        std::fs::write(rel.join(exe("docker")), "").unwrap();
+        let err = detect(&[rel.clone(), PathBuf::new()], Vec::new(), "img", 1).unwrap_err();
+        let _ = std::fs::remove_dir_all(&rel);
+        assert!(err.contains("podman is not installed") && err.contains("docker is not installed"), "{err}");
     }
 
     #[test]
