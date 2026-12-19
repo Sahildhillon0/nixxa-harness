@@ -77,7 +77,7 @@ daemon runs in the engine's Linux VM. `container::translate` turns host paths in
 mounts (`C:\x` is `C:/x` for Docker Desktop and `/mnt/c/x` for a podman machine; UNC paths,
 `.`/`..` parts and streams are refused), `detect` reads the VM's architecture and the daemon
 must match it, and a stopped engine is refused with how to start it. The network proxy is a
-stub there (`src/proxy_off.rs`): the network stays off. Build the daemon on any host with
+stub there (`src/proxy_off.rs`): the network stays off. Protected-path mounts are case-sensitive while the host's file system usually isn't, so they're weaker there (D-179). Build the daemon on any host with
 `scripts/build-static-daemon-in-container.sh`.
 
 **Language servers (D-119 to D-121):** `Diagnostics`, `Definition`, `References` and `Hover` are

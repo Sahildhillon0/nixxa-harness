@@ -338,15 +338,18 @@ fn backend() -> Result<Backend, String> {
 /// The static daemon: where `NIXXA_CONTAINER_DAEMON` says (refused if nothing is there, never
 /// looked for elsewhere instead), else beside `nixxa` or on `PATH`.
 fn container_daemon(var: Option<OsString>, exe_dir: Option<&Path>, path: Option<OsString>) -> Result<PathBuf, String> {
-    if let Some(set) = var.filter(|v| !v.is_empty()) {
+    let found = if let Some(set) = var.filter(|v| !v.is_empty()) {
         let set = PathBuf::from(set);
-        return if set.is_file() {
-            Ok(set)
-        } else {
-            Err(format!("{CONTAINER_DAEMON_VAR} is {}, which isn't a file", set.display()))
-        };
-    }
-    find_daemon(exe_dir, path, CONTAINER_DAEMON).ok_or_else(|| CONTAINER_DAEMON_MISSING.to_string())
+        if !set.is_file() {
+            return Err(format!("{CONTAINER_DAEMON_VAR} is {}, which isn't a file", set.display()));
+        }
+        set
+    } else {
+        find_daemon(exe_dir, path, CONTAINER_DAEMON).ok_or_else(|| CONTAINER_DAEMON_MISSING.to_string())?
+    };
+    // The engine mounts it, and only takes an absolute path with no `.` or `..` part (D-179): a
+    // relative `NIXXA_CONTAINER_DAEMON` or `PATH` entry is resolved here, not refused at start.
+    found.canonicalize().map_err(|err| format!("the static daemon {}: {err}", found.display()))
 }
 
 /// A sandboxed place, with the daemon binary and scratch root given.
@@ -679,8 +682,17 @@ mod tests {
         let err = container_daemon(Some(given.clone().into()), None, path.clone()).unwrap_err();
         assert!(err.contains(CONTAINER_DAEMON_VAR), "a missing file isn't replaced by the one on PATH: {err}");
         std::fs::write(&given, "").unwrap();
-        assert_eq!(container_daemon(Some(given.clone().into()), None, path.clone()), Ok(given));
-        assert_eq!(container_daemon(None, None, path), Ok(dir.join(CONTAINER_DAEMON)));
+        let real = given.canonicalize().unwrap();
+        assert_eq!(container_daemon(Some(given.clone().into()), None, path.clone()), Ok(real.clone()));
+        assert_eq!(container_daemon(None, None, path), Ok(dir.join(CONTAINER_DAEMON).canonicalize().unwrap()));
+        // A path with a `..` part (or a relative one) is resolved, so the engine can mount it.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let roundabout = dir.join("sub").join("..").join("prebuilt");
+        let found = container_daemon(Some(roundabout.into()), None, None).unwrap();
+        assert_eq!(found, real);
+        use nixxa_sandbox::container::{Engine, HostOs, translate};
+        let mount = translate(HostOs::current(), Engine::Docker, found.to_str().unwrap());
+        assert!(mount.is_ok(), "{mount:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

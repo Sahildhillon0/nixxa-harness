@@ -52,7 +52,11 @@ On a Mac or a Windows PC, the sandbox runs in a container too. This hasn't been 
    docker pull debian:bookworm-slim                    # or: podman pull docker.io/library/debian:bookworm-slim
    ```
 
-The start screen then shows `Sandbox  container (docker, UNVERIFIED on macOS) isolated: ...`. Keep your project somewhere the engine shares with its VM: your home folder works with all of them. Windows network shares (`\\server\share`) can't be used. The agent has no network here: the domain allowlist only works on Linux for now, so turning the network on is refused.
+   On Windows, set it where you start Nixxa, with the Windows path: in PowerShell,
+   `$env:NIXXA_CONTAINER_DAEMON = "C:\path\to\nixxa-sandboxd-static"` (a Git Bash `/c/...` path
+   isn't understood by `nixxa.exe`). Or put the file beside `nixxa`.
+
+The start screen then shows `Sandbox  container (docker, UNVERIFIED on macOS) isolated: ...`. Keep your project somewhere the engine shares with its VM: your home folder works with all of them. Windows network shares (`\\server\share`) can't be used. Protected paths are weaker here: macOS and Windows ignore letter case, and a command can reach a protected `.git/hooks` as `.GIT/hooks`. The agent has no network here: the domain allowlist only works on Linux for now, so turning the network on is refused.
 
 ## Try it offline first
 
