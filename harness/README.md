@@ -138,8 +138,12 @@ fragments and the sandbox's unified diff. The editor watches the real files on d
 - **Where the agent works (`place.rs`, `workplace.rs`, `copy.rs`):** asked at every launch: an
   empty sandbox, this directory (`HostSandbox`, not isolated), or this directory in the sandbox,
   as the real files or a copy (`BwrapSandbox`). `workplace::blocked` lists the choices that can't
-  be used here and why (not Linux, `bwrap` or `nixxa-sandboxd` missing, the workspace guard);
-  they are never swapped for something less isolated. The daemon is started before the session.
+  be used here and why (no engine or daemon, `bwrap` or `nixxa-sandboxd` missing, the workspace guard);
+  they are never swapped for something less isolated. Without `bwrap`, `workplace::backend` uses a
+  podman or docker container with `nixxa-sandboxd-static` (D-175 to D-177), and the place picker
+  says which engine and that it's weaker. On macOS and Windows the container is the only backend
+  (D-178 to D-180): the daemon comes from `NIXXA_CONTAINER_DAEMON`, beside `nixxa` or `PATH`,
+  and the picker and status line say `UNVERIFIED on macOS` (or Windows). The daemon is started before the session.
   `FakeSandbox` is the empty sandbox only with `--fake`. D-047 to D-051.
 - **Approval modes:** `shift-tab` switches Ask ↔ Auto (`ports::AutoApprove`); in Auto,
   `TuiApprovals` approves at once and the action is marked `auto`. D-052.
@@ -404,7 +408,7 @@ Not yet: "allow all" / edit in the prompt, the `?` help overlay.
 **Knowledge panel (`ctrl-k`, D-148, `knowledge_view.rs`):** every source of the session with
 its status, a line saying where it lives (the claude-mem folder, the vault, the skills folders,
 an MCP server's program and whether it runs on the host or in the sandbox, the CodeGraph
-folder, Context7's URL), and `space` to turn the chosen one on or off. The toggle reaches the
+folder, Context7's URL, the two agent memory folders), and `space` to turn the chosen one on or off. The toggle reaches the
 one `Sources` set the controller reads, so a source turned off offers no tools from the next
 step, primes nothing, gets no write-back, and shows dimmed in the status bar. It lasts the
 session; `[knowledge.<id>]` in `config.toml` (`enabled`, and `path` for `mem` and `vault`)

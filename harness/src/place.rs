@@ -43,39 +43,15 @@ pub(crate) enum Row {
     WithThisDirectory,
 }
 
-/// How the picker describes the sandbox's isolation.
-#[cfg(not(windows))]
-macro_rules! isolated {
-    () => {
-        "isolated"
-    };
-}
-
-/// On Windows the AppContainer sandbox hasn't been tried on real hardware yet (D-172).
-#[cfg(windows)]
-macro_rules! isolated {
-    () => {
-        "isolated (AppContainer, unverified)"
-    };
-}
-
 /// The first question.
 pub(crate) const FIRST: [(Row, &str, &str); 4] = [
-    (
-        Row::Pick(Place::Sandbox),
-        "Sandbox (empty)",
-        concat!(isolated!(), ", on an empty folder; your files aren't visible"),
-    ),
+    (Row::Pick(Place::Sandbox), "Sandbox (empty)", "isolated, on an empty folder; your files aren't visible"),
     (Row::Pick(Place::Here), "This directory", "your real files, with no isolation"),
-    (
-        Row::WithThisDirectory,
-        "Sandbox with this directory",
-        concat!(isolated!(), "; next, choose your files or a copy"),
-    ),
+    (Row::WithThisDirectory, "Sandbox with this directory", "isolated; next, choose your files or a copy"),
     (
         Row::Pick(Place::Worktree),
         "Sandbox in a new worktree",
-        concat!(isolated!(), ", on a new git branch; merge it back from the review (ctrl-r)"),
+        "isolated, on a new git branch; merge it back from the review (ctrl-r)",
     ),
 ];
 

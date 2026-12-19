@@ -15,7 +15,17 @@ files of one host directory with no isolation. The user picks the second at star
 directory", D-039); it refuses paths that leave the directory, hides the secrets the harness
 names from commands, and caps time (120 s default, 600 s max) and output (64 KiB per stream).
 
+**macOS: a Seatbelt profile, not yet a backend (Stage 16 PR C, D-169). UNVERIFIED on real
+hardware.** `src/seatbelt.rs` writes the SBPL profile the daemon would run under with
+`sandbox-exec -p`: deny by default, writes only in the workspace and a private temp directory,
+protected paths (and the directories holding them) denied writes, and network only to the proxy's
+loopback port. Paths are quoted SBPL literals; one holding a control character, or not written
+as Seatbelt resolves it (`..`, `//`, `/tmp` for `/private/tmp`), is refused. Its unit tests run
+on every OS and check the profile text, nothing more. No place uses it yet, because
+`nixxa-sandboxd` is still Linux-only. Apple has deprecated `sandbox-exec`.
+
 **The Windows sandbox (Stage 16 PR D, D-172 to D-174), unverified on real hardware.**
+The harness uses it only on Windows when no container engine works (the container wins).
 `windows::WindowsSandbox` runs each command in `cmd.exe` in an AppContainer with no capabilities
 and a Job Object of its own (kill on close, 512 processes, 4 GiB per process, CPU time up to the
 time limit, UI restrictions); the workspace is granted to the container through one inherited ACL
@@ -71,6 +81,28 @@ cgroup with memory and task caps when the user's systemd allows it (otherwise th
 named `bubblewrap (rlimits only, no cgroup)`). It reports `isolated: true` only when
 namespaces, Landlock and seccomp are all active; a kernel without Landlock runs degraded and
 the backend name says so. Decisions: D-040 to D-046, D-061 to D-063, D-066, D-119 to D-121.
+
+**The container fallback (D-175 to D-177):** `BwrapSandbox::in_container` runs the same daemon
+in podman or docker instead of bubblewrap; `src/container.rs` finds the engine (podman first,
+only one that answers `info`), checks the image is local (never pulled) and the daemon is static
+(`scripts/build-static-daemon.sh` builds `nixxa-sandboxd-static`), and builds the `run`
+arguments: `--rm -i`, `--network none`, `--read-only`, `--cap-drop ALL`, `no-new-privileges`,
+`--pids-limit`, memory and CPU limits, the workspace owner's uid (`--userns keep-id` with rootless
+podman), and bind mounts for the workspace, the protected paths (read-only over themselves), the
+daemon and the proxy's socket directory. A path with a comma, double quote or line break is
+refused rather than quoted into `--mount`. Containers are labelled `nixxa.sandbox`, removed
+before the daemon's input closes, and reaped at start-up when their Nixxa is gone. Weaker than
+bubblewrap: the engine is trusted as well as the kernel, and image contents are the user's.
+Run `sandbox/tests/container.rs` with `NIXXA_CONTAINER_DAEMON=<static daemon>` and
+`NIXXA_CONTAINER_IMAGE=<local image>`; without them it says `SKIPPED`.
+
+**On macOS and Windows (D-178 to D-180, UNVERIFIED there):** only the client is built; the
+daemon runs in the engine's Linux VM. `container::translate` turns host paths into what the VM
+mounts (`C:\x` is `C:/x` for Docker Desktop and `/mnt/c/x` for a podman machine; UNC paths,
+`.`/`..` parts and streams are refused), `detect` reads the VM's architecture and the daemon
+must match it, and a stopped engine is refused with how to start it. The network proxy is a
+stub there (`src/proxy_off.rs`): the network stays off. Protected-path mounts are case-sensitive while the host's file system usually isn't, so they're weaker there (D-179). Build the daemon on any host with
+`scripts/build-static-daemon-in-container.sh`.
 
 **Language servers (D-119 to D-121):** `Diagnostics`, `Definition`, `References` and `Hover` are
 answered by an LSP client (`src/lsp/`) on the sandbox's side of the protocol: inside

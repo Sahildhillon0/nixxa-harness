@@ -219,7 +219,7 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 13 | Parallel & background agents | Tabs, **git worktrees** each in its own sandbox with a merge review, **background sessions** in a detachable service | done |
 | 14 | Policy, replay & audit | LOCKED mode, per-source rules, budgets, **session replay**, **audit export** | **done** |
 | 15 | Editor & CI | **Agent Client Protocol** for editors, **GitHub Action / CI mode** | **done** |
-| 16 | Every OS, agent memory and a new UI | Sandbox backends for macOS and Windows; the agent's own notes as layered git repositories (user and project); a single-column UI like Claude Code's, with Auto as the default mode | in progress (PR A: the UI and Auto, done) |
+| 16 | Every OS, agent memory and a new UI | Sandbox backends for macOS and Windows; the agent's own notes as layered git repositories (user and project, done in PR B); a single-column UI like Claude Code's, with Auto as the default mode | in progress (PR A: the UI and Auto, done; PR B: agent memory, done) |
 | 17 | Hardening & release | Config UX, packaging, `v0.1.0` | planned |
 | 18 | Team *(later)* | Shared policy and budgets, org-wide audit logs, session sharing | later |
 
@@ -240,9 +240,13 @@ Requires Rust 1.85+ (edition 2024).
 the `nixxa-sandboxd` daemon, found next to the `nixxa` binary or on `PATH`. `cargo run -p
 nixxa-harness` alone doesn't build the daemon; run `cargo build -p nixxa-sandbox --bin
 nixxa-sandboxd` (or `cargo build --workspace`) once. Without them, the sandboxed choices are shown
-as unavailable, with the reason. On Windows the sandboxed choices run commands in an
-AppContainer (no network, no terminal yet), which hasn't been tried on real Windows hardware, so
-it's shown as `appcontainer (unverified)`. On macOS only **This directory** is available for now.
+as unavailable, with the reason. Without `bwrap`, a podman or docker container can stand in
+(weaker: the engine is trusted too): build `scripts/build-static-daemon.sh`, put
+`target/static/nixxa-sandboxd-static` beside `nixxa`, and have `debian:bookworm-slim` pulled.
+On macOS and Windows the sandboxed choices use Docker Desktop or Podman the same way, with no
+network (UNVERIFIED on real machines so far): see [Quick start](docs/quick-start.md#macos-and-windows-docker-desktop-or-podman).
+Without an engine, Windows falls back to running commands in an AppContainer (no network, no
+terminal), weaker than the container and shown as `appcontainer (UNVERIFIED on Windows)`.
 
 **Keys worth knowing:** `shift-tab` switches between Ask (every action asks first) and Auto (no
 prompts); `ctrl-a` accounts; `ctrl-c` interrupts (twice: quit).

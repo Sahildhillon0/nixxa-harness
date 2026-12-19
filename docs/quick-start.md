@@ -10,7 +10,7 @@ sudo pacman -S bubblewrap      # Arch
 sudo apt install bubblewrap    # Debian, Ubuntu
 ```
 
-The sandbox runs on Linux and, unverified so far, on Windows, where commands run in an AppContainer with no network and no terminal yet. On macOS only the **This directory** workplace is offered, which runs with your real files and no isolation.
+The sandbox needs bubblewrap on Linux; on macOS and Windows it runs in a container (below). On Windows without a container engine, commands run in an AppContainer instead: weaker than the container, with no network and no terminal, and unverified so far.
 
 ## Build
 
@@ -21,6 +21,42 @@ cargo build --workspace
 ```
 
 `cargo build --workspace` also builds the sandbox daemon, `nixxa-sandboxd`. Nixxa looks for it next to the `nixxa` binary or on `PATH`. If `bwrap` or the daemon is missing, the sandboxed choices show as unavailable, with the reason.
+
+### No bubblewrap? Use podman or docker
+
+On Linux without `bwrap`, Nixxa can run the sandbox in a container instead. You need a working podman or docker, a static build of the daemon, and the image already pulled (Nixxa never pulls one itself):
+
+```sh
+./scripts/build-static-daemon.sh                       # makes target/static/nixxa-sandboxd-static
+cp target/static/nixxa-sandboxd-static target/debug/   # beside nixxa, or anywhere on PATH
+podman pull docker.io/library/debian:bookworm-slim     # or: docker pull debian:bookworm-slim
+```
+
+The start screen then shows `Sandbox  container (podman) isolated: ...` and the status line `container (podman) ● isolated`. It's a real sandbox, but a weaker one than bubblewrap: you're trusting the container engine too. Commands only get the tools that are in the image. When `bwrap` is installed it's always used instead.
+
+### macOS and Windows: Docker Desktop or Podman
+
+On a Mac or a Windows PC, the sandbox runs in a container too. This hasn't been tested on real Macs or Windows machines yet, and the start screen says so (`UNVERIFIED on macOS`).
+
+1. Install and start Docker Desktop, or Podman with `podman machine init` and `podman machine start`. Colima works on a Mac as well. If the engine isn't running, the sandboxed choices say so and tell you how to start it.
+2. Build the daemon inside a container, so it matches your engine (on Windows, run this from Git Bash or WSL):
+
+   ```sh
+   ./scripts/build-static-daemon-in-container.sh       # makes target/static/nixxa-sandboxd-static
+   ```
+
+3. Point Nixxa at it and pull the image:
+
+   ```sh
+   export NIXXA_CONTAINER_DAEMON="$PWD/target/static/nixxa-sandboxd-static"
+   docker pull debian:bookworm-slim                    # or: podman pull docker.io/library/debian:bookworm-slim
+   ```
+
+   On Windows, set it where you start Nixxa, with the Windows path: in PowerShell,
+   `$env:NIXXA_CONTAINER_DAEMON = "C:\path\to\nixxa-sandboxd-static"` (a Git Bash `/c/...` path
+   isn't understood by `nixxa.exe`). Or put the file beside `nixxa`.
+
+The start screen then shows `Sandbox  container (docker, UNVERIFIED on macOS) isolated: ...`. Keep your project somewhere the engine shares with its VM: your home folder works with all of them. Windows network shares (`\\server\share`) can't be used. Protected paths are weaker here: macOS and Windows ignore letter case, and a command can reach a protected `.git/hooks` as `.GIT/hooks`. The agent has no network here: the domain allowlist only works on Linux for now, so turning the network on is refused.
 
 ## Try it offline first
 

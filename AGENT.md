@@ -22,10 +22,31 @@ Linux, macOS and Windows. See
 - Sessions start in Auto in every place, This directory included; `default_mode` in
   `config.toml` (`auto`, `ask`, `plan`) changes it, and the controller is told the same mode
   first. Secret-file reads and `ask_commands` still ask in Auto.
-- Still planned in Stage 16: macOS and Windows sandbox backends, agent memory (#17).
+- Still planned in Stage 16: macOS and Windows sandbox backends.
+
+**Stage 16 PR B, agent memory: done.** The `memory` adapter in `knowledge` (D-166 to
+D-168): `user-memory` and `project-memory`, git repositories under `<data dir>/nixxa/memory/`,
+`system/` notes in the primer, a `write` tool whose every call is one commit, git isolated from the
+user's config, a lock per layer. The controller's `own_sources` makes those writes free and scrubbed.
+
+**Stage 16 PR F, the container sandbox on macOS and Windows (D-178 to D-180).** The daemon
+client (`bwrap.rs`, `protocol.rs`) and the harness's sandboxed places build on every OS and use
+the container there; `container::translate` maps host paths for the engine's VM (UNC refused),
+the daemon is checked against the engine's architecture (`NIXXA_CONTAINER_DAEMON`,
+`scripts/build-static-daemon-in-container.sh`), and `proxy_off.rs` keeps the network off. Pure
+functions tested on Linux; cross-checked with clippy for `aarch64-apple-darwin` and
+`x86_64-pc-windows-gnu`; UNVERIFIED on real macOS and Windows.
+
+**Stage 16 PR E, the container fallback sandbox (D-175 to D-177).** `sandbox/src/container.rs`
+plans a podman or docker run of a static `nixxa-sandboxd` (engine detection, `run` arguments,
+mount specs, the static-daemon check, a reaper); `BwrapSandbox::in_container` starts it with the
+existing client. The harness uses it on Linux only when `bwrap` is missing, and labels it
+`container (<engine>)`. Tests: `sandbox/tests/container.rs` (conformance and each guarantee) with
+`NIXXA_CONTAINER_DAEMON` and `NIXXA_CONTAINER_IMAGE`. Not yet on macOS and Windows.
 
 **Stage 16 PR D, the Windows sandbox: built, unverified on real hardware** (D-172 to D-174).
-`WindowsSandbox`: an AppContainer with no capabilities and a Job Object per command; files through
+`WindowsSandbox`, used only on Windows when no container engine works (the container wins):
+an AppContainer with no capabilities and a Job Object per command; files through
 `HostSandbox` after `winplan.rs`'s path checks; jobs and checkpoints carried; no terminal (#22
 open), services, LSP or network allowlist. `unsafe_code` is now `deny`, allowed only in
 `sandbox/src/windows/container.rs`. Its conformance and isolation tests run (and pass) only on the
