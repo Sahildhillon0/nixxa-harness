@@ -8,6 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nixxa_contracts::AccountRef;
 
 use crate::app::types_text;
+use crate::setup::{ModelPicker, SetupState, Source};
 use crate::wiring::{AccountRow, Overview};
 
 /// What a key on the screen asks for.
@@ -30,16 +31,27 @@ pub(crate) enum AccountsKey {
     Remove(AccountRef),
     /// Open a local account's model profile (#13).
     EditProfile(AccountRef),
+    /// List this account's models, to change its model.
+    ListModels(AccountRef),
+    /// Think with this model on the account from the next turn on.
+    SaveModel {
+        account: AccountRef,
+        model: String,
+    },
 }
 
 /// What the keys are doing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum Mode {
     List,
     /// Typing a new label for the selected account.
     Renaming(String),
     /// Asking before removing the selected account.
     ConfirmRemove,
+    /// Waiting for the selected account's models.
+    LoadingModel(AccountRef),
+    /// Choosing a new model for the account.
+    ChoosingModel(ModelPicker),
 }
 
 /// The screen's state.
@@ -111,6 +123,38 @@ impl AccountsView {
         AccountsKey::Nothing
     }
 
+    /// The account's models arrived (or why not): the picker opens with the ones that can use
+    /// tools (the rest can't act).
+    pub(crate) fn models_arrived(&mut self, account: &AccountRef, result: Result<Vec<nixxa_brain::ModelInfo>, String>) {
+        // The user may have left the listing while it ran.
+        if !matches!(self.mode, Mode::LoadingModel(_)) {
+            return;
+        }
+        let models = match result {
+            Ok(models) => models.into_iter().filter(|m| m.supports_tools != Some(false)).collect::<Vec<_>>(),
+            Err(why) => {
+                self.mode = Mode::List;
+                self.message = Some((why, false));
+                return;
+            }
+        };
+        if models.is_empty() {
+            self.mode = Mode::List;
+            self.message = Some((format!("{account} offers no model that can use tools."), false));
+            return;
+        }
+        self.mode = Mode::ChoosingModel(ModelPicker::new(Source::Account(account.clone()), String::new(), models));
+    }
+
+    /// Saving the chosen model failed: the picker stays open with the reason, to choose again.
+    pub(crate) fn model_failed(&mut self, why: String) {
+        if let Mode::ChoosingModel(picker) = &mut self.mode {
+            picker.state = SetupState::Failed(why);
+        } else {
+            self.message = Some((why, false));
+        }
+    }
+
     pub(crate) fn key(&mut self, key: KeyEvent) -> AccountsKey {
         match &mut self.mode {
             Mode::Renaming(label) => {
@@ -141,6 +185,47 @@ impl AccountsView {
                     _ => AccountsKey::Nothing,
                 };
             }
+            // The listing is quick; esc leaves it while it runs.
+            Mode::LoadingModel(_) => {
+                if key.code == KeyCode::Esc {
+                    self.mode = Mode::List;
+                }
+                return AccountsKey::Nothing;
+            }
+            Mode::ChoosingModel(picker) => {
+                match key.code {
+                    KeyCode::Esc => self.mode = Mode::List,
+                    KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        picker.selected = (picker.selected + 1).min(picker.visible().len().saturating_sub(1))
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        picker.filter.clear();
+                        picker.selected = 0;
+                    }
+                    KeyCode::Char(c) if types_text(&key) => {
+                        picker.filter.push(c);
+                        picker.selected = 0;
+                    }
+                    KeyCode::Backspace => {
+                        picker.filter.pop();
+                        picker.selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let Some(model) = picker.visible().get(picker.selected).map(|m| m.id.clone()) else {
+                            picker.state = SetupState::Failed("No model matches what you typed.".into());
+                            return AccountsKey::Nothing;
+                        };
+                        let Source::Account(account) = picker.source.clone() else {
+                            unreachable!("the accounts screen picks a model for an account")
+                        };
+                        picker.state = SetupState::Checking;
+                        return AccountsKey::SaveModel { account, model };
+                    }
+                    _ => {}
+                }
+                return AccountsKey::Nothing;
+            }
             Mode::List => {}
         }
         self.message = None;
@@ -165,6 +250,10 @@ impl AccountsView {
                 AccountsKey::Nothing
             }
             KeyCode::Char('a') => AccountsKey::Add,
+            KeyCode::Char('m') => {
+                self.mode = Mode::LoadingModel(account.clone());
+                AccountsKey::ListModels(account)
+            }
             KeyCode::Char('e') if account.provider.as_str() == "local" => AccountsKey::EditProfile(account),
             KeyCode::Char('e') => {
                 self.refuse("Only local models have a profile; hosted ones run as their provider sets.")
@@ -260,7 +349,7 @@ mod tests {
         assert!(view.message.as_ref().is_some_and(|(m, _)| m.contains("to rename it")), "not the one in use");
         let mut view = self::view(vec![row("gemini", "home"), row("openai", "default")], &AccountRef::new("x", "y"));
         view.key(key(KeyCode::Char('r')));
-        assert_eq!(view.mode, Mode::Renaming("home".into()));
+        assert!(matches!(view.mode, Mode::Renaming(ref label) if label == "home"));
         view.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         for c in "job".chars() {
             view.key(key(KeyCode::Char(c)));
@@ -272,7 +361,7 @@ mod tests {
         assert!(view.message.as_ref().is_some_and(|(m, _)| m.contains("switch to another account first")));
         view.key(key(KeyCode::Down));
         view.key(key(KeyCode::Char('x')));
-        assert_eq!(view.mode, Mode::ConfirmRemove);
+        assert!(matches!(view.mode, Mode::ConfirmRemove));
         assert_eq!(view.key(key(KeyCode::Char('n'))), AccountsKey::Nothing, "anything but y keeps it");
         view.key(key(KeyCode::Char('x')));
         assert_eq!(view.key(key(KeyCode::Char('y'))), AccountsKey::Remove(AccountRef::new("openai", "default")));
@@ -285,7 +374,7 @@ mod tests {
         assert_eq!(view.key(key(KeyCode::Char('r'))), AccountsKey::Nothing);
         assert_eq!(view.key(key(KeyCode::Char('x'))), AccountsKey::Nothing);
         assert!(view.message.as_ref().is_some_and(|(m, _)| m.contains("unset the variable")));
-        assert_eq!(view.mode, Mode::List);
+        assert!(matches!(view.mode, Mode::List));
     }
 
     #[test]
@@ -296,8 +385,58 @@ mod tests {
         for c in ['x', 'r'] {
             assert_eq!(view.key(key(KeyCode::Char(c))), AccountsKey::Nothing);
             assert!(view.message.as_ref().is_some_and(|(m, _)| m.contains("when its turn ends")), "{c}");
-            assert_eq!(view.mode, Mode::List);
+            assert!(matches!(view.mode, Mode::List));
         }
+    }
+
+    #[test]
+    fn m_lists_an_accounts_models_and_the_picker_saves_one() {
+        let home = AccountRef::new("anthropic", "default");
+        let mut view = view(vec![row("anthropic", "default")], &home);
+        assert_eq!(view.key(key(KeyCode::Char('m'))), AccountsKey::ListModels(home.clone()));
+        assert!(matches!(view.mode, Mode::LoadingModel(ref account) if account == &home));
+        // The list arrives: models that can't call tools are left out.
+        let model = |id: &str, tools| nixxa_brain::ModelInfo { id: id.into(), supports_tools: tools, free: None };
+        view.models_arrived(&home, Ok(vec![model("claude-opus-5-5", None), model("embedding", Some(false))]));
+        assert!(matches!(view.mode, Mode::ChoosingModel(_)));
+        // Type to narrow, then enter chooses.
+        for c in "opus".chars() {
+            view.key(key(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            view.key(key(KeyCode::Enter)),
+            AccountsKey::SaveModel { account: home.clone(), model: "claude-opus-5-5".into() }
+        );
+        // A failed save keeps the picker open with the reason.
+        view.model_failed("Anthropic refused it".into());
+        assert!(matches!(&view.mode, Mode::ChoosingModel(picker) if matches!(picker.state, SetupState::Failed(_))));
+        // Esc goes back to the list.
+        view.key(key(KeyCode::Esc));
+        assert!(matches!(view.mode, Mode::List));
+    }
+
+    #[test]
+    fn a_model_list_that_fails_or_is_empty_says_so_and_stays_on_the_list() {
+        let home = AccountRef::new("anthropic", "default");
+        for result in [
+            Err("the network is down".to_string()),
+            Ok(vec![nixxa_brain::ModelInfo { id: "embed".into(), supports_tools: Some(false), free: None }]),
+        ] {
+            let mut view = view(vec![row("anthropic", "default")], &home);
+            view.key(key(KeyCode::Char('m')));
+            view.models_arrived(&home, result);
+            assert!(matches!(view.mode, Mode::List));
+            assert!(view.message.as_ref().is_some_and(|(_, ok)| !ok));
+        }
+        // Leaving the listing before the answer arrives ignores it.
+        let mut view = view(vec![row("anthropic", "default")], &home);
+        view.key(key(KeyCode::Char('m')));
+        view.key(key(KeyCode::Esc));
+        view.models_arrived(
+            &home,
+            Ok(vec![nixxa_brain::ModelInfo { id: "claude-opus-5-5".into(), supports_tools: None, free: None }]),
+        );
+        assert!(matches!(view.mode, Mode::List));
     }
 
     #[test]
