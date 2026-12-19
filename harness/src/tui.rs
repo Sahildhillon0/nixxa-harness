@@ -1835,6 +1835,25 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                         });
                     }
                 }
+                Effect::ListAccountModels(account) => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.list_account_models(&account).await;
+                            let _ = ui_tx.send(UiEvent::AccountModelsListed { account, result });
+                        });
+                    }
+                }
+                Effect::SaveAccountModel { account, model } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result =
+                                found.save_account_model(&account, &model).await.map(|account| (account, model));
+                            let _ = ui_tx.send(UiEvent::AccountModelSaved(result));
+                        });
+                    }
+                }
                 Effect::RemoveAccount(account) => {
                     if let Some(found) = models.clone() {
                         let ui_tx = ui_tx.clone();
@@ -2200,6 +2219,8 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
         UiEvent::VaultOpened(_) => {}
         UiEvent::ModelsListed(result) => app.models_listed(result),
         UiEvent::AccountsListed(result) => app.accounts_listed(result),
+        UiEvent::AccountModelsListed { account, result } => app.account_models_listed(&account, result),
+        UiEvent::AccountModelSaved(result) => return app.account_model_saved(result),
         UiEvent::ProfileLoaded(result) => app.profile_loaded(result),
         UiEvent::ProfileSaved(result) => return app.profile_saved(result),
         UiEvent::AccountsChanged(result) => return app.accounts_changed(result),

@@ -245,7 +245,7 @@ pub(crate) const OPENROUTER: &str = nixxa_accounts::methods::openrouter::PROVIDE
 /// Setting: the account sessions start with.
 const ACTIVE_ACCOUNT: &str = "active_account";
 
-/// Setting: the model of a local account.
+/// Setting: the model an account thinks with (every provider that has a choice of models).
 fn model_setting(account: &AccountRef) -> String {
     format!("model.{account}")
 }
@@ -456,10 +456,11 @@ impl Models {
 
     /// The model an account thinks with, when one is chosen.
     async fn model_of(&self, account: &AccountRef) -> Option<String> {
+        let saved = self.credentials.setting(&model_setting(account)).await.ok().flatten();
         if account.provider.as_str() == ANTHROPIC {
-            return Some(self.anthropic.describe().model);
+            return saved.or_else(|| Some(self.anthropic.describe().model));
         }
-        self.credentials.setting(&model_setting(account)).await.ok().flatten()
+        saved
     }
 
     /// Everything the accounts screen shows: each account with its model and what it has used,
@@ -559,29 +560,43 @@ impl Models {
         Ok(said)
     }
 
-    /// The brain for an account, from its provider.    /// The brain for an account, from its provider.
+    /// The brain for an account, from its provider.
     pub(crate) async fn brain_for(&self, account: &AccountRef) -> Result<Arc<dyn Brain>, String> {
+        self.brain_for_model(account, None).await
+    }
+
+    /// The brain for an account as if it thought with `model` (else the model chosen for it, or
+    /// the provider's own).
+    async fn brain_for_model(&self, account: &AccountRef, model: Option<&str>) -> Result<Arc<dyn Brain>, String> {
+        let saved = |account: &AccountRef| {
+            let account = account.clone();
+            async move { self.credentials.setting(&model_setting(&account)).await.map_err(|err| err.to_string()) }
+        };
         match account.provider.as_str() {
-            ANTHROPIC => Ok(self.anthropic.clone()),
+            ANTHROPIC => match model {
+                Some(model) => Ok(Arc::new(self.anthropic.with_model(model))),
+                None => match saved(account).await? {
+                    Some(model) => Ok(Arc::new(self.anthropic.with_model(model))),
+                    None => Ok(self.anthropic.clone()),
+                },
+            },
             LOCAL => {
-                let model = self
-                    .credentials
-                    .setting(&model_setting(account))
-                    .await
-                    .map_err(|err| err.to_string())?
-                    .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
+                let model = match model {
+                    Some(model) => Some(model.to_string()),
+                    None => saved(account).await?,
+                }
+                .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
                 let profile = self.profile(account).await?;
                 let brain = (self.local)(self.credentials.clone(), OpenAiCompatConfig::local(model, profile))
                     .map_err(|err| format!("could not set up the local model client: {err}"))?;
                 Ok(Arc::new(brain))
             }
             OPENROUTER => {
-                let model = self
-                    .credentials
-                    .setting(&model_setting(account))
-                    .await
-                    .map_err(|err| err.to_string())?
-                    .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
+                let model = match model {
+                    Some(model) => Some(model.to_string()),
+                    None => saved(account).await?,
+                }
+                .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
                 let brain = (self.local)(self.credentials.clone(), OpenAiCompatConfig::openrouter(model))
                     .map_err(|err| format!("could not set up the OpenRouter client: {err}"))?;
                 Ok(Arc::new(brain))
@@ -589,9 +604,12 @@ impl Models {
             other if CloudKind::of(other).is_some() => {
                 let setting =
                     |key: String| async move { self.credentials.setting(&key).await.map_err(|err| err.to_string()) };
-                let model = setting(model_setting(account))
-                    .await?
-                    .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
+                let model = match model {
+                    Some(model) => model.to_string(),
+                    None => setting(model_setting(account))
+                        .await?
+                        .ok_or_else(|| format!("no model is chosen for {account} yet"))?,
+                };
                 let place = setting(place_setting(account)).await?.ok_or_else(|| {
                     format!("{account} doesn't say where it points (its region, project or endpoint)")
                 })?;
@@ -605,9 +623,12 @@ impl Models {
                 let provider = key_provider(other).ok_or_else(|| format!("Nixxa can't use {other} accounts yet"))?;
                 let setting =
                     |key: String| async move { self.credentials.setting(&key).await.map_err(|err| err.to_string()) };
-                let model = setting(model_setting(account))
-                    .await?
-                    .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
+                let model = match model {
+                    Some(model) => model.to_string(),
+                    None => setting(model_setting(account))
+                        .await?
+                        .ok_or_else(|| format!("no model is chosen for {account} yet"))?,
+                };
                 let url = setting(url_setting(account)).await?;
                 let hosting = hosting(provider, &model, url.as_deref())?;
                 let brain = (self.hosted)(self.credentials.clone(), hosting)
@@ -615,6 +636,56 @@ impl Models {
                 Ok(brain.brain())
             }
         }
+    }
+
+    /// The models an account can think with, for the accounts screen's model picker. Cloud
+    /// accounts have none to pick: their model is the deployment named when they were added.
+    pub(crate) async fn list_account_models(&self, account: &AccountRef) -> Result<Vec<ModelInfo>, String> {
+        match account.provider.as_str() {
+            ANTHROPIC => self.anthropic.list_models(account).await.map_err(|err| err.to_string()),
+            LOCAL => {
+                let url = self.local_url(account).await.ok_or_else(|| format!("{account} has no server URL saved"))?;
+                self.list_local_models(&url).await
+            }
+            OPENROUTER => match self.credentials.get(account).await.map_err(|err| err.to_string())? {
+                Credential::BearerToken { token, .. } => self.list_openrouter_models(&token).await,
+                _ => Err(format!("{account} is not an OpenRouter sign-in")),
+            },
+            other if CloudKind::of(other).is_some() => Err(format!(
+                "{account} points at a cloud: its model is the deployment you named when you added it. Remove it and add it again to change it."
+            )),
+            other => {
+                let provider =
+                    key_provider(other).ok_or_else(|| format!("Nixxa can't choose a model for {other} accounts"))?;
+                let key = match self.credentials.get(account).await.map_err(|err| err.to_string())? {
+                    Credential::ApiKey(key) => key,
+                    _ => return Err(format!("{account} is not a key account")),
+                };
+                let url = self.credentials.setting(&url_setting(account)).await.ok().flatten();
+                self.list_key_models(provider, &key, url.as_deref()).await
+            }
+        }
+    }
+
+    /// Checks `model` with the account's provider, then saves it as the account's model (used
+    /// from its next turn on). Errors in words.
+    pub(crate) async fn save_account_model(&self, account: &AccountRef, model: &str) -> Result<AccountRef, String> {
+        // Claude's Models API says whether the model exists, for free. The others' models were
+        // just listed by the provider itself, so the choice is one it offers.
+        if account.provider.as_str() == ANTHROPIC {
+            self.anthropic.with_model(model).verify(account).await.map_err(|err| match err {
+                BrainError::Auth(message) => format!("Anthropic refused the model `{model}`: {message}"),
+                BrainError::Network(message) => format!("Couldn't reach Anthropic: {message}"),
+                BrainError::RateLimited { .. } => "Anthropic is rate limiting; try again in a moment.".into(),
+                other => other.to_string(),
+            })?;
+        }
+        self.credentials
+            .set_setting(&model_setting(account), Some(model))
+            .await
+            .map_err(|err| format!("Couldn't save the model choice: {err}"))?;
+        tracing::info!(account = %account, "model changed");
+        Ok(account.clone())
     }
 
     /// A brain for a key that isn't saved yet, through a throwaway in-memory account.
@@ -1186,6 +1257,8 @@ pub(crate) mod tests {
                 | UiEvent::WorktreesListed(_)
                 | UiEvent::WorktreeDiff { .. }
                 | UiEvent::WorktreeChanged(_)
+                | UiEvent::AccountModelsListed { .. }
+                | UiEvent::AccountModelSaved(_)
                 | UiEvent::PlanApproval(_) => panic!("no setup or session list in this test"),
             }
         }
@@ -2482,6 +2555,27 @@ pub(crate) mod tests {
         assert!(said.contains("Removed gemini:job") && said.contains("Unpinned it from 1 directory"), "{said}");
         assert_eq!(models.pinned(here).await, Ok(None));
         assert_eq!(models.credentials.setting(ACTIVE_ACCOUNT).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn changing_an_accounts_model_is_checked_saved_and_used() {
+        let replay = Replay::new();
+        let models = replaying(&replay);
+        let account = AccountRef::new(ANTHROPIC, "default");
+        models.credentials.add(account.clone(), Credential::ApiKey(Secret::new("sk-ant-test-1234"))).await.unwrap();
+        // The Models API says the model exists (no tokens are spent).
+        replay.push(200, br#"{"id":"claude-opus-5-5"}"#.to_vec());
+        assert_eq!(models.save_account_model(&account, "claude-opus-5-5").await.unwrap(), account);
+        assert_eq!(models.model_of(&account).await.as_deref(), Some("claude-opus-5-5"));
+        let brain = models.brain_for(&account).await.unwrap();
+        assert_eq!(brain.describe().model, "claude-opus-5-5");
+        // A model Anthropic doesn't know is refused, and the old choice stays.
+        replay.push(
+            404,
+            br#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-nope"}}"#.to_vec(),
+        );
+        assert!(models.save_account_model(&account, "claude-nope").await.is_err());
+        assert_eq!(models.model_of(&account).await.as_deref(), Some("claude-opus-5-5"));
     }
 
     #[tokio::test]

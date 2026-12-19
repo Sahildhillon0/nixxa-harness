@@ -150,8 +150,9 @@ fragments and the sandbox's unified diff. The editor watches the real files on d
 - **Accounts screen (`accounts_view.rs`, D-106):** `ctrl-a`. Rows come from `Models::overview`
   (accounts, models, `Store::usage_by_account`, default, pin); `enter` switches the open session
   (`Command::Switch`, D-104), `d` default, `p` pin (`pins.rs`, `<data dir>/nixxa/pins.json`,
-  D-105), `r` rename, `x` remove, `a` the setup screen, `e` a local account's model profile. A
-  directory's pin is checked before the start account at start-up.
+  D-105), `m` changes the account's model (the provider's own list; a cloud account has none,
+  its model being its deployment), `r` rename, `x` remove, `a` the setup screen, `e` a local
+  account's model profile. A directory's pin is checked before the start account at start-up.
 - **Model profile (`profile_view.rs`, D-110):** what the server has the model loaded with, its
   preset, and each setting: `enter` edits (or steps a choice), `d` back to the server's own,
   `p` fills in the preset, `s` saves (checked first; a profile that can't be read is an error,
@@ -258,8 +259,8 @@ can be found, logging is off and the conversation says so.
 
 Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` message / transcript ·
 `shift-tab` Ask/Plan/Auto · `m` cycle the mode (LOCKED too) · in the transcript `j` `k` / arrows
-choose an action, `pgup`/`pgdn` scroll, `end` back to newest · `ctrl-o` show or fold the output ·
-`ctrl-t` terminal ·
+choose an action, `pgup`/`pgdn` scroll (from the message box too), `home` the top, `end` back to
+newest · `ctrl-o` show or fold the output · `ctrl-t` terminal ·
 `ctrl-s` sessions (`ctrl-v` replay, `ctrl-e` export the chosen one) · `ctrl-n` network ·
 `ctrl-k` knowledge · `ctrl-p` policy · `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit) ·
 `ctrl-g` new tab · `ctrl-w` close tab · `ctrl-1`…`ctrl-9` show a tab · `ctrl-pgup`/`ctrl-pgdn` move ·

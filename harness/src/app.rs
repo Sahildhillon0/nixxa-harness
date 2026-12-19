@@ -294,6 +294,13 @@ pub(crate) enum Effect {
         account: AccountRef,
         profile: nixxa_brain::Profile,
     },
+    /// List an account's models, to change its model.
+    ListAccountModels(AccountRef),
+    /// Check and save a new model for an account.
+    SaveAccountModel {
+        account: AccountRef,
+        model: String,
+    },
     /// Read the stored sessions for the session list.
     ListSessions,
     /// Search stored transcripts for the session list.
@@ -374,6 +381,9 @@ pub(crate) struct App {
     pub(crate) reveal: bool,
     /// Lines scrolled up from the bottom of the transcript.
     pub(crate) scroll_back: usize,
+    /// The transcript's line count at the last draw: new lines don't move what is being read
+    /// while scrolled back.
+    pub(crate) seen_lines: usize,
     pub(crate) input: String,
     /// The chosen line of the suggestion popup.
     selected_hint: usize,
@@ -489,6 +499,7 @@ impl App {
             expanded: std::collections::BTreeSet::new(),
             reveal: false,
             scroll_back: 0,
+            seen_lines: 0,
             input: String::new(),
             selected_hint: 0,
             hints_hidden: false,
@@ -915,6 +926,7 @@ impl App {
         self.selected = None;
         self.expanded.clear();
         self.scroll_back = 0;
+        self.seen_lines = 0;
         // Each session starts in the configured mode, a resumed one too (D-163).
         self.set_mode(self.start_mode);
         self.approvals.clear();
@@ -1487,6 +1499,8 @@ impl App {
             AccountsKey::Rename { account, label } => Effect::RenameAccount { account, label },
             AccountsKey::Remove(account) => Effect::RemoveAccount(account),
             AccountsKey::EditProfile(account) => Effect::LoadProfile(account),
+            AccountsKey::ListModels(account) => Effect::ListAccountModels(account),
+            AccountsKey::SaveModel { account, model } => Effect::SaveAccountModel { account, model },
         };
         vec![effect]
     }
@@ -1546,6 +1560,42 @@ impl App {
     pub(crate) fn accounts_listed(&mut self, result: Result<crate::wiring::Overview, String>) {
         if let Some(view) = self.accounts.as_mut() {
             view.listed(result);
+        }
+    }
+
+    /// An account's models arrived (or why not) for the accounts screen's model picker.
+    pub(crate) fn account_models_listed(&mut self, account: &AccountRef, result: Result<Vec<ModelInfo>, String>) {
+        if let Some(view) = self.accounts.as_mut() {
+            view.models_arrived(account, result);
+        }
+    }
+
+    /// An account's new model was saved (or why not). The session using it switches to it from
+    /// the next turn on.
+    pub(crate) fn account_model_saved(&mut self, result: Result<(AccountRef, String), String>) -> Vec<Effect> {
+        match result {
+            Ok((account, model)) => {
+                if let Some(view) = self.accounts.as_mut() {
+                    view.mode = crate::accounts_view::Mode::List;
+                }
+                let in_use = self.account.as_ref() == Some(&account);
+                let said = if in_use {
+                    format!("{account} now thinks with {model}; the session uses it from the next turn.")
+                } else {
+                    format!("{account} now thinks with {model}.")
+                };
+                let mut effects = self.accounts_changed(Ok(said));
+                if in_use {
+                    effects.push(Effect::SwitchAccount(account));
+                }
+                effects
+            }
+            Err(why) => {
+                if let Some(view) = self.accounts.as_mut() {
+                    view.model_failed(why);
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -2195,6 +2245,11 @@ impl App {
     }
 
     fn edit_text(&mut self, key: KeyEvent) -> Vec<Effect> {
+        // The transcript scrolls while the message is being typed, not only when it has focus.
+        if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            self.scroll_transcript(key.code);
+            return Vec::new();
+        }
         let newline = key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         match key.code {
             KeyCode::Enter if newline => self.input.push('\n'),
@@ -2245,14 +2300,23 @@ impl App {
         Vec::new()
     }
 
-    /// The transcript's keys: ↑/↓ (k/j) choose an action, pgup/pgdn scroll, End returns to
-    /// the newest and the bottom (D-164).
+    /// The transcript's keys: ↑/↓ (k/j) choose an action, pgup/pgdn scroll, home/end the top
+    /// and the newest (D-164).
     fn transcript_key(&mut self, code: KeyCode) {
-        const PAGE: usize = 10;
         match code {
             KeyCode::Char('k') | KeyCode::Up | KeyCode::Char('j') | KeyCode::Down => self.move_selection(code),
-            KeyCode::PageUp => self.scroll_back += PAGE,
+            _ => self.scroll_transcript(code),
+        }
+    }
+
+    /// pgup/pgdn scroll the transcript, home goes to its top and end back to the newest and the
+    /// bottom. Works from the message box too, so history can be read while typing.
+    fn scroll_transcript(&mut self, code: KeyCode) {
+        const PAGE: usize = 10;
+        match code {
+            KeyCode::PageUp => self.scroll_back = self.scroll_back.saturating_add(PAGE),
             KeyCode::PageDown => self.scroll_back = self.scroll_back.saturating_sub(PAGE),
+            KeyCode::Home => self.scroll_back = usize::MAX,
             KeyCode::End => {
                 self.selected = None;
                 self.scroll_back = 0;
@@ -3124,6 +3188,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pgup_scrolls_the_transcript_from_the_message_box_and_home_from_the_transcript() {
+        let mut app = App::new(true);
+        // The message box keeps the keys, but pgup/pgdn scroll what is above it.
+        app.handle_key(key(KeyCode::PageUp));
+        assert_eq!(app.scroll_back, 10);
+        app.handle_key(key(KeyCode::PageUp));
+        assert_eq!(app.scroll_back, 20);
+        app.handle_key(key(KeyCode::PageDown));
+        assert_eq!(app.scroll_back, 10);
+        // Typing still goes to the message, without losing the place read.
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!((app.input.as_str(), app.scroll_back), ("x", 10));
+        // Home is the top, End the newest and the bottom, in the transcript.
+        app.focus = Focus::Conversation;
+        app.handle_key(key(KeyCode::Home));
+        assert_eq!(app.scroll_back, usize::MAX, "clamped to the top when drawn");
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.scroll_back, 0);
+    }
+
+    #[test]
     fn ctrl_n_opens_the_network_settings_and_keys_go_to_them() {
         let mut app = App::new(false);
         app.apply(Event::SandboxStatus {
@@ -3935,5 +4020,32 @@ pub(crate) mod tests {
         assert!(!app.auto.is_on());
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.mode, ApprovalMode::Auto, "the second press confirms");
+    }
+
+    #[test]
+    fn saving_a_model_closes_the_picker_and_switches_the_account_in_use() {
+        use crate::accounts_view::Mode;
+        use crate::setup::{ModelPicker, Source};
+
+        let account = AccountRef::new("anthropic", "default");
+        let mut app = App::new(true);
+        app.account = Some(account.clone());
+        let mut view = AccountsView::new(Some(account.clone()));
+        let models = vec![ModelInfo { id: "claude-opus-5-5".into(), supports_tools: None, free: None }];
+        view.mode = Mode::ChoosingModel(ModelPicker::new(Source::Account(account.clone()), String::new(), models));
+        app.accounts = Some(view);
+        let effects = app.account_model_saved(Ok((account.clone(), "claude-opus-5-5".into())));
+        assert!(matches!(app.accounts.as_ref().unwrap().mode, Mode::List));
+        assert!(effects.contains(&Effect::SwitchAccount(account.clone())), "the session switches: {effects:?}");
+        assert!(effects.contains(&Effect::ListAccounts));
+        // A failure keeps the picker open with the reason, and changes nothing.
+        let mut view = AccountsView::new(Some(account.clone()));
+        view.mode = Mode::ChoosingModel(ModelPicker::new(Source::Account(account), String::new(), Vec::new()));
+        app.accounts = Some(view);
+        app.account_model_saved(Err("Anthropic refused it".into()));
+        assert!(matches!(
+            &app.accounts.as_ref().unwrap().mode,
+            Mode::ChoosingModel(picker) if matches!(picker.state, crate::setup::SetupState::Failed(_))
+        ));
     }
 }

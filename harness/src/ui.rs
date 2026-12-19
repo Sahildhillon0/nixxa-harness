@@ -66,8 +66,6 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
 pub(crate) fn draw_with_tabs(frame: &mut Frame, app: &mut App, titles: &[String], active: usize) {
     let theme = Theme { color: app.color };
     let secrets = app.input_secrets();
-    let input_lines = u16::try_from(app.input.split('\n').count()).unwrap_or(u16::MAX).clamp(1, 4)
-        + u16::try_from(secret_lines(&secrets, &app.send_anyway).len()).unwrap_or(0);
     let area = if titles.len() > 1 {
         let [bar, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(frame.area());
         frame.render_widget(Paragraph::new(tab_line(titles, active, theme)), bar);
@@ -75,6 +73,10 @@ pub(crate) fn draw_with_tabs(frame: &mut Frame, app: &mut App, titles: &[String]
     } else {
         frame.area()
     };
+    // The message box grows with what is typed, wrapped to its width, up to four rows.
+    let (input_rows, _) = input_rows(&app.input, usize::from(area.width).saturating_sub(2));
+    let input_lines = u16::try_from(input_rows.len()).unwrap_or(u16::MAX).clamp(1, 4)
+        + u16::try_from(secret_lines(&secrets, &app.send_anyway).len()).unwrap_or(0);
     // One column (D-163): the transcript, the input, the keys only when something needs them,
     // and one status line.
     let hints = hint_line(app, theme, area.width);
@@ -296,6 +298,13 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
 
     let height = usize::from(area.height);
     let max_back = lines.len().saturating_sub(height);
+    // Reading history while the agent writes: what was read stays put instead of sliding up
+    // with every new line.
+    let grew = lines.len().saturating_sub(app.seen_lines);
+    if app.scroll_back > 0 && grew > 0 {
+        app.scroll_back = app.scroll_back.saturating_add(grew);
+    }
+    app.seen_lines = lines.len();
     // A newly chosen or expanded action's line is scrolled into view, once.
     if let (true, Some(row)) = (std::mem::take(&mut app.reveal), chosen_row) {
         let top = max_back - app.scroll_back.min(max_back);
@@ -667,14 +676,9 @@ fn draw_input(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     let ghost = app.ghost();
     let warnings = secret_lines(&app.input_secrets(), &app.send_anyway);
     let room = usize::from(inner.height).saturating_sub(warnings.len());
-    let rows: Vec<&str> = app.input.split('\n').collect();
+    let (rows, cursor) = input_rows(&app.input, usize::from(inner.width));
     let visible = rows.len().saturating_sub(room);
-    let mut lines: Vec<Line> = rows
-        .iter()
-        .enumerate()
-        .skip(visible)
-        .map(|(i, row)| Line::raw(format!("{}{}", if i == 0 { "> " } else { "  " }, safe::line(row))))
-        .collect();
+    let mut lines: Vec<Line> = rows.iter().skip(visible).map(|row| Line::raw(row.clone())).collect();
     // The rest of the chosen suggestion, after the cursor, as grey text; an empty message box
     // shows the keys instead, the only place they wait (D-164).
     let ghost = ghost.or_else(|| app.input.is_empty().then(|| idle_keys(app)));
@@ -686,12 +690,46 @@ fn draw_input(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     lines.extend(warnings.into_iter().map(|warning| Line::styled(warning, theme.pending())));
     frame.render_widget(Paragraph::new(lines), inner);
     if app.focus == Focus::Input && inner.area() > 0 {
-        let last = rows.last().map_or(0, |r| safe::line(r).chars().count());
         let x =
-            inner.x.saturating_add(u16::try_from(last + 2).unwrap_or(u16::MAX)).min(inner.right().saturating_sub(1));
-        let y = inner.y.saturating_add(u16::try_from((rows.len() - visible).saturating_sub(1)).unwrap_or(0));
+            inner.x.saturating_add(u16::try_from(cursor.1).unwrap_or(u16::MAX)).min(inner.right().saturating_sub(1));
+        let y =
+            inner.y.saturating_add(u16::try_from(rows.len().saturating_sub(visible).saturating_sub(1)).unwrap_or(0));
         frame.set_cursor_position((x, y));
     }
+}
+
+/// The message box's rows as drawn: the input wrapped to `width`, the first row prefixed `> `
+/// and every other row `  `, and where the cursor (after the last character) goes as
+/// (row, column). A full last row puts the cursor on the row after it.
+fn input_rows(input: &str, width: usize) -> (Vec<String>, (usize, usize)) {
+    let width = width.max(3);
+    let text_width = width - 2;
+    let mut rows: Vec<String> = Vec::new();
+    let mut cursor = (0, 2);
+    for line in input.split('\n') {
+        let line = safe::line(line);
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = 0;
+        loop {
+            let prefix = if rows.is_empty() { "> " } else { "  " };
+            let remaining = chars.len() - start;
+            if remaining <= text_width {
+                rows.push(format!("{prefix}{}", chars[start..].iter().collect::<String>()));
+                cursor = (rows.len() - 1, 2 + remaining);
+                break;
+            }
+            // Break at the last space, keeping it at the end of the row; a long word is split.
+            let window = &chars[start..start + text_width];
+            let take = window.iter().rposition(|c| *c == ' ').filter(|at| *at > 0).map_or(text_width, |at| at + 1);
+            rows.push(format!("{prefix}{}", chars[start..start + take].iter().collect::<String>()));
+            start += take;
+        }
+    }
+    if rows.last().is_some_and(|row| row.chars().count() >= width) {
+        rows.push("  ".to_string());
+        cursor = (rows.len() - 1, 2);
+    }
+    (rows, cursor)
 }
 
 /// The keys, for the empty message box.
@@ -798,8 +836,12 @@ fn hint_line(app: &mut App, theme: Theme, width: u16) -> Option<Line<'static>> {
         match view.mode {
             crate::accounts_view::Mode::Renaming(_) => "type the new name · enter rename · ctrl-u clear · esc cancel",
             crate::accounts_view::Mode::ConfirmRemove => "y remove it · any other key keeps it",
+            crate::accounts_view::Mode::LoadingModel(_) => "listing the models… · esc back",
+            crate::accounts_view::Mode::ChoosingModel(_) => {
+                "type to filter · ↑/↓ choose · enter use it · esc back"
+            }
             crate::accounts_view::Mode::List => {
-                "↑/↓ choose · enter use in this session · d default · p pin here · e profile (local) · r rename · x remove · a add · esc close"
+                "↑/↓ choose · enter use in this session · d default · p pin here · m model · e profile (local) · r rename · x remove · a add · esc close"
             }
         }
         .to_string()
@@ -1082,9 +1124,10 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
         }
         Step::Pick(picker) => {
             let openrouter = picker.source == Source::OpenRouter;
-            let place = match picker.source {
+            let place = match &picker.source {
                 Source::OpenRouter => "OpenRouter".to_string(),
                 Source::Key(provider) if !provider.custom_url => provider.name.to_string(),
+                Source::Account(account) => account.to_string(),
                 _ => safe::line(&picker.url),
             };
             let mut lines = vec![
@@ -1132,10 +1175,11 @@ fn draw_setup(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
                 "Checking the model…",
                 theme,
             ));
-            let title = match picker.source {
+            let title = match &picker.source {
                 Source::OpenRouter => " Pick an OpenRouter model ",
                 Source::Local => " Pick a local model ",
                 Source::Key(_) => " Pick a model ",
+                Source::Account(_) => " Pick a model for the account ",
             };
             (title, lines)
         }
@@ -1442,6 +1486,43 @@ fn draw_accounts(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     let Some(view) = app.accounts.as_ref() else { return };
     let width = over.width.min(120);
     let inner = usize::from(width.saturating_sub(2));
+    let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height: over.height };
+    // Choosing a model replaces the list with the picker.
+    if let crate::accounts_view::Mode::ChoosingModel(picker) = &view.mode {
+        let account = match &picker.source {
+            Source::Account(account) => account.to_string(),
+            _ => String::new(),
+        };
+        let mut lines = vec![
+            Line::from(vec![
+                Span::raw("A new model for "),
+                Span::styled(safe::line(&account), theme.accent()),
+                Span::styled(" (used from the next turn on)", theme.dim()),
+            ]),
+            Line::from(vec![Span::styled("Filter ", theme.dim()), Span::raw(safe::line(&picker.filter))]),
+            Line::default(),
+        ];
+        let visible = picker.visible();
+        let room = usize::from(over.height).saturating_sub(7).max(1);
+        let first = (picker.selected + 1).saturating_sub(room);
+        for (i, model) in visible.iter().enumerate().skip(first).take(room) {
+            let chosen = i == picker.selected;
+            let marker = if chosen { "›" } else { " " };
+            let style = if chosen { theme.accent().add_modifier(Modifier::BOLD) } else { Style::new() };
+            lines.push(Line::from(Span::styled(format!("{marker} {}", safe::line(&model.id)), style)));
+        }
+        if visible.is_empty() {
+            lines.push(Line::styled("  no model matches", theme.dim()));
+        } else if visible.len() > room {
+            lines.push(Line::styled(format!("  … {} models, type to narrow", visible.len()), theme.dim()));
+        }
+        lines.push(Line::default());
+        lines.push(state_line(&picker.state, "enter uses it from the next turn on", "Checking the model…", theme));
+        let block = Block::bordered().title(" Change model ").border_style(theme.accent());
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
     let mut lines: Vec<Line> = Vec::new();
     if view.loading() {
         lines.push(Line::styled("Loading…", theme.dim()));
@@ -1513,7 +1594,10 @@ fn draw_accounts(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
             format!("Remove {selected}? Its key or sign-in leaves this machine; what it used stays in the totals."),
             theme.pending(),
         )),
-        crate::accounts_view::Mode::List => {}
+        crate::accounts_view::Mode::LoadingModel(account) => {
+            foot.push(Line::styled(format!("Listing {account}'s models…"), theme.pending()))
+        }
+        crate::accounts_view::Mode::ChoosingModel(_) | crate::accounts_view::Mode::List => {}
     }
     if let Some((message, ok)) = &view.message {
         foot.push(Line::styled(truncate(&safe::line(message), inner), if *ok { theme.ok() } else { theme.bad() }));
@@ -1526,7 +1610,6 @@ fn draw_accounts(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
         shown.push(Line::default());
         shown.extend(foot);
     }
-    let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height: over.height };
     let block = Block::bordered().title(" Accounts ").border_style(theme.accent());
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(shown).block(block), area);
@@ -2866,6 +2949,70 @@ pub(crate) mod tests {
         assert_eq!(wrap("aa bb cc", 5), vec!["aa bb", "cc"]);
         assert_eq!(wrap("abcdefg", 3), vec!["abc", "def", "g"]);
         assert_eq!(wrap("a\nb", 10), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn the_message_box_wraps_to_its_width_and_puts_the_cursor_after_the_text() {
+        // Ten columns of text in a twelve-wide box (two are the prompt).
+        let (rows, cursor) = input_rows("one two three four five", 12);
+        assert!(rows.iter().all(|row| row.chars().count() <= 12), "{rows:?}");
+        assert_eq!(rows[0], "> one two ");
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(cursor, (2, 2 + "four five".len()));
+        // A long word is split, and every row has the two-column prompt.
+        let (rows, _) = input_rows(&"x".repeat(25), 12);
+        assert_eq!(rows, vec!["> xxxxxxxxxx", "  xxxxxxxxxx", "  xxxxx"]);
+        // A full last row puts the cursor on the row after it.
+        let (rows, cursor) = input_rows(&"y".repeat(10), 12);
+        assert_eq!(rows, vec![format!("> {}", "y".repeat(10)), "  ".into()]);
+        assert_eq!(cursor, (1, 2));
+        // Every logical line starts a row; the prompt is only on the first.
+        let (rows, _) = input_rows("a\n\nb", 20);
+        assert_eq!(rows, vec!["> a", "  ", "  b"]);
+    }
+
+    #[test]
+    fn a_long_message_shows_its_end_in_the_box() {
+        let mut app = started();
+        app.input = format!("{}ENDMARK", "x".repeat(80));
+        let shown = screen(&mut app, 40, 20);
+        assert!(shown.contains("ENDMARK"), "the end of the message is in sight:\n{shown}");
+    }
+
+    #[test]
+    fn the_accounts_model_picker_is_drawn() {
+        let mut app = App::new(false);
+        let account = AccountRef::new("anthropic", "default");
+        let mut view = crate::accounts_view::AccountsView::new(Some(account.clone()));
+        view.mode = crate::accounts_view::Mode::ChoosingModel(crate::setup::ModelPicker::new(
+            crate::setup::Source::Account(account.clone()),
+            String::new(),
+            vec![nixxa_brain::ModelInfo { id: "claude-opus-5-5".into(), supports_tools: None, free: None }],
+        ));
+        app.accounts = Some(view);
+        let shown = screen(&mut app, 120, 24);
+        assert!(shown.contains("Change model") && shown.contains("claude-opus-5-5"), "{shown}");
+        assert!(shown.contains(&account.to_string()), "whose model it is:\n{shown}");
+    }
+
+    #[test]
+    fn reading_history_is_not_pushed_along_by_new_lines() {
+        let mut app = started();
+        for i in 0..40 {
+            app.note(format!("note {i}"));
+        }
+        let _ = screen(&mut app, 80, 24);
+        app.scroll_back = 10;
+        let _ = screen(&mut app, 80, 24);
+        app.note("one more");
+        let _ = screen(&mut app, 80, 24);
+        assert_eq!(app.scroll_back, 12, "the two new lines (a note and its blank) don't move the view");
+        // At the bottom, new lines still keep it at the bottom.
+        app.scroll_back = 0;
+        let _ = screen(&mut app, 80, 24);
+        app.note("and another");
+        let _ = screen(&mut app, 80, 24);
+        assert_eq!(app.scroll_back, 0);
     }
 
     #[test]
