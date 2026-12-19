@@ -23,13 +23,15 @@ say what to do.
 
 ```sh
 # on main, with CI green
-sed -i 's/^version = ".*"/version = "0.2.0"/' Cargo.toml   # the [workspace.package] line
+# Edit the version line under [workspace.package] in Cargo.toml (e.g. 0.2.0), then:
 cargo update -w                                           # Cargo.lock follows
 git commit -am "release 0.2.0" && git push
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
-To rebuild a tag's release (it re-uploads the assets), run the workflow by hand with the tag.
+A published release is never rebuilt (its hashes would change under people who installed it): bump the version instead. A release still in draft, from a run that failed part-way, can be finished by running the workflow by hand with its tag.
+
+A pull request that changes `release.yml`, `packaging/`, the install scripts, the static daemon script or `Cargo.toml`/`Cargo.lock` runs the whole build and packaging as a dry run, publishing nothing.
 
 ## One-time setup for the package managers
 

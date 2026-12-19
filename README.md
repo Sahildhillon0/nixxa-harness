@@ -225,13 +225,12 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 
 ## Installing
 
-**macOS and Linux**
+**macOS and Linux** (Linux needs glibc 2.35 or later: Ubuntu 22.04, Debian 12, Fedora 36 and
+newer; on Alpine or an older distribution, build from source)
 
 ```sh
 curl -fsSL https://github.com/Sahildhillon0/nixxa-harness/releases/latest/download/install.sh | sh
 ```
-
-or `brew install sahildhillon0/tap/nixxa`.
 
 **Windows** (PowerShell)
 
@@ -239,9 +238,10 @@ or `brew install sahildhillon0/tap/nixxa`.
 irm https://github.com/Sahildhillon0/nixxa-harness/releases/latest/download/install.ps1 | iex
 ```
 
-or `scoop bucket add nixxa https://github.com/sahildhillon0/scoop-bucket` then `scoop install nixxa`, or `winget install Sahildhillon0.Nixxa`.
-
 **With Rust:** `cargo install --locked --git https://github.com/Sahildhillon0/nixxa-harness nixxa-harness`. This builds `nixxa` only. Add `nixxa-sandbox` the same way for the Linux sandbox daemon.
+
+Homebrew, Scoop and winget packages are built by the release workflow and will be listed here
+once they're published (see [RELEASING.md](RELEASING.md)).
 
 The scripts check the download against the release's `SHA256SUMS`. They install into
 `~/.local/bin`, or `%LOCALAPPDATA%\Programs\nixxa` on Windows (added to your `PATH`).

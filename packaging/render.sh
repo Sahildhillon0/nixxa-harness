@@ -5,6 +5,8 @@
 #   winget/       the three winget manifests (Windows x64, a portable zip)
 #   notes.md      the GitHub release's notes
 # Usage: packaging/render.sh <version> <SHA256SUMS> <out dir>
+# WITH_HOMEBREW, WITH_SCOOP and WITH_WINGET (true when that channel will be published this time)
+# decide which of them the notes offer: none is named before it exists.
 set -euo pipefail
 
 version="$1"
@@ -162,20 +164,32 @@ ManifestType: defaultLocale
 ManifestVersion: $schema
 EOF
 
+brew_line=""
+if [ "${WITH_HOMEBREW:-false}" = true ]; then
+  brew_line="or \`brew install sahildhillon0/tap/nixxa\`."
+fi
+windows_line=""
+if [ "${WITH_SCOOP:-false}" = true ]; then
+  windows_line="or \`scoop bucket add nixxa https://github.com/sahildhillon0/scoop-bucket\` then \`scoop install nixxa\`."
+fi
+if [ "${WITH_WINGET:-false}" = true ]; then
+  windows_line="${windows_line:+$windows_line }or, once Microsoft has merged it, \`winget install Sahildhillon0.Nixxa\`."
+fi
+
 cat > "$out/notes.md" <<EOF
 ## Install
 
-**macOS and Linux**
+**macOS and Linux** (Linux needs glibc 2.35 or later: Ubuntu 22.04, Debian 12, Fedora 36 and newer)
 \`\`\`sh
 curl -fsSL https://github.com/$repo/releases/latest/download/install.sh | sh
 \`\`\`
-or \`brew install sahildhillon0/tap/nixxa\`.
+$brew_line
 
 **Windows** (PowerShell)
 \`\`\`powershell
 irm https://github.com/$repo/releases/latest/download/install.ps1 | iex
 \`\`\`
-or \`scoop bucket add nixxa https://github.com/sahildhillon0/scoop-bucket\` then \`scoop install nixxa\`, or \`winget install Sahildhillon0.Nixxa\`.
+$windows_line
 
 **With Rust**
 \`\`\`sh

@@ -10,7 +10,7 @@ curl -fsSL https://github.com/Sahildhillon0/nixxa-harness/releases/latest/downlo
 irm https://github.com/Sahildhillon0/nixxa-harness/releases/latest/download/install.ps1 | iex       # Windows
 ```
 
-Homebrew, Scoop, winget and `cargo install` work too: see [Installing](../README.md#installing). The rest of this page uses `cargo run -p nixxa-harness --`; with an installed release, that's just `nixxa`.
+`cargo install` works too, and more: see [Installing](../README.md#installing). The rest of this page uses `cargo run -p nixxa-harness --`; with an installed release, that's just `nixxa`.
 
 ## Prerequisites
 

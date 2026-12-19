@@ -9,6 +9,6 @@ case "$host" in
   *) echo "build-static-daemon: needs a Linux (gnu) host, not $host" >&2; exit 1 ;;
 esac
 RUSTFLAGS="-C target-feature=+crt-static" \
-  cargo build --release -p nixxa-sandbox --bin nixxa-sandboxd --target "$host" --target-dir target/static
+  cargo build --release --locked -p nixxa-sandbox --bin nixxa-sandboxd --target "$host" --target-dir target/static
 cp "target/static/$host/release/nixxa-sandboxd" target/static/nixxa-sandboxd-static
 echo "target/static/nixxa-sandboxd-static"
