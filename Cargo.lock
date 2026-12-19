@@ -1505,6 +1505,7 @@ dependencies = [
  "async-trait",
  "crossterm",
  "futures",
+ "getrandom 0.2.17",
  "nixxa-accounts",
  "nixxa-brain",
  "nixxa-contracts",

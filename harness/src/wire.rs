@@ -2,13 +2,10 @@
 //! screen as rows of styled cells and the input as events, each as Nixxa's own serde enums over
 //! newline-delimited JSON.
 //!
-//! Only the two ends of one Nixxa talk here, over a Unix socket in the user's data directory.
+//! Only the two ends of one Nixxa talk here, over a Unix socket in the user's data directory, or
+//! on Windows a named pipe (D-184).
 //! The screen is sent whole (not as diffs): a client that attaches late gets the current screen
 //! in one message, and there is no state to resynchronise.
-
-// The service speaks over a Unix socket; until Stage 16 gives Windows one, what only it uses
-// is dead code there (but still tested).
-#![cfg_attr(not(unix), allow(dead_code))]
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::{Buffer, Cell};
@@ -39,6 +36,10 @@ pub(crate) enum ServerMessage {
         /// The directory the service works in, so a launch elsewhere knows it would join
         /// another project's sessions (D-151).
         directory: String,
+        /// On Windows, the token from the user's private `serve.pipe` file, proving the
+        /// service is the user's own (D-184). Empty, and not sent, on Unix.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        token: String,
     },
     /// The service speaks another version: nothing more will be sent.
     Incompatible { protocol: u32 },

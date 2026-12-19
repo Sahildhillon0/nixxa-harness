@@ -750,7 +750,7 @@ cloud accounts.
   *Windows without a container engine, PR D (D-172 to D-174), unverified by hand:* `WindowsSandbox` runs each
   command in an AppContainer with no capabilities and a Job Object of its own; the workspace is
   granted through one ACL entry; files, undo and the repo map go through `HostSandbox` after
-  Windows' path tricks are refused (`winplan.rs`). No terminal, services, LSP or network
+  Windows' path tricks are refused (`winplan.rs`). The `ctrl+t` terminal is `cmd.exe` in the container on a ConPTY (D-183). No services, LSP or network
   allowlist; protected paths are file actions only.
 
 ---
@@ -1449,7 +1449,7 @@ Every stage ends with something that runs and a checklist that must be true befo
   D-180):* offered on macOS and Windows through Docker Desktop or Podman, network off;
   cross-checked with clippy for both targets, UNVERIFIED on real hardware.
   - PR D, Windows (D-172 to D-174): built, the fallback when no container engine works; unverified by hand. Jobs and checkpoints
-    carried; no proxy (no network capability instead), no ConPTY terminal (#22 open).
+    carried; no proxy (no network capability instead); the ConPTY terminal since D-183 (#22 closed). *PR G (D-182 to D-184), its suites run on a real Windows 11 machine, a hand check still to do:* This directory's commands, jobs, services and language servers in a Job Object each; the `ctrl+t` terminal on a ConPTY in This directory and the AppContainer; background sessions over a named pipe.
 - Agent memory (#17): layered git notes, user and project, as the `knowledge` adapter in section 5.
   Built in PR B (D-166 to D-168).
 - The single-column UI and Auto as the default mode (#18). **Done in PR A.**
