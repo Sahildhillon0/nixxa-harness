@@ -31,11 +31,12 @@ use crate::providers::common::cloud::{self, check_azure_endpoint, check_id, vert
 use crate::providers::common::eventstream;
 use crate::providers::common::history;
 use crate::providers::common::sigv4;
-use crate::providers::common::sse::{SseEvent, SseParser};
+use crate::providers::common::sse::{SseEvent, SseParser, read_body};
 use crate::providers::common::tools;
 use crate::providers::common::transport::{Http, Method, Request, Response, Transport, header};
 use crate::providers::common::trim;
 use crate::providers::common::{percent_encode, scrub};
+use crate::providers::openai_compat::ModelInfo;
 
 /// The model used when neither the config nor the context names one: the current Sonnet.
 pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
@@ -278,6 +279,48 @@ impl AnthropicBrain {
     /// pasted key before saving it).
     pub async fn verify_key(&self, key: &Secret) -> Result<(), BrainError> {
         self.verify_auth(&Auth::Key(key.clone())).await
+    }
+
+    /// The models this account can use, from the Claude API's Models list (a free call, like
+    /// [`AnthropicBrain::verify`]). A cloud route has no such list for Claude: its model is the
+    /// deployment or inference profile the user named.
+    pub async fn list_models(&self, account: &AccountRef) -> Result<Vec<ModelInfo>, BrainError> {
+        if self.config.route != AnthropicRoute::Direct {
+            return Err(BrainError::Other(
+                "a cloud account's Claude models aren't listed; its model is the one named when it was added".into(),
+            ));
+        }
+        let auth = self.auth(account).await?;
+        let request = Request {
+            method: Method::Get,
+            url: format!("{}/v1/models?limit=1000", self.config.base_url),
+            headers: self.headers(&auth, false)?,
+            body: None,
+        };
+        let response =
+            self.transport.send(request).await.map_err(|err| BrainError::Network(scrub(&err, &auth.secret())))?;
+        if response.status != 200 {
+            return Err(error_response(response, &auth.secret()).await);
+        }
+        let body = read_body(response.body, MAX_ERROR_BODY).await;
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|err| BrainError::Other(format!("the model list couldn't be read: {err}")))?;
+        Ok(value["data"]
+            .as_array()
+            .map(|data| {
+                data.iter()
+                    .filter_map(|model| model["id"].as_str())
+                    .map(|id| ModelInfo { id: id.to_string(), supports_tools: None, free: None })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// The same brain (route, transport and credentials) thinking with another model.
+    pub fn with_model(&self, model: impl Into<String>) -> Self {
+        let mut config = self.config.clone();
+        config.model = model.into();
+        Self { credentials: self.credentials.clone(), config, transport: self.transport.clone() }
     }
 
     async fn verify_auth(&self, auth: &Auth) -> Result<(), BrainError> {
