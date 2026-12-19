@@ -700,36 +700,52 @@ fn draw_input(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
 
 /// The message box's rows as drawn: the input wrapped to `width`, the first row prefixed `> `
 /// and every other row `  `, and where the cursor (after the last character) goes as
-/// (row, column). A full last row puts the cursor on the row after it.
+/// (row, column). A full last row puts the cursor on the row after it. Widths are terminal
+/// columns, so a wide character (CJK, most emoji) counts as two.
 fn input_rows(input: &str, width: usize) -> (Vec<String>, (usize, usize)) {
     let width = width.max(3);
     let text_width = width - 2;
     let mut rows: Vec<String> = Vec::new();
     let mut cursor = (0, 2);
+    let mut last_width = 0;
     for line in input.split('\n') {
         let line = safe::line(line);
-        let chars: Vec<char> = line.chars().collect();
+        let chars: Vec<(char, usize)> = line.chars().map(|c| (c, cell_width(c))).collect();
         let mut start = 0;
         loop {
             let prefix = if rows.is_empty() { "> " } else { "  " };
-            let remaining = chars.len() - start;
+            let remaining: usize = chars[start..].iter().map(|(_, w)| w).sum();
             if remaining <= text_width {
-                rows.push(format!("{prefix}{}", chars[start..].iter().collect::<String>()));
+                rows.push(format!("{prefix}{}", chars[start..].iter().map(|(c, _)| c).collect::<String>()));
                 cursor = (rows.len() - 1, 2 + remaining);
+                last_width = 2 + remaining;
                 break;
             }
+            // How many characters fit; at least one, so a character wider than the row moves on.
+            let mut fit = 0;
+            let mut used = 0;
+            while start + fit < chars.len() && used + chars[start + fit].1 <= text_width {
+                used += chars[start + fit].1;
+                fit += 1;
+            }
+            let fit = fit.max(1);
             // Break at the last space, keeping it at the end of the row; a long word is split.
-            let window = &chars[start..start + text_width];
-            let take = window.iter().rposition(|c| *c == ' ').filter(|at| *at > 0).map_or(text_width, |at| at + 1);
-            rows.push(format!("{prefix}{}", chars[start..start + take].iter().collect::<String>()));
+            let window = &chars[start..start + fit];
+            let take = window.iter().rposition(|(c, _)| *c == ' ').filter(|at| *at > 0).map_or(fit, |at| at + 1);
+            rows.push(format!("{prefix}{}", chars[start..start + take].iter().map(|(c, _)| c).collect::<String>()));
             start += take;
         }
     }
-    if rows.last().is_some_and(|row| row.chars().count() >= width) {
+    if last_width >= width {
         rows.push("  ".to_string());
         cursor = (rows.len() - 1, 2);
     }
     (rows, cursor)
+}
+
+/// The terminal columns a character takes, as ratatui draws it.
+fn cell_width(c: char) -> usize {
+    Span::raw(&*c.encode_utf8(&mut [0; 4])).width()
 }
 
 /// The keys, for the empty message box.
@@ -2977,6 +2993,22 @@ pub(crate) mod tests {
         app.input = format!("{}ENDMARK", "x".repeat(80));
         let shown = screen(&mut app, 40, 20);
         assert!(shown.contains("ENDMARK"), "the end of the message is in sight:\n{shown}");
+    }
+
+    #[test]
+    fn wide_characters_wrap_by_the_columns_they_take() {
+        // Each of these takes two columns: ten columns of text hold five.
+        let (rows, cursor) = input_rows(&"你".repeat(12), 12);
+        assert_eq!(
+            rows,
+            vec![format!("> {}", "你".repeat(5)), format!("  {}", "你".repeat(5)), format!("  {}", "你".repeat(2))]
+        );
+        assert_eq!(cursor, (2, 2 + 4));
+        // In the drawn box every one of them is in sight.
+        let mut app = started();
+        app.input = format!("{}END", "你".repeat(40));
+        let shown = screen(&mut app, 40, 20);
+        assert_eq!(shown.matches('你').count(), 40, "every character in sight:\n{shown}");
     }
 
     #[test]
