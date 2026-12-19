@@ -75,7 +75,19 @@ fn copy_entries(src: &Path, dst: &Path) -> io::Result<()> {
         // `file_type` doesn't follow symlinks.
         let kind = entry.file_type()?;
         if kind.is_symlink() {
+            #[cfg(unix)]
             std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            // Windows needs the link's kind, and may refuse to make one (no Developer Mode): the
+            // copy then fails with that error rather than following the link.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileTypeExt;
+                if kind.is_symlink_dir() {
+                    std::os::windows::fs::symlink_dir(fs::read_link(&from)?, &to)?;
+                } else {
+                    std::os::windows::fs::symlink_file(fs::read_link(&from)?, &to)?;
+                }
+            }
         } else if kind.is_dir() {
             fs::create_dir(&to)?;
             copy_entries(&from, &to)?;
@@ -106,6 +118,7 @@ mod tests {
         Scratch(dir)
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_copy_keeps_files_dirs_and_links_and_skips_fifos() {
         let s = scratch("tree");

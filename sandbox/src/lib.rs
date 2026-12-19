@@ -1,15 +1,15 @@
 //! `nixxa-sandbox` — executes actions and returns observations.
 //!
 //! Backends: [`fake::FakeSandbox`] (in memory, for `--fake` and tests), [`host::HostSandbox`]
-//! (the real files of one directory, not isolated, for "This directory") and, on Linux,
-//! [`bwrap::BwrapSandbox`] (`nixxa-sandboxd` out of process under bubblewrap, or in a podman or
-//! docker container planned by [`container`], D-175). All three run
+//! (the real files of one directory, not isolated, for "This directory") and
+//! [`bwrap::BwrapSandbox`] (`nixxa-sandboxd` out of process under bubblewrap on Linux, or in a
+//! podman or docker container planned by [`container`] on Linux, macOS and Windows, D-175,
+//! D-178). The daemon itself is Linux-only. All three run
 //! background jobs under [`JobLimits`], and open the user's terminal (`ctrl+t`) in the same
 //! place as the agent's commands: a PTY job in the daemon, the user's shell on the host (Unix),
 //! a scripted one in the fake. A service (D-147) runs in that same place too, spoken to over
 //! a byte stream: a supervised program in the daemon (Unix host, scripted echo in the fake).
 
-#[cfg(target_os = "linux")]
 pub mod bwrap;
 pub mod checkpoint;
 pub mod container;
@@ -26,9 +26,12 @@ mod lsp;
 pub mod network;
 mod patch;
 mod protect;
-#[cfg(target_os = "linux")]
 mod protocol;
 #[cfg(target_os = "linux")]
+mod proxy;
+/// Off Linux the proxy's Unix socket can't reach a container in the engine's VM: no network.
+#[cfg(not(target_os = "linux"))]
+#[path = "proxy_off.rs"]
 mod proxy;
 mod repomap;
 pub mod seatbelt;

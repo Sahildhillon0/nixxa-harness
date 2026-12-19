@@ -84,8 +84,8 @@ fn resolved(root: &Path, path: &str) -> Option<String> {
 /// it, itself included. A mount is only made over such a path: bubblewrap would follow a link in
 /// the source, and refuses to start at all when the destination is one, so a path that has
 /// become a link since the rules were given (a command racing the walk, a checkout, an undo)
-/// is left to the file-action checks instead of stopping every later start.
-#[cfg(target_os = "linux")]
+/// is left to the file-action checks instead of stopping every later start. The container
+/// backend mounts the same way, on every host OS (D-178).
 pub(crate) fn linkless(root: &Path, rel: &str) -> bool {
     let mut path = root.to_path_buf();
     for part in rel.split('/') {

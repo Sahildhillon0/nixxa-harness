@@ -81,6 +81,14 @@ bubblewrap: the engine is trusted as well as the kernel, and image contents are 
 Run `sandbox/tests/container.rs` with `NIXXA_CONTAINER_DAEMON=<static daemon>` and
 `NIXXA_CONTAINER_IMAGE=<local image>`; without them it says `SKIPPED`.
 
+**On macOS and Windows (D-178 to D-180, UNVERIFIED there):** only the client is built; the
+daemon runs in the engine's Linux VM. `container::translate` turns host paths into what the VM
+mounts (`C:\x` is `C:/x` for Docker Desktop and `/mnt/c/x` for a podman machine; UNC paths,
+`.`/`..` parts and streams are refused), `detect` reads the VM's architecture and the daemon
+must match it, and a stopped engine is refused with how to start it. The network proxy is a
+stub there (`src/proxy_off.rs`): the network stays off. Protected-path mounts are case-sensitive while the host's file system usually isn't, so they're weaker there (D-179). Build the daemon on any host with
+`scripts/build-static-daemon-in-container.sh`.
+
 **Language servers (D-119 to D-121):** `Diagnostics`, `Definition`, `References` and `Hover` are
 answered by an LSP client (`src/lsp/`) on the sandbox's side of the protocol: inside
 `nixxa-sandboxd` for `BwrapSandbox` (VERSION 6) and in the process for `HostSandbox`, so a

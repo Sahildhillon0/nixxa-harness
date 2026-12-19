@@ -1,5 +1,10 @@
 //! The Linux backend: `nixxa-sandboxd`, run out of process inside bubblewrap.
 //!
+//! The same client starts the daemon in a podman or docker container ([`crate::container`]),
+//! which is how it runs on macOS and Windows too (D-178): only the client is built there, it
+//! speaks to the Linux daemon over the engine's stdin and stdout, and the network stays off
+//! because the allowlist proxy is Linux-only (D-180).
+//!
 //! [`BwrapSandbox`] starts the daemon on first use and talks to it over the framed protocol in
 //! [`crate::protocol`]. The daemon runs in fresh user, PID, network, IPC, UTS and cgroup
 //! namespaces with every capability dropped, a clean environment, a read-only `/usr`, a private
@@ -326,9 +331,12 @@ impl BwrapSandbox {
     /// daemon must be a static Linux build (D-176); `container` comes from
     /// [`crate::container::detect`]. Containers left by a Nixxa that is gone are removed first.
     pub fn in_container(config: BwrapConfig, container: crate::container::Container) -> Result<Self, SandboxError> {
-        crate::container::check_static_daemon(&config.daemon).map_err(SandboxError::Unavailable)?;
+        crate::container::check_static_daemon(&config.daemon, container.arch).map_err(SandboxError::Unavailable)?;
         container.check_image().map_err(SandboxError::Unavailable)?;
-        container.reap(&|pid| std::path::Path::new("/proc").join(pid.to_string()).exists());
+        // Only Linux can tell whether a pid still runs (`/proc`); elsewhere every owner counts as
+        // running, so another Nixxa's container is never removed (a crashed one's stays, D-178).
+        container
+            .reap(&|pid| !cfg!(target_os = "linux") || std::path::Path::new("/proc").join(pid.to_string()).exists());
         Self::build(config, Launch::Container(container))
     }
 

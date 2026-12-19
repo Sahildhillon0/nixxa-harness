@@ -29,6 +29,14 @@ D-168): `user-memory` and `project-memory`, git repositories under `<data dir>/n
 `system/` notes in the primer, a `write` tool whose every call is one commit, git isolated from the
 user's config, a lock per layer. The controller's `own_sources` makes those writes free and scrubbed.
 
+**Stage 16 PR F, the container sandbox on macOS and Windows (D-178 to D-180).** The daemon
+client (`bwrap.rs`, `protocol.rs`) and the harness's sandboxed places build on every OS and use
+the container there; `container::translate` maps host paths for the engine's VM (UNC refused),
+the daemon is checked against the engine's architecture (`NIXXA_CONTAINER_DAEMON`,
+`scripts/build-static-daemon-in-container.sh`), and `proxy_off.rs` keeps the network off. Pure
+functions tested on Linux; cross-checked with clippy for `aarch64-apple-darwin` and
+`x86_64-pc-windows-gnu`; UNVERIFIED on real macOS and Windows.
+
 **Stage 16 PR E, the container fallback sandbox (D-175 to D-177).** `sandbox/src/container.rs`
 plans a podman or docker run of a static `nixxa-sandboxd` (engine detection, `run` arguments,
 mount specs, the static-daemon check, a reaper); `BwrapSandbox::in_container` starts it with the
