@@ -72,7 +72,7 @@ cargo run -p nixxa-harness -- doctor
 - your accounts and the keychain;
 - `git`.
 
-It changes nothing, and exits with an error only when something would stop Nixxa working.
+It sets nothing up, and exits with an error only when something would stop Nixxa working. On a machine where Nixxa has already started, it does what a start would: it takes the accounts lock and upgrades the history to this version. Before the first start, it doesn't touch either.
 
 ## Try it offline first
 

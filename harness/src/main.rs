@@ -75,7 +75,10 @@ fn main() -> ExitCode {
         }
     };
     if settings.doctor {
-        return if runtime.block_on(doctor::run(&settings)) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        let ready = runtime.block_on(doctor::run(&settings));
+        // A container engine that never answered leaves its check's thread blocked: don't wait.
+        runtime.shutdown_background();
+        return if ready { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     if let Some(run) = &settings.run {
         return runtime.block_on(ci::run(run, &settings));

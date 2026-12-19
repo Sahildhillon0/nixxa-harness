@@ -1,7 +1,10 @@
 //! `nixxa doctor` (Stage 17, D-186): checks this machine's setup without opening the TUI and
 //! says what to fix. Each check prints one line, `ok`, `warn` or `FAIL`, with what to do when
 //! it isn't ok; the command exits non-zero only when something would stop Nixxa working.
-//! Nothing is changed: no file is created, no keychain entry written, no session started.
+//! It sets nothing up: no keychain entry is written and no session started. Where a check goes
+//! through the code a start uses, it does what a start would and no more: the accounts check
+//! takes the accounts lock (making `accounts.lock`), and the history check upgrades an existing
+//! database to this version. With no data directory yet, neither runs, so nothing is created.
 
 use std::path::{Path, PathBuf};
 
@@ -75,19 +78,35 @@ pub(crate) fn line(check: &Check) -> String {
     line
 }
 
+/// How long the sandbox check may take: a stuck container engine's `info` never answers.
+const SANDBOX_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
+
 async fn checks(settings: &Settings) -> Vec<Check> {
-    let mut checks = vec![config(crate::paths::config_file()), data(crate::paths::db_path())];
-    checks.push(history(crate::paths::db_path()).await);
-    checks.push(sandbox(crate::workplace::sandbox_summary()));
+    let db = crate::paths::db_path();
+    // The data directory exists once Nixxa has started here; until then the checks that would
+    // make it (the accounts lock, the history) are left out, so doctor creates nothing.
+    let started = db.as_deref().and_then(Path::parent).is_some_and(Path::exists);
+    let mut checks = vec![config(crate::paths::config_file()), data(db.clone())];
+    checks.push(history(db).await);
+    let summary = tokio::task::spawn_blocking(crate::workplace::sandbox_summary);
+    checks.push(match tokio::time::timeout(SANDBOX_PATIENCE, summary).await {
+        Ok(Ok(summary)) => sandbox(summary),
+        Ok(Err(err)) => Check::warn("sandbox", format!("the check broke: {err}"), "run nixxa doctor again"),
+        Err(_) => Check::warn(
+            "sandbox",
+            format!("the container engine didn't answer within {} s", SANDBOX_PATIENCE.as_secs()),
+            "restart Docker Desktop or Podman (`docker info` should answer at once), then run nixxa doctor again",
+        ),
+    });
     checks.push(directory());
-    checks.push(accounts(settings).await);
+    checks.push(if started { accounts(settings).await } else { accounts_before_start(settings) });
     checks.push(git(on_path("git")));
     checks.push(service(crate::serve::is_running().await));
     checks
 }
 
-/// `config.toml`: absent is fine; one that can't be read or understood is not, since nothing
-/// from it would be used (and sessions would start in Ask).
+/// `config.toml`: absent is fine. One that can't be read or isn't TOML fails, since nothing
+/// from it is used; one with bad entries is a warning, since the rest of it is used.
 pub(crate) fn config(path: Option<PathBuf>) -> Check {
     let Some(path) = path else {
         return Check::warn(
@@ -96,26 +115,33 @@ pub(crate) fn config(path: Option<PathBuf>) -> Check {
             "set XDG_CONFIG_HOME or HOME (APPDATA on Windows) to have a config.toml",
         );
     };
-    if !path.exists() {
-        return Check::ok("config", format!("none at {} (the defaults are used)", path.display()));
-    }
-    let (config, problems) = crate::config::read(Some(&path));
+    let (config, problems) = match crate::config::inspect(&path) {
+        crate::config::Inspected::Missing => {
+            return Check::ok("config", format!("none at {} (the defaults are used)", path.display()));
+        }
+        crate::config::Inspected::Unusable(why) => {
+            return Check::fail(
+                "config",
+                format!("{}: {why}; nothing from it is used", path.display()),
+                "fix the file, or move it away to use the defaults",
+            );
+        }
+        crate::config::Inspected::Parsed(config, problems) => (config, problems),
+    };
+    let servers = config.mcp.len();
+    let used = format!(
+        "{}: sessions start in {:?}; {servers} MCP server{}",
+        path.display(),
+        config.default_mode,
+        if servers == 1 { "" } else { "s" }
+    );
     if problems.is_empty() {
-        let servers = config.mcp.len();
-        return Check::ok(
-            "config",
-            format!(
-                "{}: sessions start in {:?}; {servers} MCP server{}",
-                path.display(),
-                config.default_mode,
-                if servers == 1 { "" } else { "s" }
-            ),
-        );
+        return Check::ok("config", used);
     }
-    Check::fail(
+    Check::warn(
         "config",
-        format!("{}: {}", path.display(), problems.join("; ")),
-        "fix the file, or move it away to use the defaults",
+        format!("{used}; skipped: {}", problems.join("; ")),
+        "fix those entries; the rest of the file is used",
     )
 }
 
@@ -142,7 +168,8 @@ fn writable(dir: &Path) -> std::io::Result<bool> {
     Ok(existing == dir)
 }
 
-/// The history database opens (it is migrated on the way, as a start would).
+/// The history database opens (it is upgraded on the way, as a start would). One that doesn't
+/// is a warning: Nixxa then runs with history off (D-058).
 async fn history(db: Option<PathBuf>) -> Check {
     let Some(db) = db else { return Check::warn("history", "nowhere to keep it", "see the data line") };
     if !db.exists() {
@@ -150,9 +177,11 @@ async fn history(db: Option<PathBuf>) -> Check {
     }
     match nixxa_db::SqliteStore::open(db.clone()).await {
         Ok(_) => Check::ok("history", db.display().to_string()),
-        Err(err) => {
-            Check::fail("history", format!("{}: {err}", db.display()), "move the file away to start a new history")
-        }
+        Err(err) => Check::warn(
+            "history",
+            format!("{}: {err}; Nixxa will run with history off", db.display()),
+            "move the file away to start a new history",
+        ),
     }
 }
 
@@ -179,15 +208,32 @@ fn directory() -> Check {
     }
 }
 
+/// The providers with a key in the environment, as `; keys from the environment: ...`.
+fn from_env(settings: &Settings) -> String {
+    let env: Vec<&str> = settings.env_keys.iter().map(|(provider, _)| *provider).collect();
+    if env.is_empty() { String::new() } else { format!("; keys from the environment: {}", env.join(", ")) }
+}
+
+/// Before the first start: the keychain isn't touched (that would make the data directory), so
+/// only the environment's keys are known.
+fn accounts_before_start(settings: &Settings) -> Check {
+    if settings.env_keys.is_empty() {
+        return Check::warn(
+            "accounts",
+            "none yet (Nixxa hasn't been started here)",
+            "start nixxa and press ctrl-a, then a, to add one (or set ANTHROPIC_API_KEY or another provider's key)",
+        );
+    }
+    Check::ok("accounts", format!("not checked before the first start{}", from_env(settings)))
+}
+
 /// Whether accounts can be kept, and whether there is one to use.
 async fn accounts(settings: &Settings) -> Check {
     let models = match crate::wiring::Models::new(settings) {
         Ok(models) => models,
-        Err(err) => return Check::fail("accounts", err, "see the log for more"),
+        Err(err) => return Check::fail("accounts", err, "this is a bug in Nixxa: please report it with this line"),
     };
-    let env: Vec<&str> = settings.env_keys.iter().map(|(provider, _)| *provider).collect();
-    let from_env =
-        if env.is_empty() { String::new() } else { format!("; keys from the environment: {}", env.join(", ")) };
+    let from_env = from_env(settings);
     match models.storage().await {
         StorageStatus::Ready => {}
         StorageStatus::NoKeychain(why) => {
@@ -208,7 +254,7 @@ async fn accounts(settings: &Settings) -> Check {
             return Check::fail(
                 "accounts",
                 format!("the account list can't be read: {why}"),
-                "see the log; it is never overwritten",
+                "Nixxa never overwrites it: restore the file from a backup, or move it away to start with no accounts",
             );
         }
     }
@@ -222,7 +268,11 @@ async fn accounts(settings: &Settings) -> Check {
             let names: Vec<String> = list.iter().map(|info| info.account.to_string()).collect();
             Check::ok("accounts", format!("{}{from_env}", names.join(", ")))
         }
-        Err(err) => Check::fail("accounts", err.to_string(), "see the log for more"),
+        Err(err) => Check::fail(
+            "accounts",
+            format!("the accounts can't be listed: {err}"),
+            "check the OS keychain is unlocked and allows Nixxa, then run again",
+        ),
     }
 }
 
@@ -271,8 +321,17 @@ mod tests {
         assert!(good.said.contains("Plan"), "{}", good.said);
         std::fs::write(dir.join("config.toml"), "default_mode = [\n").unwrap();
         let broken = config(Some(dir.join("config.toml")));
-        assert_eq!(broken.status, Status::Fail);
+        assert_eq!(broken.status, Status::Fail, "nothing from a file that isn't TOML is used");
         assert!(broken.fix.is_some());
+        // A bad entry is skipped and the rest used, as the app does: a warning, not a failure.
+        std::fs::write(dir.join("config.toml"), "[mcp.good]\ncommand = \"echo\"\n[mcp.bad]\n").unwrap();
+        let partial = config(Some(dir.join("config.toml")));
+        assert_eq!(partial.status, Status::Warn, "{partial:?}");
+        assert!(partial.said.contains("1 MCP server") && partial.said.contains("`bad`"), "{}", partial.said);
+        std::fs::write(dir.join("config.toml"), "default_mode = \"locked\"\n").unwrap();
+        let locked = config(Some(dir.join("config.toml")));
+        assert_eq!(locked.status, Status::Warn);
+        assert!(locked.said.contains("sessions start in Ask"), "{}", locked.said);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

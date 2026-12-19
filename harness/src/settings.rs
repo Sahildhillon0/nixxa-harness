@@ -29,7 +29,7 @@ Usage: nixxa [--continue] [--fake] [--attach | --serve | --stop]
   --verify <file>
                Check an exported JSONL audit log's hash chain (a removed or edited line shows).
   doctor       Check this machine's setup (config, data, sandbox, accounts, git) and say
-               what to fix. Changes nothing.
+               what to fix. Sets nothing up (see the quick start).
   -h, --help   Show this help.
   -V, --version
 
@@ -117,6 +117,11 @@ pub(crate) fn parse(
     }
     if args.next_if(|arg| arg == "doctor").is_some() {
         settings.doctor = true;
+        match args.next().as_deref() {
+            None => {}
+            Some("-h" | "--help") => return Ok(Parsed::Help),
+            Some(flag) => return Err(format!("unknown doctor argument `{flag}` (it takes none)\n\n{USAGE}")),
+        }
     }
     if args.peek().is_some_and(|arg| arg == "run") {
         let run = crate::ci::parse(args.by_ref().skip(1))?;
@@ -247,6 +252,10 @@ mod tests {
         assert!(run(&["doctor"], &[]).unwrap().doctor);
         assert!(!run(&[], &[]).unwrap().doctor);
         assert!(parse(["--doctor".to_string()], &env(&[])).is_err(), "it is a word, not a flag");
+        for extra in ["--serve", "--export", "x"] {
+            let err = parse(["doctor".to_string(), extra.to_string()], &env(&[])).unwrap_err();
+            assert!(err.contains("unknown doctor argument"), "{err}");
+        }
         assert!(USAGE.contains("nixxa doctor"), "--help lists it");
     }
 
