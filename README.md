@@ -259,7 +259,8 @@ tool's command instead. Running the install script again does the same job.
 
 Once a day Nixxa asks GitHub whether there's a newer release. When there is, the status line
 shows `⬆ <version> available`, and the conversation says how to update. The request carries
-nothing about you or your projects, but GitHub sees your IP address. To turn it off, set
+nothing about you or your projects, but GitHub sees your IP address. (The background service,
+`nixxa --serve`, checks too.) To turn it off, set
 `NIXXA_NO_UPDATE_CHECK=1`, or put `update_check = false` in `config.toml`. `nixxa doctor` also
 says whether you're up to date.
 

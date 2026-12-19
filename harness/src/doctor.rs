@@ -106,24 +106,22 @@ async fn checks(settings: &Settings) -> Vec<Check> {
     checks
 }
 
-/// Whether a newer release is out (D-189), asked now; the daily check's switches say whether
-/// Nixxa looks by itself.
+/// Whether a newer release is out (D-189). When the update check is turned off, GitHub isn't
+/// asked here either: turning it off means no request at all, `nixxa update` aside.
 async fn update() -> Check {
     let config_off = crate::config::read(crate::paths::config_file().as_deref()).0.update_check_off;
-    let daily = if crate::update::enabled(false, config_off, &|name| std::env::var(name).ok()) {
-        "Nixxa checks daily"
-    } else {
-        "the daily check is off"
-    };
+    if !crate::update::enabled(false, config_off, &|name| std::env::var(name).ok()) {
+        return Check::ok("update", "the check is off (run nixxa update to look now)");
+    }
     let current = crate::update::Version::current();
     match crate::update::latest().await {
         Ok(latest) if latest.version > current => Check::warn(
             "update",
-            format!("{} is available (this is {current}; {daily}): {}", latest.version, latest.url),
+            format!("{} is available (this is {current}): {}", latest.version, latest.url),
             "run `nixxa update`",
         ),
-        Ok(_) => Check::ok("update", format!("{current} is the latest release ({daily})")),
-        Err(why) => Check::ok("update", format!("couldn't check for a newer release: {why} ({daily})")),
+        Ok(_) => Check::ok("update", format!("{current} is the latest release")),
+        Err(why) => Check::ok("update", format!("couldn't check for a newer release: {why}")),
     }
 }
 

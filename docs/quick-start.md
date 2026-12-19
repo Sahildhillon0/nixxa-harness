@@ -153,4 +153,4 @@ You don't have to watch for releases. Once a day Nixxa asks GitHub whether a new
 update_check = false
 ```
 
-`nixxa doctor` also has an `update` line saying whether you're on the latest release.
+`nixxa doctor` also has an `update` line saying whether you're on the latest release. When the check is off, doctor doesn't ask GitHub either.

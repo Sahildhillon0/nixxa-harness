@@ -2413,7 +2413,7 @@ pub(crate) mod tests {
         app.update_available(release.clone());
         app.update_available(release);
         let notes: Vec<&str> =
-            app.conversation.iter().map(|e| e.text.as_str()).filter(|t| t.contains("nixxa update")).collect();
+            app.conversation.iter().map(|e| e.text.as_str()).filter(|t| t.contains("is available")).collect();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("9.9.9"));
         assert_eq!(app.update.as_ref().map(|r| r.version), Some(crate::update::Version(9, 9, 9)));

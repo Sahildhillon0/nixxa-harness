@@ -147,10 +147,16 @@ pub(crate) async fn check_daily() -> Option<Release> {
     (latest.version > Version::current()).then_some(latest)
 }
 
-/// What the conversation says about a newer release.
+/// What the conversation says about a newer release, with the command that updates this copy
+/// (a package manager's own, when one installed it).
 pub(crate) fn notice(release: &Release) -> String {
+    let command = std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .ok()
+        .and_then(|exe| Install::of_with(&exe, cargo_home().as_deref()).command())
+        .unwrap_or_else(|| "nixxa update".into());
     format!(
-        "Nixxa {} is available (this is {}): run `nixxa update` in a terminal. What's new: {}",
+        "Nixxa {} is available (this is {}): update with `{command}` in a terminal. What's new: {}",
         release.version,
         Version::current(),
         release.url
@@ -171,6 +177,15 @@ pub(crate) enum Install {
 }
 
 impl Install {
+    /// As [`Install::of`], with `$CARGO_HOME` (when set) also taken as cargo's.
+    pub(crate) fn of_with(exe: &Path, cargo_home: Option<&Path>) -> Self {
+        let home = cargo_home.map(|home| home.canonicalize().unwrap_or_else(|_| home.to_path_buf()));
+        if home.is_some_and(|home| exe.starts_with(home.join("bin"))) {
+            return Self::Cargo;
+        }
+        Self::of(exe)
+    }
+
     pub(crate) fn of(exe: &Path) -> Self {
         let path = exe.to_string_lossy().replace('\\', "/").to_lowercase();
         if path.contains("/cellar/") || path.contains("/homebrew/") || path.contains("/linuxbrew/") {
@@ -226,7 +241,7 @@ pub(crate) fn checksum_for(sums: &str, file: &str) -> Option<String> {
 /// `nixxa update`: installs the latest release over this copy, or says how to.
 pub(crate) async fn run() -> Result<(), String> {
     let exe = std::env::current_exe().and_then(|exe| exe.canonicalize()).map_err(|err| err.to_string())?;
-    let install = Install::of(&exe);
+    let install = Install::of_with(&exe, cargo_home().as_deref());
     let latest = latest().await?;
     let current = Version::current();
     if latest.version <= current {
@@ -239,6 +254,9 @@ pub(crate) async fn run() -> Result<(), String> {
         return Ok(());
     }
     let dir = exe.parent().ok_or("the executable has no folder")?.to_path_buf();
+    // Before downloading anything: a copy in a folder this user can't write (a distro's, or
+    // one put in /usr/local/bin by hand) is updated the way it was installed.
+    writable(&dir)?;
     install_release(latest.version, &dir).await?;
     println!("Updated to nixxa {} in {}.", latest.version, shown(&dir));
     if crate::serve::is_running().await {
@@ -247,17 +265,44 @@ pub(crate) async fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// `$CARGO_HOME`, when it is set: a `cargo install` there is cargo's to update.
+fn cargo_home() -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME").filter(|home| !home.is_empty()).map(PathBuf::from)
+}
+
+/// Whether this user can write `dir`: one file made and removed.
+fn writable(dir: &Path) -> Result<(), String> {
+    let probe = dir.join(format!(".nixxa-update-probe-{}", std::process::id()));
+    match std::fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(err) => Err(format!(
+            "this copy is in {}, which can't be written ({err}): update it the way it was installed, or remove \
+             it and use the install script (it installs into your own folder)",
+            shown(dir)
+        )),
+    }
+}
+
 /// A folder as the user knows it: without Windows' `\\?\` prefix from `canonicalize`.
 fn shown(dir: &Path) -> String {
     let text = dir.display().to_string();
     text.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(text)
 }
 
-/// The files a release's archive holds that live beside `nixxa`.
-const FILES: [&str; 3] = ["nixxa", "nixxa-sandboxd", "nixxa-sandboxd-static"];
+/// The files a release's archive holds that live beside `nixxa`, in the order they are
+/// swapped in: the helpers first, `nixxa` last, so a swap that fails part-way never leaves a
+/// new `nixxa` with old helpers.
+const FILES: [&str; 3] = ["nixxa-sandboxd", "nixxa-sandboxd-static", "nixxa"];
 
 /// Downloads `version`'s archive for this target, checks it, and puts its files in `dir`.
 /// `NIXXA_RELEASES_URL` replaces GitHub's releases URL, as for the install scripts.
+///
+/// The check is against the release's own `SHA256SUMS`, fetched from the same place: it
+/// catches a damaged or swapped download, not a release whose files were all replaced
+/// (D-187: releases aren't signed yet).
 pub(crate) async fn install_release(version: Version, dir: &Path) -> Result<(), String> {
     let target = target()?;
     let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
@@ -288,16 +333,38 @@ pub(crate) async fn install_release(version: Version, dir: &Path) -> Result<(), 
         return Err("the download's checksum doesn't match SHA256SUMS: nothing was changed".into());
     }
 
-    let work = std::env::temp_dir().join(format!("nixxa-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|err| format!("{}: {err}", work.display()))?;
+    // Unpacked in a new folder beside the install, never in the shared temporary folder:
+    // nobody else can make it first or change what is in it before it is swapped in.
+    let work = staging(dir).map_err(|err| format!("couldn't make a folder to unpack in, in {}: {err}", shown(dir)))?;
     let result = unpack_and_swap(&archive, &work, &format!("{name}.{ext}"), &name, dir);
     let _ = std::fs::remove_dir_all(&work);
     result
 }
 
-/// Unpacks the archive (with the system's `tar`, which reads zip files on Windows too) and
-/// swaps each of [`FILES`] it holds into `dir`.
+/// A new folder in `dir` to unpack in: never one that already exists, and on Unix open to this
+/// user alone (0700).
+fn staging(dir: &Path) -> std::io::Result<PathBuf> {
+    for attempt in 0..16u32 {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let path = dir.join(format!(".nixxa-update-{}-{nanos:08x}-{attempt}", std::process::id()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::other("every name tried was taken"))
+}
+
+/// Unpacks the archive (with the system's `tar`, which reads zip files on Windows too), puts
+/// every file of [`FILES`] it holds beside its target as `.new`, and only then swaps them in.
 fn unpack_and_swap(archive: &[u8], work: &Path, file: &str, name: &str, dir: &Path) -> Result<(), String> {
     let path = work.join(file);
     std::fs::write(&path, archive).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -312,24 +379,34 @@ fn unpack_and_swap(archive: &[u8], work: &Path, file: &str, name: &str, dir: &Pa
         return Err(format!("tar couldn't unpack {file}"));
     }
     let unpacked = work.join(name);
-    let mut swapped = 0;
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     for base in FILES {
         let file = if cfg!(windows) && base == "nixxa" { "nixxa.exe".to_string() } else { base.to_string() };
         let from = unpacked.join(&file);
         if !from.is_file() {
             continue;
         }
-        swap(&from, &dir.join(&file)).map_err(|err| {
-            format!("couldn't replace {} ({err}); run the install script again instead", dir.join(&file).display())
-        })?;
-        swapped += 1;
+        let to = dir.join(&file);
+        match stage(&from, &to) {
+            Ok(new) => staged.push((new, to)),
+            Err(err) => {
+                staged.iter().for_each(|(new, _)| drop(std::fs::remove_file(new)));
+                return Err(format!("couldn't write beside {} ({err}): nothing was changed", shown(&to)));
+            }
+        }
     }
-    if swapped == 0 { Err(format!("{file} held none of nixxa's files")) } else { Ok(()) }
+    if staged.is_empty() {
+        return Err(format!("{file} held none of nixxa's files"));
+    }
+    for (new, to) in &staged {
+        replace(new, to)
+            .map_err(|err| format!("couldn't replace {} ({err}); run the install script again to finish", shown(to)))?;
+    }
+    Ok(())
 }
 
-/// Puts `from` at `to`: copied beside it first, then renamed over it. A running executable
-/// can't be replaced on Windows, so the old one is moved aside to `.old` first.
-fn swap(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Copies `from` beside `to` as `.new`, ready to be swapped in.
+fn stage(from: &Path, to: &Path) -> std::io::Result<PathBuf> {
     let new = to.with_extension(new_extension(to));
     std::fs::copy(from, &new)?;
     #[cfg(unix)]
@@ -337,17 +414,30 @@ fn swap(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
     }
+    Ok(new)
+}
+
+/// Renames `new` over `to`. A running executable can't be replaced on Windows, so the old one
+/// is moved aside to `.old` first (and put back if the rename fails).
+fn replace(new: &Path, to: &Path) -> std::io::Result<()> {
     if cfg!(windows) && to.exists() {
         let old = to.with_extension(old_extension(to));
         let _ = std::fs::remove_file(&old);
         std::fs::rename(to, &old)?;
-        if let Err(err) = std::fs::rename(&new, to) {
+        if let Err(err) = std::fs::rename(new, to) {
             let _ = std::fs::rename(&old, to);
             return Err(err);
         }
         return Ok(());
     }
-    std::fs::rename(&new, to)
+    std::fs::rename(new, to)
+}
+
+/// Puts `from` at `to`: staged beside it, then swapped in.
+#[cfg(test)]
+fn swap(from: &Path, to: &Path) -> std::io::Result<()> {
+    let new = stage(from, to)?;
+    replace(&new, to)
 }
 
 fn new_extension(path: &Path) -> String {
@@ -366,15 +456,20 @@ fn with_suffix(path: &Path, suffix: &str) -> String {
     }
 }
 
-/// Removes what a Windows update moved aside (`nixxa.exe.old`), once it no longer runs.
+/// Removes what a Windows update moved aside (`nixxa.exe.old`), once it no longer runs. Only
+/// Windows moves anything aside, so elsewhere nothing is touched (a user's own `nixxa.old`
+/// included).
 pub(crate) fn remove_leftovers() {
-    let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) else {
-        return;
-    };
-    for base in FILES {
-        let file = if cfg!(windows) && base == "nixxa" { "nixxa.exe" } else { base };
-        let to = dir.join(file);
-        let _ = std::fs::remove_file(to.with_extension(old_extension(&to)));
+    #[cfg(windows)]
+    {
+        let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) else {
+            return;
+        };
+        for base in FILES {
+            let file = if base == "nixxa" { "nixxa.exe" } else { base };
+            let to = dir.join(file);
+            let _ = std::fs::remove_file(to.with_extension(old_extension(&to)));
+        }
     }
 }
 
@@ -467,6 +562,48 @@ mod tests {
         assert!(!dir.join("nixxa.exe.new").exists());
         assert_eq!(dir.join("nixxa.exe.old").exists(), cfg!(windows));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Unpacking happens in a new folder inside the install directory, never the shared
+    /// temporary folder, and a folder that already exists is never reused (review on #71).
+    #[test]
+    fn unpacking_uses_a_new_private_folder_beside_the_install() {
+        let dir = std::env::temp_dir().join(format!("nixxa-update-staging-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two) = (staging(&dir).unwrap(), staging(&dir).unwrap());
+        assert_ne!(one, two, "each update gets its own folder");
+        assert_eq!(one.parent(), Some(dir.as_path()), "beside the install, not in the temp folder");
+        assert!(one.file_name().unwrap().to_string_lossy().starts_with(".nixxa-update-"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&one).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cargo_home_elsewhere_is_still_cargos() {
+        let home = std::env::temp_dir().join(format!("nixxa-cargo-home-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        let exe = home.canonicalize().unwrap().join("bin").join("nixxa");
+        assert_eq!(Install::of_with(&exe, Some(&home)), Install::Cargo);
+        assert_eq!(Install::of_with(&exe, None), Install::Standalone);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_written_is_refused_before_downloading() {
+        let missing = std::env::temp_dir().join(format!("nixxa-no-such-folder-{}", std::process::id()));
+        let err = writable(&missing).unwrap_err();
+        assert!(err.contains("update it the way it was installed"), "{err}");
+        assert!(writable(&std::env::temp_dir()).is_ok());
+    }
+
+    #[test]
+    fn nixxa_itself_is_swapped_in_last() {
+        assert_eq!(FILES.last(), Some(&"nixxa"), "a failure part-way leaves the old nixxa with new helpers at worst");
     }
 
     /// What `nixxa update` does to itself on Windows: the executable is replaced while it runs.
