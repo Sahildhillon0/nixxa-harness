@@ -25,6 +25,8 @@ It doesn't stop reads of what every AppContainer may read (most of `C:\Windows`)
 Win32k attacks, or commands changing protected paths; it has no terminal, services, LSP or
 network allowlist, and reports the network as `Unrestricted`. The pure parts (`src/winplan.rs`)
 are tested on every OS; `tests/windows_conformance.rs` runs only on the `windows-latest` CI job.
+Commands see only the system's environment variables (`winplan::command_env`), as Linux's
+`--clearenv`; two sandboxes on one workspace in one process share its profile and grant.
 The Win32 calls live in `src/windows/container.rs`, the workspace's only `unsafe` (D-174).
 
 **Cuts keep whole lines and never split a token (Stage 7, D-074).** Wherever output is cut to

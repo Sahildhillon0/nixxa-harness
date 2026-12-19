@@ -1,11 +1,12 @@
 //! The Windows sandbox (D-172 to D-174): commands run in an AppContainer, each in a Job Object
-//! of its own. **Unverified on real Windows hardware**: it compiles for Windows and its pure
-//! parts (`winplan.rs`) are tested everywhere, but nothing here has been run on Windows by its
-//! authors; the conformance suite runs on the `windows-latest` CI job.
+//! of its own. **Unverified on real Windows hardware**: its pure parts (`winplan.rs`) are tested
+//! everywhere, and the conformance suite and isolation tests (`tests/windows_conformance.rs`)
+//! pass on the `windows-latest` CI runner, but nobody has used it on a Windows machine by hand.
 //!
 //! What each command gets: an AppContainer token with **no capabilities** (so no network,
 //! loopback included, and none of the user's libraries, documents or devices), full access to
-//! the workspace through one inherited ACL entry for the container's SID, its own `TEMP`, and a
+//! the workspace through one inherited ACL entry for the container's SID, its own `TEMP`, only
+//! the system's environment variables (`winplan::command_env`, never the harness's others), and a
 //! Job Object that kills everything in it when the command ends, is stopped, times out, or the
 //! sandbox goes away, with the Linux sandbox's limits (512 processes, 4 GiB per process, CPU
 //! time up to the time limit) and every UI restriction.
@@ -25,9 +26,11 @@
 //! (`..`, drives, UNC, streams, device and 8.3 names) refused first. Language servers, the
 //! terminal and services are not offered: they would run outside the container.
 //!
-//! The workspace's ACL entry is taken off and the profile deleted when the sandbox is dropped;
-//! a run that is killed leaves both behind until the next run on the same folder, which reuses
-//! the profile. Adding the entry walks the whole tree, so a large workspace starts slowly.
+//! The workspace's ACL entry is taken off and the profile deleted when the last sandbox on it in
+//! this process is dropped (two tabs share one); a run that is killed leaves both behind until
+//! the next run on the same folder, which reuses the profile. Two Nixxa processes on one folder
+//! still cut each other off when the first quits. Adding the entry walks the whole tree, so a
+//! large workspace starts slowly.
 
 // The only `unsafe` in the workspace (D-174): Win32 has no safe AppContainer or Job Object API.
 #[allow(unsafe_code)]

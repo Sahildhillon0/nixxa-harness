@@ -192,6 +192,42 @@ pub(crate) fn profile_name(root: &Path) -> String {
     format!("nixxa.sandbox.{hex}")
 }
 
+/// How many live sandboxes in this process use each profile. Two tabs on one workspace share
+/// its profile, so only the first grants the workspace and only the last takes the grant back
+/// and deletes the profile; otherwise closing one tab would cut the other off. (Two Nixxa
+/// processes on one workspace still do that to each other: a count across processes would
+/// need state outside both.)
+#[derive(Debug, Default)]
+pub(crate) struct ProfileUsers(std::collections::BTreeMap<String, usize>);
+
+impl ProfileUsers {
+    /// No users yet.
+    pub(crate) const fn new() -> Self {
+        Self(std::collections::BTreeMap::new())
+    }
+
+    /// Counts one more user of `profile`; true when it is the first.
+    pub(crate) fn join(&mut self, profile: &str) -> bool {
+        let count = self.0.entry(profile.to_string()).or_insert(0);
+        *count += 1;
+        *count == 1
+    }
+
+    /// Counts one user fewer; true when it was the last (or wasn't counted at all).
+    pub(crate) fn leave(&mut self, profile: &str) -> bool {
+        match self.0.get_mut(profile) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            _ => {
+                self.0.remove(profile);
+                true
+            }
+        }
+    }
+}
+
 /// `JOB_OBJECT_LIMIT_PROCESS_TIME`: user-mode CPU time per process.
 pub(crate) const LIMIT_PROCESS_TIME: u32 = 0x0000_0002;
 /// `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`: processes in the job at once.
@@ -419,6 +455,18 @@ mod tests {
         assert_eq!(a, profile_name(Path::new("c:\\users\\ME\\project")));
         assert_ne!(a, profile_name(Path::new("C:\\Users\\me\\Other")));
         assert!(a.len() <= 64 && a.starts_with("nixxa.sandbox."));
+    }
+
+    #[test]
+    fn only_the_last_sandbox_on_a_profile_takes_its_grant_back() {
+        let mut users = ProfileUsers::new();
+        assert!(users.join("a"), "the first grants");
+        assert!(!users.join("a"), "a second tab on the same workspace doesn't grant again");
+        assert!(users.join("b"), "another workspace is counted apart");
+        assert!(!users.leave("a"), "closing one tab leaves the other its workspace");
+        assert!(users.leave("a"), "the last one revokes and deletes");
+        assert!(users.join("a"), "after that the next one grants again");
+        assert!(users.leave("b"));
     }
 
     #[test]

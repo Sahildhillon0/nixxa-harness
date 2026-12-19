@@ -98,9 +98,19 @@ impl Drop for Sid {
     }
 }
 
+/// The live sandboxes on each profile in this process (see [`winplan::ProfileUsers`]). Held while
+/// a profile is set up or taken down, so one can't be revoked while another is granting it.
+static USERS: std::sync::Mutex<winplan::ProfileUsers> = std::sync::Mutex::new(winplan::ProfileUsers::new());
+
+fn users() -> std::sync::MutexGuard<'static, winplan::ProfileUsers> {
+    USERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// One workspace's AppContainer: its profile, its SID, and the ACL entry giving it the
-/// workspace. Dropping it takes the entry off the workspace and deletes the profile.
+/// workspace. Dropping the last one on a workspace takes the entry off the workspace and
+/// deletes the profile.
 pub(crate) struct Container {
+    key: String,
     name: Vec<u16>,
     sid: Sid,
     root: PathBuf,
@@ -111,7 +121,9 @@ pub(crate) struct Container {
 impl Container {
     /// Creates (or reuses) the profile for `root` and gives it full access to `root` and below.
     pub(crate) fn new(root: &Path) -> io::Result<Self> {
-        let name = wide(OsStr::new(&winplan::profile_name(root)));
+        let key = winplan::profile_name(root);
+        let mut users = users();
+        let name = wide(OsStr::new(&key));
         let display = wide(OsStr::new("Nixxa sandbox"));
         let mut sid: PSID = null_mut();
         // SAFETY: valid NUL-terminated strings; no capabilities (count 0), so no network.
@@ -129,8 +141,14 @@ impl Container {
         let sid = Sid(sid);
         let temp = folder(&sid)?.join("Temp");
         std::fs::create_dir_all(&temp)?;
-        let container = Self { name, sid, root: root.to_path_buf(), temp, cmd: cmd_exe()? };
-        container.set_access(root, GRANT_ACCESS)?;
+        let container = Self { key, name, sid, root: root.to_path_buf(), temp, cmd: cmd_exe()? };
+        // Only the first sandbox on this workspace grants it; the others share that grant.
+        let granted = if users.join(&container.key) { container.set_access(root, GRANT_ACCESS) } else { Ok(()) };
+        if let Err(err) = granted {
+            // Unlocked first: dropping `container` leaves the count and takes back the grant.
+            drop(users);
+            return Err(err);
+        }
         Ok(container)
     }
 
@@ -297,6 +315,11 @@ impl Container {
 
 impl Drop for Container {
     fn drop(&mut self) {
+        // Held to the end, so another sandbox on this workspace can't grant it meanwhile.
+        let mut users = users();
+        if !users.leave(&self.key) {
+            return;
+        }
         if let Err(err) = self.set_access(&self.root.clone(), REVOKE_ACCESS) {
             tracing::warn!("the sandbox's access to {} was not taken back: {err}", self.root.display());
         }
