@@ -111,11 +111,39 @@ pub fn profile(spec: &ProfileSpec) -> Result<String, BadPath> {
     if !protected.is_empty() {
         // After the workspace rule: the last match wins.
         let _ = writeln!(p, "(deny file-write* {})", protected.join(" "));
+        // Seatbelt checks the paths a call names, not what lies under them, so renaming a
+        // directory that holds a protected path would move it out from under its rule (write it
+        // at the new name, rename it back). The directories between the workspace and each
+        // protected path can't be renamed, removed or changed; files in them still can.
+        let ancestors = protected_ancestors(spec)?;
+        if !ancestors.is_empty() {
+            let _ = writeln!(p, "(deny file-write* {})", ancestors.join(" "));
+        }
     }
     if let Some(port) = spec.proxy_port {
         let _ = writeln!(p, "(allow network-outbound (remote tcp \"localhost:{port}\"))");
     }
     Ok(p)
+}
+
+/// `(literal …)` for each directory strictly between the workspace and a protected path in it.
+fn protected_ancestors(spec: &ProfileSpec) -> Result<Vec<String>, BadPath> {
+    let root = spec.workspace.to_str().unwrap_or_default().trim_end_matches('/');
+    let mut dirs: Vec<String> = Vec::new();
+    for path in &spec.protected {
+        let Some(text) = path.to_str() else { continue };
+        let Some(rest) = text.strip_prefix(root).filter(|r| r.starts_with('/')) else { continue };
+        let mut dir = root.to_owned();
+        let parts: Vec<&str> = rest[1..].split('/').collect();
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            dir.push('/');
+            dir.push_str(part);
+            if !dirs.contains(&dir) {
+                dirs.push(dir.clone());
+            }
+        }
+    }
+    dirs.iter().map(|d| literal(Path::new(d)).map(|l| format!("(literal {l})"))).collect()
 }
 
 /// The arguments for `sandbox-exec` (the program itself not included): the profile, then the
@@ -175,6 +203,28 @@ mod tests {
         let allow = lines.iter().position(|l| l.contains("(subpath \"/Users/me/project\")")).unwrap();
         let deny = lines.iter().position(|l| *l == "(deny file-write* (subpath \"/Users/me/project/.env\"))");
         assert!(deny.is_some_and(|deny| deny > allow), "{p}");
+    }
+
+    #[test]
+    fn a_protected_path_cannot_be_moved_out_from_under_its_rule() {
+        let deep = ProfileSpec {
+            protected: vec!["/Users/me/project/config/keys/prod.pem".into(), "/Users/me/project/config/.env".into()],
+            ..spec()
+        };
+        let p = profile(&deep).unwrap();
+        let rule = "(deny file-write* (literal \"/Users/me/project/config\") \
+                    (literal \"/Users/me/project/config/keys\"))";
+        let at = p.lines().position(|l| l == rule);
+        let allow = p.lines().position(|l| l.contains("(subpath \"/Users/me/project\")")).unwrap();
+        assert!(at.is_some_and(|at| at > allow), "{p}");
+        // Not the workspace itself, nothing outside it, and nothing for a top-level file.
+        assert!(!p.contains("(literal \"/Users/me/project\")"), "{p}");
+        assert!(!p.contains("(literal \"/Users/me\")"), "{p}");
+        let top = profile(&spec()).unwrap();
+        assert_eq!(top.lines().filter(|l| l.starts_with("(deny file-write*")).count(), 1, "{top}");
+        // A protected path in a sibling that only shares the workspace's name as a prefix.
+        let sibling = ProfileSpec { protected: vec!["/Users/me/project2/a/b".into()], ..spec() };
+        assert!(!profile(&sibling).unwrap().contains("(literal \"/Users/me/project2/a\")"));
     }
 
     #[test]
