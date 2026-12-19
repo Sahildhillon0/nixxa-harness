@@ -6,45 +6,37 @@ type Tab = { id: string; label: string; note: string; lines: string[] };
 
 const repo = "https://github.com/Sahildhillon0/nixxa-harness";
 
+const releases = `${repo}/releases/latest/download`;
+
 const tabs: Tab[] = [
   {
     id: "linux",
     label: "Linux",
-    note: "The sandbox needs bubblewrap (bwrap).",
+    note: "The sandbox needs bubblewrap (bwrap). Installs into ~/.local/bin.",
     lines: [
-      "sudo pacman -S bubblewrap   # Arch",
-      "sudo apt install bubblewrap # Debian, Ubuntu",
-      "git clone https://github.com/Sahildhillon0/nixxa-harness",
-      "cd nixxa-harness",
-      "cargo build --workspace",
-      "cargo run -p nixxa-harness",
+      `curl -fsSL ${releases}/install.sh | sh`,
+      "sudo apt install bubblewrap   # or pacman -S / dnf install",
+      "nixxa doctor",
     ],
   },
   {
     id: "macos",
     label: "macOS",
-    note: "No sandbox yet: only the This directory workplace is offered.",
+    note: "The sandbox runs in Docker Desktop or Podman. Or: brew install sahildhillon0/tap/nixxa",
     lines: [
-      "git clone https://github.com/Sahildhillon0/nixxa-harness",
-      "cd nixxa-harness",
-      "cargo build --workspace",
-      "cargo run -p nixxa-harness",
+      `curl -fsSL ${releases}/install.sh | sh`,
+      "docker pull debian:bookworm-slim",
+      "nixxa doctor",
     ],
   },
   {
     id: "windows",
     label: "Windows",
-    note: "No sandbox yet: only the This directory workplace is offered.",
-    lines: [
-      "git clone https://github.com/Sahildhillon0/nixxa-harness",
-      "cd nixxa-harness",
-      "cargo build --workspace",
-      "cargo run -p nixxa-harness",
-    ],
+    note: "PowerShell. The sandbox is an AppContainer (or Docker/Podman). Or: scoop / winget install",
+    lines: [`irm ${releases}/install.ps1 | iex`, "nixxa doctor"],
   },
 ];
-
-const fakeDemo = "cargo run -p nixxa-harness -- --fake";
+const fakeDemo = "nixxa --fake";
 
 export default function Install() {
   const [tab, setTab] = useState(tabs[0].id);
@@ -107,17 +99,17 @@ export default function Install() {
           <span className="chapter-index">11</span>
           <span className="chapter-label">Install</span>
           <p className="chapter-note">
-            From source today, with Rust 1.85+ and a terminal. No installer, no package.
+            One line on Linux, macOS and Windows; Homebrew, Scoop, winget and cargo install too.
           </p>
         </aside>
 
         <div className="chapter-main">
           <header className="chapter-head">
-            <h2 className="chapter-title">Rust 1.85+ and a terminal.</h2>
+            <h2 className="chapter-title">One line, then a terminal.</h2>
             <p className="chapter-lede">
-              Built from source for now. On Linux the sandbox needs <code>bwrap</code>; on macOS and Windows
-              only the <b>This directory</b> workplace is offered, with no isolation yet. Start with{" "}
-              <code>--fake</code> to learn the screens without a key.
+              The install script picks the build for your OS and CPU and checks its checksum.{" "}
+              <code>nixxa doctor</code> then says whether the sandbox, your accounts and the rest are ready.
+              Start with <code>--fake</code> to learn the screens without a key.
             </p>
           </header>
 
@@ -127,7 +119,7 @@ export default function Install() {
                 <span className="t-dot" />
                 <span className="t-dot" />
                 <span className="t-dot" />
-                <span className="t-title">~/nixxa-harness</span>
+                <span className="t-title">~</span>
               </div>
               <div
                 className="install-tabs"
@@ -207,8 +199,11 @@ export default function Install() {
             <a className="btn btn-ghost" href={repo}>
               Repository ↗
             </a>
-            <a className="btn btn-ghost" href={`${repo}/blob/main/docs/quick-start.md`}>
-              Quick start ↗
+            <a className="btn btn-ghost" href="/docs/quick-start">
+              Quick start
+            </a>
+            <a className="btn btn-ghost" href="/docs">
+              Docs
             </a>
             <a className="btn btn-ghost" href={`${repo}/blob/main/ARCHITECTURE.md`}>
               Architecture ↗
