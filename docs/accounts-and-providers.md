@@ -34,7 +34,7 @@ Choose a Claude subscription or a Console account, approve in the browser, and p
 
 ### OpenCode Go
 
-Choose **OpenCode Go API key** and paste the key from your Go subscription ([opencode.ai/console/go](https://opencode.ai/console/go)). Nixxa lists Go's models (decision and embedding models are left out, since they can't act) and talks to the one you pick through Go's OpenAI-compatible API, `https://opencode.ai/inference/go/openai/v1`. Requests count against your plan's limits; Nixxa doesn't estimate a cost. A pay-as-you-go OpenCode key is served from another address and won't work here, so `OPENCODE_API_KEY` isn't read from the environment.
+Choose **OpenCode Go API key** and paste the key from your Go subscription ([opencode.ai/console/go](https://opencode.ai/console/go)). Nixxa lists Go's models (decision and embedding models are left out, since they can't act, and so are free-tier models, which OpenCode serves only to its own app, and models that train on your requests) and talks to the one you pick through Go's OpenAI-compatible API, `https://opencode.ai/inference/go/openai/v1`. Requests count against your plan's limits; Nixxa doesn't estimate a cost. A pay-as-you-go OpenCode key is served from another address and won't work here, so `OPENCODE_API_KEY` isn't read from the environment.
 
 ### Cloud routes
 
