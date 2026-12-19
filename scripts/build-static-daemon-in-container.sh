@@ -17,8 +17,15 @@ if [ -z "$engine" ]; then
   exit 1
 fi
 image="docker.io/library/rust:1-bookworm"
+src="$PWD"
+# Git Bash (MSYS) rewrites arguments that look like POSIX paths before docker.exe sees them:
+# `/c/x:/src` would become `C:\x;C:\Program Files\Git\src`. Turn that off and give the engine
+# the Windows form of the folder (`C:/x`) instead.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'; src="$(cygpath -m "$PWD")" ;;
+esac
 # The build's own target dir, so host build output (another OS's) is never mixed in.
-"$engine" run --rm -v "$PWD:/src" -w /src -e CARGO_TARGET_DIR=/src/target/static-container \
+"$engine" run --rm -v "$src:/src" -w /src -e CARGO_TARGET_DIR=/src/target/static-container \
   "$image" sh -c 'host="$(rustc -vV | sed -n "s/^host: //p")" &&
     RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p nixxa-sandbox --bin nixxa-sandboxd --target "$host" &&
     mkdir -p target/static &&
