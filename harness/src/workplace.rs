@@ -532,7 +532,18 @@ const CONTAINER_DAEMON_MISSING: &str = "the static Linux daemon nixxa-sandboxd-s
 /// Looks for the daemon binary `name` next to the harness executable, then on `PATH` (D-050).
 fn find_daemon(exe_dir: Option<&Path>, path: Option<OsString>, name: &str) -> Option<PathBuf> {
     let beside = exe_dir.map(|dir| dir.join(name)).filter(|p| p.is_file());
-    beside.or_else(|| std::env::split_paths(&path.unwrap_or_default()).map(|dir| dir.join(name)).find(|p| p.is_file()))
+    beside
+        .or_else(|| real_exe_dir().map(|dir| dir.join(name)).filter(|p| p.is_file()))
+        .or_else(|| std::env::split_paths(&path.unwrap_or_default()).map(|dir| dir.join(name)).find(|p| p.is_file()))
+}
+
+/// The folder of the executable itself when `nixxa` was started through a link: winget's
+/// portable install runs it through a link in its own folder, and a package's files are beside
+/// the real executable, not the link (D-187).
+fn real_exe_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let real = exe.canonicalize().ok()?;
+    (real != exe).then(|| real.parent().map(Path::to_path_buf)).flatten()
 }
 
 /// Why the sandboxed places can't be used on this machine, if they can't.
@@ -551,6 +562,24 @@ fn sandbox_unavailable() -> Option<String> {
         }
         Err(why) => Some(why),
     }
+}
+
+/// The sandbox this machine would use, in words, or why there is none (for `nixxa doctor`).
+pub(crate) fn sandbox_summary() -> Result<String, String> {
+    match backend()? {
+        #[cfg(target_os = "linux")]
+        Backend::Bwrap(daemon) => Ok(format!("bubblewrap, with the daemon at {}", daemon.display())),
+        Backend::Container(container, daemon) => {
+            Ok(format!("{}, with the static daemon at {}", container_note(&container), daemon.display()))
+        }
+        #[cfg(windows)]
+        Backend::AppContainer => Ok(APPCONTAINER_NOTE.to_string()),
+    }
+}
+
+/// Why the launch directory `root` can't be worked in, if it can't (for `nixxa doctor`).
+pub(crate) fn directory_problem(root: &Path) -> Option<String> {
+    guard(root, &Protected::from_env())
 }
 
 /// The place picker's line about a container sandbox (D-177, D-178).

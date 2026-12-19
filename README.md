@@ -220,8 +220,42 @@ criteria (see [ARCHITECTURE.md § Stages](ARCHITECTURE.md#stages)).
 | 14 | Policy, replay & audit | LOCKED mode, per-source rules, budgets, **session replay**, **audit export** | **done** |
 | 15 | Editor & CI | **Agent Client Protocol** for editors, **GitHub Action / CI mode** | **done** |
 | 16 | Every OS, agent memory and a new UI | Sandbox backends for macOS and Windows; the agent's own notes as layered git repositories (user and project, done in PR B); a single-column UI like Claude Code's, with Auto as the default mode | in progress (PR A: the UI and Auto, done; PR B: agent memory, done) |
-| 17 | Hardening & release | Config UX, packaging, `v0.1.0` | planned |
+| 17 | Hardening & release | Config UX, packaging, `v0.1.0` | in progress |
 | 18 | Team *(later)* | Shared policy and budgets, org-wide audit logs, session sharing | later |
+
+## Installing
+
+**macOS and Linux** (Linux needs glibc 2.35 or later: Ubuntu 22.04, Debian 12, Fedora 36 and
+newer; on Alpine or an older distribution, build from source)
+
+```sh
+curl -fsSL https://github.com/Sahildhillon0/nixxa-harness/releases/latest/download/install.sh | sh
+```
+
+**Windows** (PowerShell)
+
+```powershell
+irm https://github.com/Sahildhillon0/nixxa-harness/releases/latest/download/install.ps1 | iex
+```
+
+**With Rust:** `cargo install --locked --git https://github.com/Sahildhillon0/nixxa-harness nixxa-harness`. This builds `nixxa` only. Add `nixxa-sandbox` the same way for the Linux sandbox daemon.
+
+Homebrew, Scoop and winget packages are built by the release workflow and will be listed here
+once they're published (see [RELEASING.md](RELEASING.md)).
+
+The scripts check the download against the release's `SHA256SUMS`. They install into
+`~/.local/bin`, or `%LOCALAPPDATA%\Programs\nixxa` on Windows (added to your `PATH`).
+
+Then run `nixxa doctor` to check the setup, and `nixxa` in a project folder.
+
+**What each OS still needs for the sandbox:**
+- **Linux:** `bubblewrap`.
+- **macOS:** Docker Desktop or Podman, with `debian:bookworm-slim` pulled.
+- **Windows:** nothing; it uses the AppContainer, or Docker/Podman if they're there.
+
+The binaries aren't signed yet. A macOS archive downloaded in a browser needs
+`xattr -d com.apple.quarantine nixxa` before its first start. On Windows, SmartScreen may warn
+the first time; choose More info, then Run anyway.
 
 ## Building
 
@@ -230,6 +264,7 @@ cargo build --workspace                 # also builds the sandbox daemon, nixxa-
 cargo run -p nixxa-harness              # the TUI with Claude (asks for an API key the first time)
 cargo run -p nixxa-harness -- --continue  # resume the latest session for this directory
 cargo run -p nixxa-harness -- --fake    # the scripted Stage 2 agent: no key, no network, no history
+cargo run -p nixxa-harness -- doctor    # check this machine's setup and say what to fix
 cargo test --workspace --all-features   # includes the conformance suites
 ./scripts/check-deps.sh                 # the dependency rule (needs jq)
 ```
