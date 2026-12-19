@@ -56,7 +56,9 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 zeroize = "1"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# `deny`, not `forbid`, only so the Windows sandbox's Win32 calls can be allowed in the one
+# module that makes them (`sandbox/src/windows/container.rs`, D-174); everywhere else it's an error.
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"

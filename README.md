@@ -245,6 +245,8 @@ as unavailable, with the reason. Without `bwrap`, a podman or docker container c
 `target/static/nixxa-sandboxd-static` beside `nixxa`, and have `debian:bookworm-slim` pulled.
 On macOS and Windows the sandboxed choices use Docker Desktop or Podman the same way, with no
 network (UNVERIFIED on real machines so far): see [Quick start](docs/quick-start.md#macos-and-windows-docker-desktop-or-podman).
+Without an engine, Windows falls back to running commands in an AppContainer (no network, no
+terminal), weaker than the container and shown as `appcontainer (UNVERIFIED on Windows)`.
 
 **Keys worth knowing:** `shift-tab` switches between Ask (every action asks first) and Auto (no
 prompts); `ctrl-a` accounts; `ctrl-c` interrupts (twice: quit).

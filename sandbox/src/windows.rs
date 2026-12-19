@@ -1,0 +1,329 @@
+//! The Windows sandbox (D-172 to D-174): commands run in an AppContainer, each in a Job Object
+//! of its own. **Unverified on real Windows hardware**: its pure parts (`winplan.rs`) are tested
+//! everywhere, and the conformance suite and isolation tests (`tests/windows_conformance.rs`)
+//! pass on the `windows-latest` CI runner, but nobody has used it on a Windows machine by hand.
+//!
+//! What each command gets: an AppContainer token with **no capabilities** (so no network,
+//! loopback included, and none of the user's libraries, documents or devices), full access to
+//! the workspace through one inherited ACL entry for the container's SID, its own `TEMP`, only
+//! the system's and the user-folder environment variables (`winplan::command_env`, never the
+//! harness's others), and a
+//! Job Object that kills everything in it when the command ends, is stopped, times out, or the
+//! sandbox goes away, with the Linux sandbox's limits (512 processes, 4 GiB per process, CPU
+//! time up to the time limit) and every UI restriction.
+//!
+//! What it does **not** stop, unlike the Linux sandbox:
+//! * reading what AppContainers may read by default: most of `C:\Windows` and `C:\Program
+//!   Files`, and anything else whose ACL grants `ALL APPLICATION PACKAGES`;
+//! * kernel or Win32k attacks on the OS itself (there is no seccomp; Win32k isn't locked down);
+//! * changes to protected paths by commands: only file actions are refused (D-080's
+//!   `FileActions`); there is no read-only mount, and a deny entry wouldn't stop a delete through
+//!   the parent folder, so none is set;
+//! * a network allowlist: there is no proxy here, so the network is simply not granted, and the
+//!   capabilities report it as `Unrestricted` because nothing here has proved it is off.
+//!
+//! File actions, undo and the repo map are done by the harness on the host, inside the
+//! workspace, by the same code as This directory (`HostSandbox`), with Windows' path tricks
+//! (`..`, drives, UNC, streams, device and 8.3 names) refused first. Language servers, the
+//! terminal and services are not offered: they would run outside the container.
+//!
+//! The workspace's ACL entry is taken off and the profile deleted when the last sandbox on it in
+//! this process is dropped (two tabs share one); a run that is killed leaves both behind until
+//! the next run on the same folder, which reuses the profile. Two Nixxa processes on one folder
+//! still cut each other off when the first quits. Adding the entry walks the whole tree, so a
+//! large workspace starts slowly.
+
+// The only `unsafe` in the workspace (D-174): Win32 has no safe AppContainer or Job Object API.
+#[allow(unsafe_code)]
+mod container;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures::stream::BoxStream;
+use tokio::sync::broadcast;
+
+use nixxa_contracts::{
+    ActionId, CheckpointId, JobId, NetworkAccess, Observation, Outcome, Protection, Sandbox, SandboxAction,
+    SandboxActionKind, SandboxCapabilities, SandboxError, SandboxEvent, WorkspaceDiff,
+};
+
+use crate::JobLimits;
+use crate::checkpoint::CheckpointConfig;
+use crate::host::{DEFAULT_TIMEOUT, DRAIN, HostConfig, HostSandbox, LINGER, MAX_TIMEOUT, capped, failed, keep_last};
+use crate::job::{End, Handles, Job, Table, no_such_job};
+use crate::lsp::LspConfig;
+use crate::winplan;
+use container::Container;
+
+/// What the status line shows: the backend, and that it is unverified.
+pub const BACKEND: &str = "appcontainer (unverified)";
+
+/// The actions it offers: everything but the language servers.
+const ACTIONS: [SandboxActionKind; 9] = [
+    SandboxActionKind::Exec,
+    SandboxActionKind::ReadFile,
+    SandboxActionKind::WriteFile,
+    SandboxActionKind::Patch,
+    SandboxActionKind::ListDir,
+    SandboxActionKind::JobStatus,
+    SandboxActionKind::JobOutput,
+    SandboxActionKind::JobStop,
+    SandboxActionKind::RepoMap,
+];
+
+/// Settings for [`WindowsSandbox`]. The harness fills them in; this module reads no config.
+#[derive(Debug, Clone)]
+pub struct WindowsConfig {
+    /// The workspace. Every path is relative to it.
+    pub root: PathBuf,
+    /// Environment variables commands must not see (matched ignoring case).
+    pub hidden_env: Vec<String>,
+    /// Limits on background jobs.
+    pub jobs: JobLimits,
+    /// Where checkpoints (undo) are kept; `None` for none.
+    pub checkpoints: Option<CheckpointConfig>,
+}
+
+/// Commands in an AppContainer and a Job Object; files through [`HostSandbox`].
+pub struct WindowsSandbox {
+    files: HostSandbox,
+    container: Arc<Container>,
+    hidden_env: Vec<String>,
+    job_limits: JobLimits,
+    jobs: Mutex<Table>,
+    events: broadcast::Sender<SandboxEvent>,
+}
+
+impl std::fmt::Debug for WindowsSandbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowsSandbox").field("files", &self.files).finish_non_exhaustive()
+    }
+}
+
+impl Drop for WindowsSandbox {
+    /// Its jobs end with it; a job whose task never runs again still ends when its Job Object's
+    /// handle is closed.
+    fn drop(&mut self) {
+        if let Ok(jobs) = self.jobs.lock() {
+            jobs.stop_all();
+        }
+    }
+}
+
+impl WindowsSandbox {
+    /// A sandbox on `config.root`, which must be an existing directory. Fails `Unavailable` when
+    /// the AppContainer can't be set up; never falls back to running commands unconfined.
+    pub fn new(config: WindowsConfig) -> Result<Self, SandboxError> {
+        let files = HostSandbox::new(HostConfig {
+            root: config.root.clone(),
+            hidden_env: config.hidden_env.clone(),
+            jobs: config.jobs,
+            shell: None,
+            checkpoints: config.checkpoints,
+            lsp: LspConfig::default(),
+        })?;
+        let root = config.root.canonicalize().map_err(|err| SandboxError::Unavailable(err.to_string()))?;
+        let container = Container::new(&root)
+            .map_err(|err| SandboxError::Unavailable(format!("the Windows sandbox can't start: {err}")))?;
+        Ok(Self {
+            files,
+            container: Arc::new(container),
+            hidden_env: config.hidden_env,
+            job_limits: config.jobs,
+            jobs: Mutex::new(Table::new(config.jobs.max_running as usize, config.jobs.output_cap as usize, "")),
+            events: broadcast::channel(crate::events::CAPACITY).0,
+        })
+    }
+
+    /// The environment every command gets.
+    fn env(&self) -> Vec<(String, String)> {
+        let vars = std::env::vars_os()
+            .filter_map(|(name, value)| match (name.into_string(), value.into_string()) {
+                (Ok(name), Ok(value)) => Some((name, value)),
+                (name, _) => {
+                    tracing::warn!("an environment variable that isn't Unicode is not passed to commands: {name:?}");
+                    None
+                }
+            })
+            .collect();
+        winplan::command_env(vars, &self.hidden_env, &self.container.temp().to_string_lossy())
+    }
+
+    async fn exec(&self, command: &str, cwd: &Path, timeout_ms: Option<u64>) -> Result<Outcome, SandboxError> {
+        let limit = timeout_ms.map_or(DEFAULT_TIMEOUT, Duration::from_millis).min(MAX_TIMEOUT);
+        let mut child = match self.container.spawn(command, cwd, &self.env(), limit) {
+            Ok(child) => child,
+            Err(err) => return Ok(failed(format!("couldn't start the command: {err}"))),
+        };
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(SandboxError::Other("the command's output wasn't captured".into()));
+        };
+        // A timeout or an interrupt drops `child`, closing its job and killing everything in it.
+        let run = async { tokio::join!(capped(stdout), capped(stderr), child.wait()) };
+        let (stdout, stderr, status) = tokio::time::timeout(limit, run).await.map_err(|_| SandboxError::Timeout)?;
+        let exit_code = status.map_err(|err| SandboxError::Other(format!("waiting for the command: {err}")))?;
+        Ok(Outcome::Exec { exit_code, stdout, stderr })
+    }
+
+    fn start_job(&self, command: &str, cwd: &Path, timeout_ms: Option<u64>) -> Outcome {
+        let (job, handles) =
+            match self.jobs.lock().map_err(|_| "jobs unavailable".to_string()).and_then(|mut t| t.add()) {
+                Ok(added) => added,
+                Err(message) => return Outcome::Failed { message },
+            };
+        let limits = &self.job_limits;
+        let limit = timeout_ms.map_or(limits.default_timeout, Duration::from_millis).min(limits.max_timeout);
+        let id = job.id.clone();
+        let events = self.events.clone();
+        let spawned = self.container.spawn(command, cwd, &self.env(), limit);
+        tokio::spawn(async move {
+            let event = run_job(job, handles, spawned, limit).await;
+            let _ = events.send(event);
+        });
+        Outcome::Started { job: id }
+    }
+
+    fn answer(&self, id: &JobId, tail_bytes: Option<u64>) -> Outcome {
+        match self.jobs.lock() {
+            Ok(jobs) => jobs.answer(id, tail_bytes),
+            Err(_) => failed("jobs unavailable"),
+        }
+    }
+
+    async fn stop_job(&self, id: &JobId) -> Outcome {
+        let Some(job) = self.jobs.lock().ok().and_then(|jobs| jobs.find(id)) else { return no_such_job(id) };
+        job.stop();
+        job.wait().await;
+        Outcome::Text { content: job.status() }
+    }
+}
+
+/// Runs a background job to its end, as the host backend does, but the whole job is killed
+/// through its Job Object.
+async fn run_job(
+    job: Arc<Job>,
+    handles: Handles,
+    spawned: std::io::Result<container::Confined>,
+    limit: Duration,
+) -> SandboxEvent {
+    let started = Instant::now();
+    let Handles { mut stop, done } = handles;
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(err) => {
+            return job.finish(done, End::Failed(format!("couldn't start the command: {err}")), started.elapsed());
+        }
+    };
+    let out = tokio::spawn(keep_last(child.stdout.take(), Arc::clone(&job.stdout)));
+    let err = tokio::spawn(keep_last(child.stderr.take(), Arc::clone(&job.stderr)));
+    let aborts = [out.abort_handle(), err.abort_handle()];
+    let collect = async {
+        let _ = (out.await, err.await);
+    };
+    tokio::pin!(collect);
+    let end = tokio::select! {
+        status = child.wait() => End::Exited(status.ok().flatten()),
+        _ = tokio::time::sleep(limit) => End::TimedOut,
+        _ = &mut stop => End::Stopped,
+    };
+    let mut drained = false;
+    if matches!(end, End::Exited(_)) {
+        drained = tokio::time::timeout(LINGER, &mut collect).await.is_ok();
+    }
+    child.kill();
+    if !drained && tokio::time::timeout(DRAIN, &mut collect).await.is_err() {
+        aborts.iter().for_each(|task| task.abort());
+    }
+    job.finish(done, end, started.elapsed())
+}
+
+#[async_trait]
+impl Sandbox for WindowsSandbox {
+    fn capabilities(&self) -> SandboxCapabilities {
+        let files = self.files.capabilities();
+        SandboxCapabilities {
+            backend: BACKEND.into(),
+            isolated: true,
+            network: NetworkAccess::Unrestricted,
+            jobs: true,
+            terminal: false,
+            checkpoints: files.checkpoints,
+            lsp: false,
+            services: false,
+            actions: ACTIONS.to_vec(),
+        }
+    }
+
+    async fn execute(&self, id: ActionId, action: SandboxAction) -> Result<Observation, SandboxError> {
+        let kind = action.kind();
+        if !ACTIONS.contains(&kind) {
+            return Err(SandboxError::Unsupported(format!(
+                "{kind:?} isn't available in the Windows sandbox: language servers would run outside the AppContainer"
+            )));
+        }
+        let outcome = match action {
+            SandboxAction::Exec { command, cwd, timeout_ms, background } => {
+                let dir = match winplan::check_path(cwd.as_deref().unwrap_or("")) {
+                    Ok(dir) => self.files.resolve(&dir),
+                    Err(why) => return Ok(Observation::failed(id, why)),
+                };
+                let Some(dir) = dir.filter(|dir| dir.is_dir()) else {
+                    return Ok(Observation::failed(id, "the working directory isn't in the workspace"));
+                };
+                if background {
+                    self.start_job(&command, &dir, timeout_ms)
+                } else {
+                    self.exec(&command, &dir, timeout_ms).await?
+                }
+            }
+            SandboxAction::JobStatus { job } => self.answer(&job, None),
+            SandboxAction::JobOutput { job, tail_bytes } => self.answer(&job, Some(tail_bytes)),
+            SandboxAction::JobStop { job } => self.stop_job(&job).await,
+            SandboxAction::ReadFile { ref path }
+            | SandboxAction::WriteFile { ref path, .. }
+            | SandboxAction::Patch { ref path, .. }
+            | SandboxAction::ListDir { ref path } => match winplan::check_path(path) {
+                Ok(_) => return self.files.execute(id, action).await,
+                Err(why) => failed(why),
+            },
+            other => return self.files.execute(id, other).await,
+        };
+        Ok(Observation::new(id, outcome))
+    }
+
+    async fn health(&self) -> Result<(), SandboxError> {
+        self.files.health().await
+    }
+
+    async fn reset(&self) -> Result<(), SandboxError> {
+        let stopped = self.jobs.lock().map(|jobs| jobs.stop_all()).unwrap_or_default();
+        for job in stopped {
+            job.wait().await;
+        }
+        self.files.reset().await
+    }
+
+    async fn checkpoint(&self) -> Result<CheckpointId, SandboxError> {
+        self.files.checkpoint().await
+    }
+
+    async fn restore(&self, checkpoint: &CheckpointId) -> Result<WorkspaceDiff, SandboxError> {
+        self.files.restore(checkpoint).await
+    }
+
+    async fn diff(&self, from: &CheckpointId, to: Option<&CheckpointId>) -> Result<WorkspaceDiff, SandboxError> {
+        self.files.diff(from, to).await
+    }
+
+    /// File actions to protected paths fail; commands aren't stopped (see the module docs).
+    async fn protect(&self, rules: Vec<String>) -> Result<Protection, SandboxError> {
+        self.files.protect(rules).await
+    }
+
+    fn subscribe(&self) -> BoxStream<'static, SandboxEvent> {
+        crate::events::stream(self.events.subscribe())
+    }
+}
