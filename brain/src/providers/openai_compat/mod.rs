@@ -532,11 +532,12 @@ fn parse_models(value: &Value) -> Vec<ModelInfo> {
             // the request (`go.training`, blocked by default, and it would get the user's code)
             // is never offered to act.
             let go = &model["go"];
-            let supports_tools = if go.is_object() && (go["monthly_usage"].is_null() || go["training"] == Value::Bool(true)) {
-                Some(false)
-            } else {
-                supports_tools
-            };
+            let supports_tools =
+                if go.is_object() && (go["monthly_usage"].is_null() || go["training"] == Value::Bool(true)) {
+                    Some(false)
+                } else {
+                    supports_tools
+                };
             let price = |field: &str| model["pricing"][field].as_str().and_then(|p| p.parse::<f64>().ok());
             let free = if id.ends_with(":free") {
                 Some(true)
