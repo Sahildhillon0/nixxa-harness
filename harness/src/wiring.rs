@@ -1775,7 +1775,8 @@ pub(crate) mod tests {
         assert!(files.iter().any(|f| f.extension().is_some_and(|e| e == "db")), "{files:?}");
         assert!(files.iter().any(|f| f.to_string_lossy().contains("logs")), "the log was written: {files:?}");
         for file in &files {
-            let bytes = std::fs::read(file).unwrap();
+            // SQLite removes `-wal` and `-shm` when its last connection closes, which may be now.
+            let Ok(bytes) = std::fs::read(file) else { continue };
             assert_eq!(leaks(&String::from_utf8_lossy(&bytes)), None, "a key is in {}", file.display());
         }
     }
@@ -3017,7 +3018,8 @@ pub(crate) mod tests {
         assert!(!files.is_empty(), "the log was written under the data dir");
         let mut log = String::new();
         for file in &files {
-            let bytes = std::fs::read(file).unwrap();
+            // SQLite removes `-wal` and `-shm` when its last connection closes, which may be now.
+            let Ok(bytes) = std::fs::read(file) else { continue };
             assert!(!String::from_utf8_lossy(&bytes).contains("DISKCHECK"), "the key is in {}", file.display());
             log.push_str(&String::from_utf8_lossy(&bytes));
         }
