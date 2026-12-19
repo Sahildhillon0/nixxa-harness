@@ -230,6 +230,7 @@ cargo build --workspace                 # also builds the sandbox daemon, nixxa-
 cargo run -p nixxa-harness              # the TUI with Claude (asks for an API key the first time)
 cargo run -p nixxa-harness -- --continue  # resume the latest session for this directory
 cargo run -p nixxa-harness -- --fake    # the scripted Stage 2 agent: no key, no network, no history
+cargo run -p nixxa-harness -- doctor    # check this machine's setup and say what to fix
 cargo test --workspace --all-features   # includes the conformance suites
 ./scripts/check-deps.sh                 # the dependency rule (needs jq)
 ```

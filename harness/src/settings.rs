@@ -7,6 +7,7 @@ use nixxa_contracts::Secret;
 pub(crate) const USAGE: &str = "\
 Usage: nixxa [--continue] [--fake] [--attach | --serve | --stop]
        nixxa acp [--fake]
+       nixxa doctor
        nixxa --export <session> [--verify <file>]
        nixxa run --ci --task <text|file> [--fake] [--events <file>] [--output <dir>]
                  [--provider anthropic|gemini|openai|mistral|groq]
@@ -27,6 +28,8 @@ Usage: nixxa [--continue] [--fake] [--attach | --serve | --stop]
                same, /export for the open session.
   --verify <file>
                Check an exported JSONL audit log's hash chain (a removed or edited line shows).
+  doctor       Check this machine's setup (config, data, sandbox, accounts, git) and say
+               what to fix. Sets nothing up (see the quick start).
   -h, --help   Show this help.
   -V, --version
 
@@ -49,6 +52,8 @@ Environment:
 #[derive(Debug, Default)]
 pub(crate) struct Settings {
     pub(crate) acp: bool,
+    /// `nixxa doctor`: check the setup and say what to fix (Stage 17, D-186).
+    pub(crate) doctor: bool,
     pub(crate) run: Option<Box<crate::ci::Run>>,
     /// Use the scripted brain instead of a real model.
     pub(crate) fake: bool,
@@ -108,6 +113,14 @@ pub(crate) fn parse(
                 "-h" | "--help" => return Ok(Parsed::Help),
                 _ => return Err(format!("unknown acp argument `{flag}`\n\n{USAGE}")),
             }
+        }
+    }
+    if args.next_if(|arg| arg == "doctor").is_some() {
+        settings.doctor = true;
+        match args.next().as_deref() {
+            None => {}
+            Some("-h" | "--help") => return Ok(Parsed::Help),
+            Some(flag) => return Err(format!("unknown doctor argument `{flag}` (it takes none)\n\n{USAGE}")),
         }
     }
     if args.peek().is_some_and(|arg| arg == "run") {
@@ -232,6 +245,18 @@ mod tests {
         assert!(parse(["--export".to_string()], &env(&[])).unwrap_err().contains("needs a session"));
         assert!(parse(["--verify".to_string()], &env(&[])).unwrap_err().contains("needs a file"));
         assert!(USAGE.contains("--export") && USAGE.contains("--verify"), "--help lists both");
+    }
+
+    #[test]
+    fn doctor_is_a_subcommand() {
+        assert!(run(&["doctor"], &[]).unwrap().doctor);
+        assert!(!run(&[], &[]).unwrap().doctor);
+        assert!(parse(["--doctor".to_string()], &env(&[])).is_err(), "it is a word, not a flag");
+        for extra in ["--serve", "--export", "x"] {
+            let err = parse(["doctor".to_string(), extra.to_string()], &env(&[])).unwrap_err();
+            assert!(err.contains("unknown doctor argument"), "{err}");
+        }
+        assert!(USAGE.contains("nixxa doctor"), "--help lists it");
     }
 
     #[test]

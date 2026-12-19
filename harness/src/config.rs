@@ -109,11 +109,31 @@ pub(crate) enum Run {
 /// Reads the file at `path`, if there is one. A file that can't be read or understood is a
 /// problem for the conversation, never a reason to stop, and nothing from it is used.
 pub(crate) fn read(path: Option<&Path>) -> (Config, Vec<String>) {
-    let Some(path) = path else { return (Config::default(), Vec::new()) };
+    match path.map(inspect) {
+        None | Some(Inspected::Missing) => (Config::default(), Vec::new()),
+        Some(Inspected::Unusable(why)) => (unusable(), vec![why]),
+        Some(Inspected::Parsed(config, problems)) => (config, problems),
+    }
+}
+
+/// What reading the file found, telling a file nothing is used from apart from one whose bad
+/// entries are skipped (for `nixxa doctor`, D-186).
+pub(crate) enum Inspected {
+    Missing,
+    /// Unreadable, or not TOML: nothing from it is used.
+    Unusable(String),
+    /// Used, without the entries the problems name.
+    Parsed(Config, Vec<String>),
+}
+
+pub(crate) fn inspect(path: &Path) -> Inspected {
     match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Config::default(), Vec::new()),
-        Err(err) => (unusable(), vec![format!("{} can't be read: {err}", path.display())]),
+        Ok(text) => match understand(&text) {
+            Ok((config, problems)) => Inspected::Parsed(config, problems),
+            Err(why) => Inspected::Unusable(why),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Inspected::Missing,
+        Err(err) => Inspected::Unusable(format!("{} can't be read: {err}", path.display())),
     }
 }
 
@@ -124,11 +144,8 @@ fn unusable() -> Config {
 }
 
 /// Understands the file's text.
-fn parse(text: &str) -> (Config, Vec<String>) {
-    let raw: Raw = match toml::from_str(text) {
-        Ok(raw) => raw,
-        Err(err) => return (unusable(), vec![format!("the config file isn't understood: {err}")]),
-    };
+fn understand(text: &str) -> Result<(Config, Vec<String>), String> {
+    let raw: Raw = toml::from_str(text).map_err(|err| format!("the config file isn't understood: {err}"))?;
     let mut config = Config::default();
     let mut problems = Vec::new();
     for (name, server) in raw.mcp {
@@ -157,7 +174,7 @@ fn parse(text: &str) -> (Config, Vec<String>) {
             Err(why) => problems.push(format!("knowledge source `{name}`: {why}")),
         }
     }
-    (config, problems)
+    Ok((config, problems))
 }
 
 #[derive(Deserialize, Default)]
@@ -248,6 +265,18 @@ impl RawServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text as `read` would give it: a file that isn't understood gives nothing and Ask.
+    fn parse(text: &str) -> (Config, Vec<String>) {
+        understand(text).unwrap_or_else(|why| (unusable(), vec![why]))
+    }
+
+    #[test]
+    fn a_bad_entry_is_skipped_but_a_file_that_isnt_toml_is_unusable() {
+        let ok = understand("[mcp.good]\ncommand = \"echo\"\n[mcp.bad]\n").expect("the file is used");
+        assert_eq!((ok.0.mcp.len(), ok.1.len()), (1, 1), "the good server is kept, the bad one named");
+        assert!(understand("default_mode = [\n").is_err());
+    }
 
     fn server(text: &str) -> (Config, Vec<String>) {
         parse(text)
