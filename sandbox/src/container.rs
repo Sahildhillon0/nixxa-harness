@@ -82,9 +82,13 @@ impl HostOs {
     pub fn engine_env(self) -> &'static [&'static str] {
         match self {
             HostOs::Linux => &["XDG_RUNTIME_DIR", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "CONTAINER_HOST"],
+            // Podman on macOS keeps its machine connection and SSH key under the XDG folders
+            // when they are set; without them it looks in `~/.config` and finds no machine.
             HostOs::Mac => &[
                 "HOME",
                 "TMPDIR",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
                 "DOCKER_HOST",
                 "DOCKER_CONTEXT",
                 "DOCKER_CONFIG",
@@ -696,6 +700,13 @@ mod tests {
         assert_eq!(podman, "type=bind,source=/mnt/c/My Projects/it's=here,target=/workspace");
         for host in [r"C:\a,readonly=false", r#"C:\a"b"#, r"\\srv\a,target=/etc"] {
             assert!(bind(host, "/workspace", false).spec(HostOs::Windows, Engine::Docker).is_err(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn a_mac_podman_finds_its_machine_under_moved_xdg_folders() {
+        for var in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DOCKER_HOST", "CONTAINER_CONNECTION"] {
+            assert!(HostOs::Mac.engine_env().contains(&var), "{var}");
         }
     }
 
