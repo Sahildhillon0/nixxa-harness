@@ -741,7 +741,10 @@ cloud accounts.
 - **Stage 16:** backends for macOS (Seatbelt profile) and Windows (AppContainer or
   WSL2/container — see open questions). Until an OS has a backend, Nixxa runs there with
   sandbox actions **disabled** (chat and knowledge still work) unless a container runtime
-  (Docker/Podman) is available as a fallback backend.
+  (Docker/Podman) is available as a fallback backend. *Done on Linux (PR E, D-175 to D-177):*
+  the same client starts the same daemon (a static build) with `podman|docker run --rm -i`
+  instead of bubblewrap, used only when `bwrap` is missing. Weaker than bubblewrap: the engine
+  is trusted too. Not yet on macOS and Windows, where the client is still Linux-only.
 
 ---
 
@@ -1434,7 +1437,9 @@ Every stage ends with something that runs and a checklist that must be true befo
 
 ### Stage 16 — Every OS, agent memory and a new UI
 - Sandbox backends for macOS and Windows, and a container fallback backend. Each carries the
-  Stage 6 capabilities: proxy, PTY, jobs.
+  Stage 6 capabilities: proxy, PTY, jobs. *PR E, the container fallback (D-175 to D-177):*
+  built and passing the conformance suite on Linux with podman and docker; offered on macOS
+  and Windows once the daemon client is ported there.
 - Agent memory (#17): layered git notes, user and project, as the `knowledge` adapter in section 5.
   Built in PR B (D-166 to D-168).
 - The single-column UI and Auto as the default mode (#18). **Done in PR A.**

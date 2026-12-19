@@ -2,7 +2,8 @@
 //!
 //! Backends: [`fake::FakeSandbox`] (in memory, for `--fake` and tests), [`host::HostSandbox`]
 //! (the real files of one directory, not isolated, for "This directory") and, on Linux,
-//! [`bwrap::BwrapSandbox`] (`nixxa-sandboxd` out of process under bubblewrap). All three run
+//! [`bwrap::BwrapSandbox`] (`nixxa-sandboxd` out of process under bubblewrap, or in a podman or
+//! docker container planned by [`container`], D-175). All three run
 //! background jobs under [`JobLimits`], and open the user's terminal (`ctrl+t`) in the same
 //! place as the agent's commands: a PTY job in the daemon, the user's shell on the host (Unix),
 //! a scripted one in the fake. A service (D-147) runs in that same place too, spoken to over
@@ -11,6 +12,7 @@
 #[cfg(target_os = "linux")]
 pub mod bwrap;
 pub mod checkpoint;
+pub mod container;
 mod cut;
 mod events;
 pub mod fake;
