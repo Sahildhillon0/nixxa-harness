@@ -72,16 +72,42 @@ pub(crate) fn env_block(vars: &[(String, String)]) -> Result<Vec<u16>, String> {
     Ok(block)
 }
 
-/// The environment a command gets: the harness's own, without the hidden variables (matched
-/// ignoring case, as Windows matches names), with `TEMP` and `TMP` pointing at `temp`, the one
-/// folder outside the workspace the container may write.
+/// The only variables of the harness's environment a command sees: where Windows and programs
+/// are, and what the machine is, as the Linux sandbox's `--clearenv` keeps only `PATH` and a
+/// few more. Anything else (other providers' API keys, tokens, the user's folders) stays out.
+const PASSED_ENV: [&str; 22] = [
+    "ALLUSERSPROFILE",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "COMSPEC",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATH",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PUBLIC",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "WINDIR",
+    "DRIVERDATA",
+];
+
+/// The environment a command gets: the harness's variables named in [`PASSED_ENV`] (matched
+/// ignoring case, as Windows matches names), never a hidden one, with `TEMP` and `TMP`
+/// pointing at `temp`, the one folder outside the workspace the container may write.
 pub(crate) fn command_env(vars: Vec<(String, String)>, hidden: &[String], temp: &str) -> Vec<(String, String)> {
-    let dropped = |name: &str| {
-        hidden.iter().any(|h| h.eq_ignore_ascii_case(name))
-            || name.eq_ignore_ascii_case("TEMP")
-            || name.eq_ignore_ascii_case("TMP")
+    let passed = |name: &str| {
+        PASSED_ENV.iter().any(|p| p.eq_ignore_ascii_case(name)) && !hidden.iter().any(|h| h.eq_ignore_ascii_case(name))
     };
-    let mut env: Vec<(String, String)> = vars.into_iter().filter(|(name, _)| !dropped(name)).collect();
+    let mut env: Vec<(String, String)> = vars.into_iter().filter(|(name, _)| passed(name)).collect();
     env.push(("TEMP".into(), temp.into()));
     env.push(("TMP".into(), temp.into()));
     env
@@ -318,6 +344,27 @@ mod tests {
             env.iter().filter(|(n, _)| n.eq_ignore_ascii_case("tmp")).map(|(_, v)| v.as_str()).collect();
         assert_eq!(temps, ["C:\\ac\\Temp"]);
         assert!(env.contains(&("PATH".into(), "C:\\bin".into())));
+    }
+
+    #[test]
+    fn only_the_system_variables_reach_a_command_never_other_secrets_or_the_users_folders() {
+        let vars = [
+            ("OPENAI_API_KEY", "sk-openai"),
+            ("GEMINI_API_KEY", "AIza-gemini"),
+            ("GITHUB_TOKEN", "ghp_token"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+            ("USERPROFILE", "C:\\Users\\me"),
+            ("APPDATA", "C:\\Users\\me\\AppData\\Roaming"),
+            ("SystemRoot", "C:\\Windows"),
+            ("ComSpec", "C:\\Windows\\system32\\cmd.exe"),
+            ("Path", "C:\\Windows\\system32"),
+            ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+            ("ProgramFiles(x86)", "C:\\Program Files (x86)"),
+        ];
+        let vars = vars.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        let env = command_env(vars, &["PATHEXT".into()], "C:\\ac\\Temp");
+        let names: Vec<&str> = env.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["SystemRoot", "ComSpec", "Path", "ProgramFiles(x86)", "TEMP", "TMP"], "{env:?}");
     }
 
     #[test]
