@@ -298,7 +298,7 @@ resizes. `ctrl-q` detaches (outside the `ctrl+t` terminal, where every key is th
 so does quitting (ctrl-c twice, closing the last tab): the service and its sessions keep
 running, and the next attach shows the same screen and conversation. One client at a time; a
 second is refused with a message. `nixxa --stop` ends the service, which writes its sessions
-back as a normal quit does. Unix sockets only until Stage 16.
+back as a normal quit does. On Windows the service listens on a named pipe whose random name and token are in a file only you can read (D-184).
 
 **Slash commands (D-142, `commands.rs`):** `/ask`, `/plan`, `/auto` set the approval mode,
 `/net` opens the network settings, `/terminal` the terminal pane, `/undo` the undo view,

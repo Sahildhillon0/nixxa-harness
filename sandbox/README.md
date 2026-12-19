@@ -32,7 +32,7 @@ time limit, UI restrictions); the workspace is granted to the container through 
 entry, removed on drop. Files, undo and the repo map go through `HostSandbox`, after
 `winplan::check_path` refuses `..`, drives, UNC, streams, trailing dots, device and 8.3 names.
 It doesn't stop reads of what every AppContainer may read (most of `C:\Windows`), kernel or
-Win32k attacks, or commands changing protected paths; it has no terminal, services, LSP or
+Win32k attacks, or commands changing protected paths; it has no services, LSP or
 network allowlist, and reports the network as `Unrestricted`. The pure parts (`src/winplan.rs`)
 are tested on every OS; `tests/windows_conformance.rs` runs only on the `windows-latest` CI job.
 Commands see only the system's environment variables (`winplan::command_env`), as Linux's
@@ -178,7 +178,7 @@ can't open the user's terminal, plant files its shell runs, read its history, or
 shell's `/proc/<pid>/fd` and `environ` (they can still see command lines and send signals; and
 what the user runs from the workspace is code the agent may have written). TIOCSTI stays refused
 by seccomp. Without Landlock there is no terminal. `HostSandbox` runs the user's `$SHELL` on a PTY (`src/host_terminal.rs`, `portable-pty`,
-Unix only; Windows says it needs ConPTY), without the hidden variables, killed in `Drop`.
+Unix), without the hidden variables, killed in `Drop`. On Windows both `HostSandbox` and `WindowsSandbox` run their shell on a ConPTY (`src/windows/pty.rs`, `src/windows/terminal.rs`, D-183): PowerShell (or a Windows `$SHELL`) on the host, `cmd.exe` in the AppContainer.
 `FakeSandbox` has a scripted one.
 
 **Services (D-147):** `Sandbox::start_service(ServiceSpec { program, args, env })` → a `Service`

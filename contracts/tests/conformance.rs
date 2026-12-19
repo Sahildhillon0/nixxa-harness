@@ -278,7 +278,7 @@ enum TermBug {
     DiesWithCommands,
 }
 
-/// The scripted terminal: echoes input; `stty size` answers the size.
+/// The scripted terminal: echoes input; `stty size` (and `mode con`, what the suite asks on Windows) answer the size.
 #[derive(Default)]
 struct MemTerm {
     /// The open terminal's generation, its size and its event channel.
@@ -322,8 +322,13 @@ impl Terminal for MemTerminal {
         for c in String::from_utf8_lossy(input).chars() {
             if c == '\r' {
                 let line = std::mem::take(&mut state.line);
-                if line.trim() == "stty size" {
-                    let answer = format!("\r\n{} {}\r\n", size.rows, size.cols);
+                let answer = match line.trim() {
+                    "stty size" => Some(format!("\r\n{} {}\r\n", size.rows, size.cols)),
+                    // What the suite asks on Windows.
+                    "mode con" => Some(format!("\r\n    Lines:  {}\r\n    Columns:  {}\r\n", size.rows, size.cols)),
+                    _ => None,
+                };
+                if let Some(answer) = answer {
                     let _ = tx.unbounded_send(TerminalEvent::Output(answer.into_bytes()));
                 }
             } else {
@@ -1030,7 +1035,7 @@ fn sandbox_suite_catches_an_undeclared_terminal() {
 }
 
 #[test]
-#[should_panic(expected = "must report the size after a resize")]
+#[should_panic(expected = "the shell must see the size after a resize")]
 fn sandbox_suite_catches_a_terminal_that_ignores_resizes() {
     block_on(conformance::sandbox::run(|| with_terminal_bug(TermBug::NoResize)));
 }
