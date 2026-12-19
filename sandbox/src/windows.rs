@@ -1,7 +1,8 @@
 //! The Windows sandbox (D-172 to D-174): commands run in an AppContainer, each in a Job Object
-//! of its own. **Unverified on real Windows hardware**: its pure parts (`winplan.rs`) are tested
-//! everywhere, and the conformance suite and isolation tests (`tests/windows_conformance.rs`)
-//! pass on the `windows-latest` CI runner, but nobody has used it on a Windows machine by hand.
+//! of its own. Its pure parts (`winplan.rs`) are tested everywhere; the conformance suite and
+//! isolation tests (`tests/windows_conformance.rs`) pass on the `windows-latest` CI runner and
+//! on a Windows 11 machine, where it was also checked by hand (commands, the terminal, jobs,
+//! pastes and background sessions).
 //!
 //! What each command gets: an AppContainer token with **no capabilities** (so no network,
 //! loopback included, and none of the user's libraries, documents or devices), full access to
@@ -71,8 +72,8 @@ use crate::lsp::LspConfig;
 use crate::winplan;
 use container::Container;
 
-/// What the status line shows: the backend, and that it is unverified.
-pub const BACKEND: &str = "appcontainer (unverified)";
+/// What the status line shows.
+pub const BACKEND: &str = "appcontainer";
 
 /// The actions it offers: everything but the language servers.
 const ACTIONS: [SandboxActionKind; 9] = [
