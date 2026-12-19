@@ -1,0 +1,25 @@
+import type { Metadata, Viewport } from "next";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "Nixxa — a sandboxed, terminal-native AI agent harness",
+  description:
+    "Nixxa runs an AI coding agent inside a sandbox and lets you drive and watch it from a terminal UI. Every part is a sealed module behind a contract: brain, controller, sandbox, db, knowledge, accounts, harness.",
+  openGraph: {
+    title: "Nixxa",
+    description: "A sandboxed, terminal-native AI agent harness built from swappable blackbox modules.",
+    type: "website",
+  },
+};
+
+export const viewport: Viewport = {
+  themeColor: "#09090d",
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body>{children}</body>
+    </html>
+  );
+}
