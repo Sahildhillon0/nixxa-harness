@@ -2238,8 +2238,8 @@ pub(crate) mod tests {
     fn a_cloud_form_shows_each_field_the_selected_ones_hint_and_how_it_signs_in() {
         let mut app = App::new(false);
         let mut setup = crate::setup::Setup::new(false);
-        // Bedrock is the tenth choice: past the digits, so it is reached with the arrows.
-        for _ in 0..9 {
+        // Bedrock is the eleventh choice: past the digits, so it is reached with the arrows.
+        for _ in 0..10 {
             setup.key(crate::app::tests::key(KeyCode::Down));
         }
         setup.key(crate::app::tests::key(KeyCode::Enter));

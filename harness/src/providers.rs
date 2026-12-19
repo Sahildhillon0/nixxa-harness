@@ -35,6 +35,9 @@ pub(crate) const MISTRAL: KeyProvider =
 /// Groq (D-101).
 pub(crate) const GROQ: KeyProvider =
     KeyProvider { id: "groq", name: "Groq", console: "console.groq.com/keys", custom_url: false };
+/// OpenCode Go, the subscription to OpenCode's models, with a Go key from its console.
+pub(crate) const OPENCODE_GO: KeyProvider =
+    KeyProvider { id: "opencode-go", name: "OpenCode Go", console: "opencode.ai/console/go", custom_url: false };
 /// Any OpenAI-compatible server the user names, with a key (D-101).
 pub(crate) const CUSTOM: KeyProvider = KeyProvider {
     id: "custom",
@@ -44,7 +47,7 @@ pub(crate) const CUSTOM: KeyProvider = KeyProvider {
 };
 
 /// Every provider with a key and a model picker, in the order the setup screen lists them.
-pub(crate) const KEY_PROVIDERS: [KeyProvider; 5] = [GEMINI, OPENAI, MISTRAL, GROQ, CUSTOM];
+pub(crate) const KEY_PROVIDERS: [KeyProvider; 6] = [GEMINI, OPENAI, MISTRAL, GROQ, CUSTOM, OPENCODE_GO];
 
 /// The provider with this id.
 pub(crate) fn key_provider(id: &str) -> Option<KeyProvider> {
@@ -58,6 +61,7 @@ pub(crate) fn hosting(provider: KeyProvider, model: &str, url: Option<&str>) -> 
         "openai" => Hosting::OpenAi(OpenAiConfig::new(model)),
         "mistral" => Hosting::Compat(Box::new(OpenAiCompatConfig::mistral(model))),
         "groq" => Hosting::Compat(Box::new(OpenAiCompatConfig::groq(model))),
+        "opencode-go" => Hosting::Compat(Box::new(OpenAiCompatConfig::opencode_go(model))),
         "custom" => {
             let url = url.ok_or("no URL is saved for this server")?;
             Hosting::Compat(Box::new(OpenAiCompatConfig::custom(url, model)))
