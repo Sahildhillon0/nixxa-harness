@@ -601,6 +601,15 @@ impl Lock {
                     }
                     std::thread::sleep(LOCK_POLL);
                 }
+                // On Windows a lock file the last writer is still removing can't be opened
+                // ("Access is denied") until its handle closes: it is held a moment longer.
+                Err(err)
+                    if cfg!(windows)
+                        && err.kind() == std::io::ErrorKind::PermissionDenied
+                        && start.elapsed() <= LOCK_WAIT =>
+                {
+                    std::thread::sleep(LOCK_POLL);
+                }
                 Err(err) => {
                     return Err(KnowledgeError::Other(format!("{} can't be locked: {err}", path.display())));
                 }
