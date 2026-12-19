@@ -406,7 +406,7 @@ Not yet: "allow all" / edit in the prompt, the `?` help overlay.
 **Knowledge panel (`ctrl-k`, D-148, `knowledge_view.rs`):** every source of the session with
 its status, a line saying where it lives (the claude-mem folder, the vault, the skills folders,
 an MCP server's program and whether it runs on the host or in the sandbox, the CodeGraph
-folder, Context7's URL), and `space` to turn the chosen one on or off. The toggle reaches the
+folder, Context7's URL, the two agent memory folders), and `space` to turn the chosen one on or off. The toggle reaches the
 one `Sources` set the controller reads, so a source turned off offers no tools from the next
 step, primes nothing, gets no write-back, and shows dimmed in the status bar. It lasts the
 session; `[knowledge.<id>]` in `config.toml` (`enabled`, and `path` for `mem` and `vault`)
