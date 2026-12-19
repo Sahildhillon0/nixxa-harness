@@ -70,6 +70,22 @@ On a Mac or a Windows PC, the sandbox runs in a container too. This hasn't been 
 
 The start screen then shows `Sandbox  container (docker, UNVERIFIED on macOS) isolated: ...`. Keep your project somewhere the engine shares with its VM: your home folder works with all of them. Windows network shares (`\\server\share`) can't be used. Protected paths are weaker here: macOS and Windows ignore letter case, and a command can reach a protected `.git/hooks` as `.GIT/hooks`. The agent has no network here: the domain allowlist only works on Linux for now, so turning the network on is refused.
 
+## Check your setup
+
+```sh
+cargo run -p nixxa-harness -- doctor
+```
+
+`nixxa doctor` checks everything Nixxa needs on this machine and says what to fix:
+- the config file;
+- the data folder and history;
+- which sandbox it will use (or exactly why there is none);
+- whether this folder can be worked in;
+- your accounts and the keychain;
+- `git`.
+
+It sets nothing up, and exits with an error only when something would stop Nixxa working. On a machine where Nixxa has already started, it does what a start would: it takes the accounts lock and upgrades the history to this version. Before the first start, it doesn't touch either.
+
 ## Try it offline first
 
 ```sh

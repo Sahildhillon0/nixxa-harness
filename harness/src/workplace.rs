@@ -564,6 +564,24 @@ fn sandbox_unavailable() -> Option<String> {
     }
 }
 
+/// The sandbox this machine would use, in words, or why there is none (for `nixxa doctor`).
+pub(crate) fn sandbox_summary() -> Result<String, String> {
+    match backend()? {
+        #[cfg(target_os = "linux")]
+        Backend::Bwrap(daemon) => Ok(format!("bubblewrap, with the daemon at {}", daemon.display())),
+        Backend::Container(container, daemon) => {
+            Ok(format!("{}, with the static daemon at {}", container_note(&container), daemon.display()))
+        }
+        #[cfg(windows)]
+        Backend::AppContainer => Ok(APPCONTAINER_NOTE.to_string()),
+    }
+}
+
+/// Why the launch directory `root` can't be worked in, if it can't (for `nixxa doctor`).
+pub(crate) fn directory_problem(root: &Path) -> Option<String> {
+    guard(root, &Protected::from_env())
+}
+
 /// The place picker's line about a container sandbox (D-177, D-178).
 fn container_note(container: &nixxa_sandbox::container::Container) -> String {
     use nixxa_sandbox::container::HostOs;
