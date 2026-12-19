@@ -1840,9 +1840,14 @@ pub(crate) mod tests {
         let sql = "create table users (id int);\n";
         std::fs::write(root.join("migrations/001_init.sql"), sql).unwrap();
         let workspace = scratch.workspace();
-        let place =
-            crate::workplace::sandboxed_with(Place::SandboxHere, &workspace, &daemon, &scratch.0.join("scratch"), None)
-                .expect("the sandbox");
+        let place = crate::workplace::sandboxed_with(
+            Place::SandboxHere,
+            &workspace,
+            &crate::workplace::Backend::Bwrap(daemon.clone()),
+            &scratch.0.join("scratch"),
+            None,
+        )
+        .expect("the sandbox");
         let (sources, protection) = place.apply_policy(&workspace, None).await;
         let protection = protection.expect("rules").expect("kept");
         assert_eq!(protection.how, nixxa_contracts::ProtectionKind::ReadOnlyMounts);

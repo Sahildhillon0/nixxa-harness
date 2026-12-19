@@ -139,7 +139,9 @@ fragments and the sandbox's unified diff. The editor watches the real files on d
   empty sandbox, this directory (`HostSandbox`, not isolated), or this directory in the sandbox,
   as the real files or a copy (`BwrapSandbox`). `workplace::blocked` lists the choices that can't
   be used here and why (not Linux, `bwrap` or `nixxa-sandboxd` missing, the workspace guard);
-  they are never swapped for something less isolated. The daemon is started before the session.
+  they are never swapped for something less isolated. Without `bwrap`, `workplace::backend` uses a
+  podman or docker container with `nixxa-sandboxd-static` (D-175 to D-177), and the place picker
+  says which engine and that it's weaker. The daemon is started before the session.
   `FakeSandbox` is the empty sandbox only with `--fake`. D-047 to D-051.
 - **Approval modes:** `shift-tab` switches Ask ↔ Auto (`ports::AutoApprove`); in Auto,
   `TuiApprovals` approves at once and the action is marked `auto`. D-052.
