@@ -148,7 +148,7 @@ export default function Install() {
                   </button>
                 ))}
               </div>
-              <div className="terminal-body terminal-body-code">
+              <div className="terminal-body terminal-body-code" role="tabpanel" aria-label={`Install on ${active.label}`}>
                 <p className="t-line" style={{ marginBottom: 8 }}>
                   <span className="t-prompt">#</span>
                   <span style={{ color: "var(--muted)", fontSize: 11.5 }}>{active.note}</span>
