@@ -6,7 +6,8 @@
 //! What each command gets: an AppContainer token with **no capabilities** (so no network,
 //! loopback included, and none of the user's libraries, documents or devices), full access to
 //! the workspace through one inherited ACL entry for the container's SID, its own `TEMP`, only
-//! the system's environment variables (`winplan::command_env`, never the harness's others), and a
+//! the system's and the user-folder environment variables (`winplan::command_env`, never the
+//! harness's others), and a
 //! Job Object that kills everything in it when the command ends, is stopped, times out, or the
 //! sandbox goes away, with the Linux sandbox's limits (512 processes, 4 GiB per process, CPU
 //! time up to the time limit) and every UI restriction.

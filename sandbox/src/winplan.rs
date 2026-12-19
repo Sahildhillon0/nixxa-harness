@@ -74,9 +74,18 @@ pub(crate) fn env_block(vars: &[(String, String)]) -> Result<Vec<u16>, String> {
 
 /// The only variables of the harness's environment a command sees: where Windows and programs
 /// are, and what the machine is, as the Linux sandbox's `--clearenv` keeps only `PATH` and a
-/// few more. Anything else (other providers' API keys, tokens, the user's folders) stays out.
-const PASSED_ENV: [&str; 22] = [
+/// few more. The user's folders are named too: `CreateProcessW` fails for an AppContainer
+/// (`ERROR_ENVVAR_NOT_FOUND`) without them, since it points them at the container's own; the
+/// container can't open the real ones. Anything else (other providers' API keys, tokens) stays out.
+const PASSED_ENV: [&str; 29] = [
     "ALLUSERSPROFILE",
+    "APPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
     "COMMONPROGRAMFILES",
     "COMMONPROGRAMFILES(X86)",
     "COMMONPROGRAMW6432",
@@ -383,14 +392,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_system_variables_reach_a_command_never_other_secrets_or_the_users_folders() {
+    fn only_the_system_variables_and_user_folders_reach_a_command_never_other_secrets() {
         let vars = [
             ("OPENAI_API_KEY", "sk-openai"),
             ("GEMINI_API_KEY", "AIza-gemini"),
             ("GITHUB_TOKEN", "ghp_token"),
             ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+            ("COMPUTERNAME", "BUILD-01"),
             ("USERPROFILE", "C:\\Users\\me"),
-            ("APPDATA", "C:\\Users\\me\\AppData\\Roaming"),
             ("SystemRoot", "C:\\Windows"),
             ("ComSpec", "C:\\Windows\\system32\\cmd.exe"),
             ("Path", "C:\\Windows\\system32"),
@@ -400,7 +409,11 @@ mod tests {
         let vars = vars.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
         let env = command_env(vars, &["PATHEXT".into()], "C:\\ac\\Temp");
         let names: Vec<&str> = env.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["SystemRoot", "ComSpec", "Path", "ProgramFiles(x86)", "TEMP", "TMP"], "{env:?}");
+        assert_eq!(
+            names,
+            ["USERPROFILE", "SystemRoot", "ComSpec", "Path", "ProgramFiles(x86)", "TEMP", "TMP"],
+            "{env:?}"
+        );
     }
 
     #[test]

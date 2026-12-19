@@ -85,11 +85,11 @@ async fn commands_get_only_the_system_variables_and_never_a_hidden_one() {
     let workspace = Scratch::new("env");
     let sandbox = sandbox(&workspace.0, vec!["PATHEXT".into()]);
     // `cmd` leaves a variable it doesn't have as written.
-    let (code, out) = exec(&sandbox, "echo [%USERPROFILE%][%PATHEXT%][%SystemRoot%]").await;
+    let (code, out) = exec(&sandbox, "echo [%COMPUTERNAME%][%PATHEXT%][%SystemRoot%]").await;
     assert_eq!(code, Some(0), "{out}");
     assert!(
-        out.contains("[%USERPROFILE%][%PATHEXT%]"),
-        "the user's folder or a hidden variable reached a command: {out}"
+        out.contains("[%COMPUTERNAME%][%PATHEXT%]"),
+        "a variable not on the list or a hidden one reached a command: {out}"
     );
     assert!(!out.contains("[%SystemRoot%]"), "the system variables must reach a command: {out}");
 }
