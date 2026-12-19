@@ -83,12 +83,13 @@ async fn commands_cannot_read_or_write_outside_the_workspace() {
 #[tokio::test(flavor = "multi_thread")]
 async fn commands_get_only_the_system_variables_and_never_a_hidden_one() {
     let workspace = Scratch::new("env");
-    let sandbox = sandbox(&workspace.0, vec!["PATHEXT".into()]);
+    // Hidden: one on the list that `cmd` doesn't make up itself (it does `PATHEXT`).
+    let sandbox = sandbox(&workspace.0, vec!["PROCESSOR_REVISION".into()]);
     // `cmd` leaves a variable it doesn't have as written.
-    let (code, out) = exec(&sandbox, "echo [%COMPUTERNAME%][%PATHEXT%][%SystemRoot%]").await;
+    let (code, out) = exec(&sandbox, "echo [%COMPUTERNAME%][%PROCESSOR_REVISION%][%SystemRoot%]").await;
     assert_eq!(code, Some(0), "{out}");
     assert!(
-        out.contains("[%COMPUTERNAME%][%PATHEXT%]"),
+        out.contains("[%COMPUTERNAME%][%PROCESSOR_REVISION%]"),
         "a variable not on the list or a hidden one reached a command: {out}"
     );
     assert!(!out.contains("[%SystemRoot%]"), "the system variables must reach a command: {out}");
