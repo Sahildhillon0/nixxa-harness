@@ -81,6 +81,10 @@ pub const MISTRAL_URL: &str = "https://api.mistral.ai/v1";
 /// Groq's OpenAI-compatible API.
 pub const GROQ_URL: &str = "https://api.groq.com/openai/v1";
 
+/// OpenCode Go's Chat Completions API (<https://opencode.ai/docs/go>): the Go plan's base URL
+/// plus `/openai/v1`; every text model is served there, Console translating for the others.
+pub const OPENCODE_GO_URL: &str = "https://opencode.ai/inference/go/openai/v1";
+
 /// OpenRouter's API.
 pub const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
 /// The app URL sent to OpenRouter (its `HTTP-Referer` attribution header).
@@ -141,6 +145,18 @@ impl OpenAiCompatConfig {
             context_window: 128_000,
             quirks: Quirks { prices: Prices::Groq, ..Quirks::default() },
             ..Self::new("groq", model)
+        }
+    }
+
+    /// OpenCode Go (<https://opencode.ai/docs/go>), the subscription to OpenCode's curated
+    /// models, with a Go key: plain Chat Completions at [`OPENCODE_GO_URL`]. Its usage counts
+    /// against the plan's limits, so cost is never estimated.
+    pub fn opencode_go(model: impl Into<String>) -> Self {
+        Self {
+            base_url: Some(OPENCODE_GO_URL.into()),
+            max_output_tokens: 16_384,
+            context_window: 128_000,
+            ..Self::new("opencode-go", model)
         }
     }
 
@@ -501,7 +517,27 @@ fn parse_models(value: &Value) -> Vec<ModelInfo> {
             let supports_tools = list_has("supported_parameters", &["tools"])
                 .or_else(|| list_has("capabilities", &["tools", "tool_use"]))
                 // Mistral: `capabilities: {function_calling: bool}`.
-                .or_else(|| model["capabilities"]["function_calling"].as_bool());
+                .or_else(|| model["capabilities"]["function_calling"].as_bool())
+                // OpenCode: `capabilities: {tools: {supported: bool}}`.
+                .or_else(|| model["capabilities"]["tools"]["supported"].as_bool());
+            // A model that isn't for chat (OpenCode lists decision and embedding models next to
+            // the chat ones) can't think for the agent, whatever else it says.
+            let supports_tools = if matches!(model["type"].as_str(), Some("embedding" | "embeddings" | "decision")) {
+                Some(false)
+            } else {
+                supports_tools
+            };
+            // OpenCode Go: a model outside the plan's usage (`go.monthly_usage` null: the free
+            // tier, served only to OpenCode itself, 403 for other harnesses) or one that trains on
+            // the request (`go.training`, blocked by default, and it would get the user's code)
+            // is never offered to act.
+            let go = &model["go"];
+            let supports_tools =
+                if go.is_object() && (go["monthly_usage"].is_null() || go["training"] == Value::Bool(true)) {
+                    Some(false)
+                } else {
+                    supports_tools
+                };
             let price = |field: &str| model["pricing"][field].as_str().and_then(|p| p.parse::<f64>().ok());
             let free = if id.ends_with(":free") {
                 Some(true)

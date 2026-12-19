@@ -610,7 +610,7 @@ Any account, any provider, any integration — and as many per provider as the u
 
 | Method | Used for | Stored |
 |---|---|---|
-| `ApiKey` | Anthropic Console, OpenAI, Gemini, OpenRouter, Mistral, Groq, Context7, OpenAI-compatible endpoints | key in OS keychain |
+| `ApiKey` | Anthropic Console, OpenAI, Gemini, OpenRouter, Mistral, Groq, OpenCode Go, Context7, OpenAI-compatible endpoints | key in OS keychain |
 | `Cloud` | Bedrock, Vertex AI, Azure / Microsoft Foundry | the name of the user's own profile (AWS profile, gcloud configuration, Entra tenant); short-lived credentials from the cloud's own CLI, in memory only (D-114) |
 | `SignIn` | providers that officially allow third-party OAuth sign-in: OpenRouter's OAuth PKCE flow (Stage 3), which issues a user-controlled key, and Anthropic's sign-in (D-136: a Claude subscription, or a Console-created API key) | the key or token in the OS keychain; refresh where a provider issues expiring tokens (Stage 9) |
 | `Local` | Ollama, LM Studio, llama.cpp | base URL only |

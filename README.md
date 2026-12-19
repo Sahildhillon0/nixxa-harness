@@ -167,14 +167,14 @@ goes through one place, and you can keep several accounts per provider (e.g. *wo
 
 | Kind | Examples | How you add it |
 |---|---|---|
-| API key | Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, Context7, any OpenAI-compatible endpoint | paste the key (masked), Nixxa validates it with a cheap test call |
+| API key | Anthropic, OpenAI, Google Gemini, OpenRouter, Mistral, Groq, OpenCode Go, Context7, any OpenAI-compatible endpoint | paste the key (masked), Nixxa validates it with a cheap test call |
 | Cloud account | Claude on Amazon Bedrock; Gemini or Claude on Google Vertex AI; OpenAI models or Claude on Azure / Microsoft Foundry | name your AWS profile, gcloud configuration or Entra tenant; Nixxa asks the cloud's own CLI (`aws`, `gcloud`, `az`) for short-lived credentials and never stores them |
 | Sign-in (OAuth) | OpenRouter; Anthropic (a Claude subscription or Console account) | browser login; subscription tokens refreshed and revoked automatically |
 | Local | Ollama, LM Studio, llama.cpp server | base URL, no secret |
 | Environment | `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY`, `CONTEXT7_API_KEY` (Context7's key, not a model's) | picked up automatically as a read-only account |
 
 **Model providers so far:** Anthropic (Messages API), Google Gemini (its native API), OpenAI
-(the Responses API), Mistral, Groq, OpenRouter, any OpenAI-compatible server you name, and local
+(the Responses API), Mistral, Groq, OpenRouter, OpenCode Go, any OpenAI-compatible server you name, and local
 servers (LM Studio, Ollama). Each is set up from the setup screen (`ctrl-a`, then `a`): key, then
 a model from the provider's own list.
 

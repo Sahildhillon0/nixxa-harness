@@ -2417,6 +2417,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_opencode_go_key_lists_its_chat_models_is_saved_and_its_brain_thinks() {
+        let replay = Replay::new();
+        // Listing for the picker, then the check before saving, then one turn.
+        replay
+            .push_fixture("openai_compat/fixtures/models_opencode_go.json")
+            .push_fixture("openai_compat/fixtures/models_opencode_go.json")
+            .push_fixture("openai_compat/fixtures/text.sse");
+        let models = replaying(&replay);
+        let key = Secret::new("sk-opencode-go-test-0123456789");
+        let listed = models.list_key_models(crate::providers::OPENCODE_GO, &key, None).await.unwrap();
+        // The setup picker shows only models that can use tools: not Go's decision or embedding ones.
+        let usable: Vec<_> = listed.iter().filter(|m| m.supports_tools != Some(false)).map(|m| m.id.as_str()).collect();
+        assert_eq!(usable, ["kimi-k3", "minimax-m3"]);
+        let info = models.save_key_provider(crate::providers::OPENCODE_GO, key, None, "kimi-k3").await.unwrap();
+        let account = AccountRef::new("opencode-go", SETUP_LABEL);
+        assert_eq!(info.account, account);
+        assert_eq!(models.start_account().await, Some(account.clone()));
+        let brain = models.brain_for(&account).await.unwrap();
+        assert_eq!((brain.describe().provider.as_str(), brain.describe().model.as_str()), ("opencode-go", "kimi-k3"));
+        let context = nixxa_contracts::Context {
+            session: SessionId::new("s"),
+            account,
+            model: None,
+            instructions: "x".into(),
+            primer: nixxa_contracts::Primer::default(),
+            messages: vec![nixxa_contracts::Message::text(
+                nixxa_contracts::Role::User,
+                "hi",
+                nixxa_contracts::Timestamp(0),
+            )],
+            sandbox_actions: vec![],
+            knowledge_tools: vec![],
+            planning: false,
+            limits: nixxa_contracts::Limits::default(),
+        };
+        use futures::StreamExt;
+        let events: Vec<_> = brain.think(context).await.unwrap().collect().await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+    }
+
+    #[tokio::test]
     async fn context7_gets_the_key_of_its_account_and_none_when_there_is_no_account() {
         let mut models = replaying(&Replay::new());
         assert_eq!(models.docs_key().await.unwrap(), None, "no account: Context7 goes without a key");

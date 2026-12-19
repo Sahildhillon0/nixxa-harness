@@ -774,6 +774,67 @@ async fn mistral_says_which_models_call_functions_and_custom_servers_cost_nothin
     assert_eq!(fixtures.sent()[0].url, "https://llm.example.com/v1/chat/completions");
 }
 
+#[tokio::test]
+async fn opencode_go_lists_its_chat_models_with_tools_and_thinks_at_its_go_url() {
+    let fixtures = Fixtures::with(vec![fixture("models_opencode_go.json"), fixture("text.sse")]);
+    let (brain, account) = keyed("opencode-go", OpenAiCompatConfig::opencode_go("kimi-k3"), &fixtures);
+    let models = brain.list_models(&account).await.unwrap();
+    // Decision and embedding models are listed by Go but can't act for the agent, nor can the
+    // free tier (outside the plan, 403 for other harnesses) or a model that trains on requests.
+    assert_eq!(
+        models.iter().map(|m| (m.id.as_str(), m.supports_tools)).collect::<Vec<_>>(),
+        [
+            ("kimi-k3", Some(true)),
+            ("minimax-m3", Some(true)),
+            ("subq-savant-1.4-free", Some(false)),
+            ("beam-contributor", Some(false)),
+            ("trainer-paid", Some(false)),
+            ("jev-1.14", Some(false)),
+            ("text-embedding-3-small", Some(false)),
+        ]
+    );
+    let mut ctx = hello();
+    ctx.account = account;
+    let usage = ok(collect(&brain, ctx).await).into_iter().find_map(|e| match e {
+        BrainEvent::Usage { usage } => Some(usage),
+        _ => None,
+    });
+    assert_eq!(usage.unwrap().cost_micro_usd, None, "the plan's usage, never a guessed price");
+    let sent = fixtures.sent();
+    assert_eq!(sent[0].url, "https://opencode.ai/inference/go/openai/v1/models");
+    assert_eq!(sent[1].url, "https://opencode.ai/inference/go/openai/v1/chat/completions");
+    assert_eq!(sent[1].authorization.as_deref(), Some(format!("Bearer {KEY}").as_str()), "the Go key, as a bearer");
+}
+
+#[test]
+fn a_model_that_is_not_for_chat_never_counts_as_able_to_act() {
+    let models = super::parse_models(&json!({ "data": [
+        { "id": "embedder", "type": "embedding" },
+        { "id": "decider", "type": "decision", "capabilities": { "tools": { "supported": true } } },
+        { "id": "chatty", "type": "chat" },
+    ]}));
+    assert_eq!(
+        models.iter().map(|m| (m.id.as_str(), m.supports_tools)).collect::<Vec<_>>(),
+        [("embedder", Some(false)), ("decider", Some(false)), ("chatty", None)]
+    );
+}
+
+#[test]
+fn an_opencode_model_outside_the_plan_or_training_on_requests_never_counts_as_able_to_act() {
+    let tools = json!({ "tools": { "supported": true } });
+    let plan = json!({ "go": 15 });
+    let models = super::parse_models(&json!({ "data": [
+        { "id": "planned", "type": "chat", "capabilities": tools, "go": { "monthly_usage": plan, "training": false } },
+        { "id": "free-tier", "type": "chat", "capabilities": tools, "go": { "monthly_usage": null, "training": false } },
+        { "id": "trains", "type": "chat", "capabilities": tools, "go": { "monthly_usage": plan, "training": true } },
+        { "id": "not-opencode", "capabilities": tools },
+    ]}));
+    assert_eq!(
+        models.iter().map(|m| (m.id.as_str(), m.supports_tools)).collect::<Vec<_>>(),
+        [("planned", Some(true)), ("free-tier", Some(false)), ("trains", Some(false)), ("not-opencode", Some(true))]
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Local-model profiles (#13, D-109 to D-111)
 // ---------------------------------------------------------------------------------------------

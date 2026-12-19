@@ -25,7 +25,7 @@ pub(crate) const OLLAMA_URL: &str = "http://localhost:11434/v1";
 
 /// The choices on the first step, in order. The key providers after the first four are
 /// [`KEY_PROVIDERS`], in that order; then the clouds, [`CLOUDS`].
-pub(crate) const CHOICES: [&str; 12] = [
+pub(crate) const CHOICES: [&str; 13] = [
     "Anthropic API key",
     "Local model",
     "Sign in with OpenRouter",
@@ -35,6 +35,7 @@ pub(crate) const CHOICES: [&str; 12] = [
     "Mistral API key",
     "Groq API key",
     "Another OpenAI-compatible server",
+    "OpenCode Go API key",
     "Amazon Bedrock",
     "Google Vertex AI",
     "Azure / Microsoft Foundry",
@@ -1198,15 +1199,15 @@ mod tests {
     #[test]
     fn a_cloud_is_chosen_filled_in_and_left_back_to_its_row() {
         let mut setup = Setup::new(false);
-        // Bedrock is the tenth choice: past the digits, so it is reached with the arrows.
-        for _ in 0..9 {
+        // Bedrock is the eleventh choice: past the digits, so it is reached with the arrows.
+        for _ in 0..10 {
             setup.key(key(KeyCode::Down));
         }
         setup.key(key(KeyCode::Enter));
         let Step::Cloud(form) = &setup.step else { panic!("Bedrock's form") };
         assert_eq!(form.kind, crate::cloud::CloudKind::Bedrock);
         setup.key(key(KeyCode::Esc));
-        assert!(matches!(setup.step, Step::Choose { selected: 9 }), "back on its row");
+        assert!(matches!(setup.step, Step::Choose { selected: 10 }), "back on its row");
         for _ in 0..2 {
             setup.key(key(KeyCode::Down));
         }
