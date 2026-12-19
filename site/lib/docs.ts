@@ -52,8 +52,8 @@ export function rewriteHref(href: string): string {
   if (/^[a-z]+:/i.test(href) || href.startsWith("#") || href.startsWith("/")) return href;
   const [file, hash] = href.split("#", 2);
   const suffix = hash ? `#${hash}` : "";
-  const page = file.match(/^(?:\.\/)?([a-z0-9-]+)\.md$/);
-  if (page) return page[1] === "README" ? `/docs${suffix}` : `/docs/${page[1]}${suffix}`;
+  const page = file.match(/^(?:\.\/)?([a-z0-9-]+)\.md$/i);
+  if (page) return page[1].toLowerCase() === "readme" ? `/docs${suffix}` : `/docs/${page[1]}${suffix}`;
   const resolved = path.posix.normalize(path.posix.join("docs", file));
   if (resolved === "README.md") return `${repo}${suffix}`;
   return `${repo}/blob/main/${resolved}${suffix}`;
@@ -72,15 +72,26 @@ function markdown(): Marked {
         if (seen > 0) id = `${id}-${seen}`;
         // The page's own title is the page heading; the rest link to themselves.
         if (depth === 1) return `<h1 id="${id}">${text}</h1>\n`;
-        return `<h${depth} id="${id}"><a class="docs-anchor" href="#${id}" aria-hidden="true">#</a>${text}</h${depth}>\n`;
+        // A mouse affordance only: out of the tab order and hidden from screen readers, which
+        // reach the section through the heading itself.
+        return `<h${depth} id="${id}"><a class="docs-anchor" href="#${id}" aria-hidden="true" tabindex="-1">#</a>${text}</h${depth}>\n`;
       },
       link(this: { parser: { parseInline(tokens: Tokens.Generic[]): string } }, { href, title, tokens }: Tokens.Link) {
         const text = this.parser.parseInline(tokens);
         const target = rewriteHref(href);
         const external = /^https?:/.test(target);
-        const attrs = [`href="${target}"`, title ? `title="${title}"` : "", external ? `rel="noopener"` : ""];
+        const attrs = [
+          `href="${attribute(target)}"`,
+          title ? `title="${attribute(title)}"` : "",
+          external ? `rel="noopener"` : "",
+        ];
         return `<a ${attrs.filter(Boolean).join(" ")}>${text}</a>`;
       },
     },
   });
+}
+
+/** `text` safe inside a double-quoted HTML attribute. */
+export function attribute(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 }

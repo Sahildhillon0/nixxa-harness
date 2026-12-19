@@ -19,7 +19,7 @@ export default async function DocPage({ params }: { params: Promise<{ slug: stri
   const { slug } = await params;
   const doc = renderDoc(slug);
   if (!doc) notFound();
-  const source = `https://github.com/Sahildhillon0/nixxa-harness/blob/main/docs/${slug}.md`;
+  const source = `https://github.com/Sahildhillon0/nixxa-harness/edit/main/docs/${slug}.md`;
   return (
     <article className="docs-article">
       <div dangerouslySetInnerHTML={{ __html: doc.html }} />

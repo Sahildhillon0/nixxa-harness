@@ -12,7 +12,7 @@ const tabs: Tab[] = [
   {
     id: "linux",
     label: "Linux",
-    note: "The sandbox needs bubblewrap (bwrap). Installs into ~/.local/bin.",
+    note: "Needs glibc 2.35+ (Ubuntu 22.04, Debian 12 or newer). The sandbox needs bubblewrap.",
     lines: [
       `curl -fsSL ${releases}/install.sh | sh`,
       "sudo apt install bubblewrap   # or pacman -S / dnf install",
@@ -22,7 +22,7 @@ const tabs: Tab[] = [
   {
     id: "macos",
     label: "macOS",
-    note: "The sandbox runs in Docker Desktop or Podman. Or: brew install sahildhillon0/tap/nixxa",
+    note: "The sandbox runs in Docker Desktop or Podman. Installs into ~/.local/bin.",
     lines: [
       `curl -fsSL ${releases}/install.sh | sh`,
       "docker pull debian:bookworm-slim",
@@ -32,7 +32,7 @@ const tabs: Tab[] = [
   {
     id: "windows",
     label: "Windows",
-    note: "PowerShell. The sandbox is an AppContainer (or Docker/Podman). Or: scoop / winget install",
+    note: "PowerShell. The sandbox is an AppContainer (or Docker/Podman). No admin rights needed.",
     lines: [`irm ${releases}/install.ps1 | iex`, "nixxa doctor"],
   },
 ];
@@ -99,7 +99,7 @@ export default function Install() {
           <span className="chapter-index">11</span>
           <span className="chapter-label">Install</span>
           <p className="chapter-note">
-            One line on Linux, macOS and Windows; Homebrew, Scoop, winget and cargo install too.
+            One line on Linux, macOS and Windows, or cargo install with Rust.
           </p>
         </aside>
 
