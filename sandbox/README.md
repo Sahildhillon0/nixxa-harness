@@ -18,10 +18,11 @@ names from commands, and caps time (120 s default, 600 s max) and output (64 KiB
 **macOS: a Seatbelt profile, not yet a backend (Stage 16 PR C, D-169). UNVERIFIED on real
 hardware.** `src/seatbelt.rs` writes the SBPL profile the daemon would run under with
 `sandbox-exec -p`: deny by default, writes only in the workspace and a private temp directory,
-protected paths denied writes, and network only to the proxy's loopback port. Paths are quoted
-SBPL literals; one holding a control character is refused. Its unit tests run on every OS and
-check the profile text, nothing more. No place uses it yet, because `nixxa-sandboxd` is still
-Linux-only. Apple has deprecated `sandbox-exec`.
+protected paths (and the directories holding them) denied writes, and network only to the proxy's
+loopback port. Paths are quoted SBPL literals; one holding a control character, or not written
+as Seatbelt resolves it (`..`, `//`, `/tmp` for `/private/tmp`), is refused. Its unit tests run
+on every OS and check the profile text, nothing more. No place uses it yet, because
+`nixxa-sandboxd` is still Linux-only. Apple has deprecated `sandbox-exec`.
 
 **Cuts keep whole lines and never split a token (Stage 7, D-074).** Wherever output is cut to
 fit a cap (a command's first 64 KiB, a job's last bytes, a patch's diff), the cut moves to a line
