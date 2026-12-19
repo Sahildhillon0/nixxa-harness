@@ -1,9 +1,21 @@
 # Quick start
 
+## Install
+
+```sh
+curl -fsSL https://github.com/Sahildhillon0/nixxa-harness/releases/latest/download/install.sh | sh   # macOS, Linux
+```
+
+```powershell
+irm https://github.com/Sahildhillon0/nixxa-harness/releases/latest/download/install.ps1 | iex       # Windows
+```
+
+`cargo install` works too, and more: see [Installing](../README.md#installing). The rest of this page uses `cargo run -p nixxa-harness --`; with an installed release, that's just `nixxa`.
+
 ## Prerequisites
 
-- Rust 1.85 or newer (Nixxa is built from source for now).
 - On Linux, for the sandbox: `bwrap` from bubblewrap.
+- To build from source: Rust 1.85 or newer.
 
 ```sh
 sudo pacman -S bubblewrap      # Arch
@@ -12,10 +24,10 @@ sudo apt install bubblewrap    # Debian, Ubuntu
 
 The sandbox needs bubblewrap on Linux; on macOS and Windows it runs in a container (below). On Windows without a container engine, commands run in an AppContainer instead: weaker than the container, and with no network.
 
-## Build
+## Build from source
 
 ```sh
-git clone <repo-url> nixxa-harness
+git clone https://github.com/Sahildhillon0/nixxa-harness
 cd nixxa-harness
 cargo build --workspace
 ```

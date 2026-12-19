@@ -1775,7 +1775,13 @@ pub(crate) mod tests {
         assert!(files.iter().any(|f| f.extension().is_some_and(|e| e == "db")), "{files:?}");
         assert!(files.iter().any(|f| f.to_string_lossy().contains("logs")), "the log was written: {files:?}");
         for file in &files {
-            let bytes = std::fs::read(file).unwrap();
+            // SQLite removes `-wal` and `-shm` when its last connection closes, which may be now.
+            let bytes = match std::fs::read(file) {
+                Ok(bytes) => bytes,
+                // Only a file that is gone is skipped; any other read error fails the test.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => panic!("{}: {err}", file.display()),
+            };
             assert_eq!(leaks(&String::from_utf8_lossy(&bytes)), None, "a key is in {}", file.display());
         }
     }
@@ -3017,7 +3023,13 @@ pub(crate) mod tests {
         assert!(!files.is_empty(), "the log was written under the data dir");
         let mut log = String::new();
         for file in &files {
-            let bytes = std::fs::read(file).unwrap();
+            // SQLite removes `-wal` and `-shm` when its last connection closes, which may be now.
+            let bytes = match std::fs::read(file) {
+                Ok(bytes) => bytes,
+                // Only a file that is gone is skipped; any other read error fails the test.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => panic!("{}: {err}", file.display()),
+            };
             assert!(!String::from_utf8_lossy(&bytes).contains("DISKCHECK"), "the key is in {}", file.display());
             log.push_str(&String::from_utf8_lossy(&bytes));
         }

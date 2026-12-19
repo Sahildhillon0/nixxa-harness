@@ -532,7 +532,18 @@ const CONTAINER_DAEMON_MISSING: &str = "the static Linux daemon nixxa-sandboxd-s
 /// Looks for the daemon binary `name` next to the harness executable, then on `PATH` (D-050).
 fn find_daemon(exe_dir: Option<&Path>, path: Option<OsString>, name: &str) -> Option<PathBuf> {
     let beside = exe_dir.map(|dir| dir.join(name)).filter(|p| p.is_file());
-    beside.or_else(|| std::env::split_paths(&path.unwrap_or_default()).map(|dir| dir.join(name)).find(|p| p.is_file()))
+    beside
+        .or_else(|| real_exe_dir().map(|dir| dir.join(name)).filter(|p| p.is_file()))
+        .or_else(|| std::env::split_paths(&path.unwrap_or_default()).map(|dir| dir.join(name)).find(|p| p.is_file()))
+}
+
+/// The folder of the executable itself when `nixxa` was started through a link: winget's
+/// portable install runs it through a link in its own folder, and a package's files are beside
+/// the real executable, not the link (D-187).
+fn real_exe_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let real = exe.canonicalize().ok()?;
+    (real != exe).then(|| real.parent().map(Path::to_path_buf)).flatten()
 }
 
 /// Why the sandboxed places can't be used on this machine, if they can't.
