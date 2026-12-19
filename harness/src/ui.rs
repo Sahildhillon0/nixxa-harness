@@ -208,6 +208,9 @@ fn status_line(app: &App, theme: Theme) -> Line<'static> {
             spans.push(Span::styled(icon, style));
         }
     }
+    if let Some(release) = &app.update {
+        part(&mut spans, format!("⬆ {} available", release.version), theme.pending());
+    }
     let (cost, style) = cost(app.cost_micro_usd, app.cost_unknown, theme);
     part(&mut spans, cost, style);
     Line::from(spans)

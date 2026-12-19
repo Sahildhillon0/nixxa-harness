@@ -102,7 +102,29 @@ async fn checks(settings: &Settings) -> Vec<Check> {
     checks.push(if started { accounts(settings).await } else { accounts_before_start(settings) });
     checks.push(git(on_path("git")));
     checks.push(service(crate::serve::is_running().await));
+    checks.push(update().await);
     checks
+}
+
+/// Whether a newer release is out (D-189), asked now; the daily check's switches say whether
+/// Nixxa looks by itself.
+async fn update() -> Check {
+    let config_off = crate::config::read(crate::paths::config_file().as_deref()).0.update_check_off;
+    let daily = if crate::update::enabled(false, config_off, &|name| std::env::var(name).ok()) {
+        "Nixxa checks daily"
+    } else {
+        "the daily check is off"
+    };
+    let current = crate::update::Version::current();
+    match crate::update::latest().await {
+        Ok(latest) if latest.version > current => Check::warn(
+            "update",
+            format!("{} is available (this is {current}; {daily}): {}", latest.version, latest.url),
+            "run `nixxa update`",
+        ),
+        Ok(_) => Check::ok("update", format!("{current} is the latest release ({daily})")),
+        Err(why) => Check::ok("update", format!("couldn't check for a newer release: {why} ({daily})")),
+    }
 }
 
 /// `config.toml`: absent is fine. One that can't be read or isn't TOML fails, since nothing

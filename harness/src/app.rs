@@ -401,6 +401,8 @@ pub(crate) struct App {
     pub(crate) checks: Option<(crate::checks::Checks, bool)>,
     /// The checks loop, for the status bar: `checks: green`, `checks: fixing (3 left)`…
     pub(crate) checks_status: Option<(String, bool)>,
+    /// A newer release, when the daily check found one (D-189): the status line shows it.
+    pub(crate) update: Option<crate::update::Release>,
     pub(crate) busy: bool,
     pub(crate) notice: Option<String>,
     pub(crate) ended: bool,
@@ -510,6 +512,7 @@ impl App {
             plan: None,
             checks: None,
             checks_status: None,
+            update: None,
             busy: false,
             notice: None,
             ended: false,
@@ -944,6 +947,16 @@ impl App {
         self.auto_again = false;
         self.busy = false;
         self.ended = false;
+    }
+
+    /// A newer release is out (D-189): the status line shows it, and the conversation says how
+    /// to update, once.
+    pub(crate) fn update_available(&mut self, release: crate::update::Release) {
+        if self.update.as_ref().is_some_and(|known| known.version == release.version) {
+            return;
+        }
+        self.note(crate::update::notice(&release));
+        self.update = Some(release);
     }
 
     /// Adds a note from the harness itself to the conversation.
@@ -2391,6 +2404,20 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::setup::{KeyForm, Step};
+
+    /// A newer release is said once in the conversation and kept for the status line (D-189).
+    #[test]
+    fn a_newer_release_is_noted_once() {
+        let mut app = App::new(false);
+        let release = crate::update::Release { version: crate::update::Version(9, 9, 9), url: "u".into() };
+        app.update_available(release.clone());
+        app.update_available(release);
+        let notes: Vec<&str> =
+            app.conversation.iter().map(|e| e.text.as_str()).filter(|t| t.contains("nixxa update")).collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("9.9.9"));
+        assert_eq!(app.update.as_ref().map(|r| r.version), Some(crate::update::Version(9, 9, 9)));
+    }
 
     fn key_form(app: &App) -> &KeyForm {
         match &app.setup.as_ref().expect("setup is open").step {

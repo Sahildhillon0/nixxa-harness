@@ -1014,6 +1014,16 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
     // The worktrees agents work in, kept under the data directory (Stage 13, D-150).
     let worktrees = crate::worktree::Worktrees::discover(&workspace.root);
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<(TabId, UiEvent)>();
+    // A newer release, from the daily check in the background (D-189); start-up never waits on it.
+    let (update_tx, mut update_rx) = mpsc::unbounded_channel::<crate::update::Release>();
+    let mut newer: Option<crate::update::Release> = None;
+    if crate::update::enabled(settings.fake, config.update_check_off, &|name| std::env::var(name).ok()) {
+        tokio::spawn(async move {
+            if let Some(release) = crate::update::check_daily().await {
+                let _ = update_tx.send(release);
+            }
+        });
+    }
     let (term_tx, mut term_rx) = mpsc::channel::<(TabId, TermMsg)>(TERMINAL_BACKLOG);
     let mut tabs = Tabs::new(new_tab(
         1,
@@ -1150,6 +1160,9 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                         (false, Some(TabKey::New)) => {
                             let id = tabs.new_id();
                             tabs.add(new_tab(id, color, &workspace, &commands, &blocked, settings.notify, config.default_mode, &ui_tx, &term_tx));
+                            if let Some(release) = &newer {
+                                tabs.active_mut().app.update_available(release.clone());
+                            }
                             if settings.fake {
                                 tabs.active_mut().waiting = Some(wiring::scripted());
                             } else if let Some(found) = &models {
@@ -1228,6 +1241,13 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                     }
                 }
                 produced
+            }
+            Some(release) = update_rx.recv() => {
+                for tab in tabs.iter_mut() {
+                    tab.app.update_available(release.clone());
+                }
+                newer = Some(release);
+                Vec::new()
             }
             Some((id, event)) = ui_rx.recv() => {
                 let mut events = vec![(id, event)];

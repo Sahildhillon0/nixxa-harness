@@ -50,12 +50,14 @@ pub(crate) struct Config {
     pub(crate) knowledge: Vec<KnowledgeSource>,
     /// The mode each session starts in (`default_mode`): Auto, Ask or Plan, never LOCKED.
     pub(crate) default_mode: ApprovalMode,
+    /// `update_check = false`: no daily check for a new release (D-189).
+    pub(crate) update_check_off: bool,
 }
 
 impl Default for Config {
     /// No file, or nothing in it: sessions start in Auto (D-163).
     fn default() -> Self {
-        Self { mcp: Vec::new(), knowledge: Vec::new(), default_mode: ApprovalMode::Auto }
+        Self { mcp: Vec::new(), knowledge: Vec::new(), default_mode: ApprovalMode::Auto, update_check_off: false }
     }
 }
 
@@ -174,12 +176,14 @@ fn understand(text: &str) -> Result<(Config, Vec<String>), String> {
             Err(why) => problems.push(format!("knowledge source `{name}`: {why}")),
         }
     }
+    config.update_check_off = raw.update_check == Some(false);
     Ok((config, problems))
 }
 
 #[derive(Deserialize, Default)]
 struct Raw {
     default_mode: Option<String>,
+    update_check: Option<bool>,
     #[serde(default)]
     mcp: BTreeMap<String, RawServer>,
     #[serde(default)]

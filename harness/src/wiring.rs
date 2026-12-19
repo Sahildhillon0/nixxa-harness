@@ -1377,6 +1377,7 @@ pub(crate) mod tests {
                 server("lost", Run::Host, vec![("KEY", AccountRef::new("github", "none"))]),
             ],
             knowledge: vec![],
+            update_check_off: false,
         };
         let real: Arc<dyn nixxa_contracts::Sandbox> = Arc::new(Stub { isolated: true, services: true });
         let (servers, notes) = mcp_servers(&config, &found, &real).await;

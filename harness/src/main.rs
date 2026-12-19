@@ -40,6 +40,7 @@ mod terminal;
 mod tui;
 mod ui;
 mod undo;
+mod update;
 mod wire;
 mod wiring;
 mod workplace;
@@ -74,6 +75,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // What a Windows update moved aside (`nixxa.exe.old`) is removed once it no longer runs.
+    update::remove_leftovers();
+    if settings.update {
+        return match runtime.block_on(update::run()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("nixxa: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if settings.doctor {
         let ready = runtime.block_on(doctor::run(&settings));
         // A container engine that never answered leaves its check's thread blocked: don't wait.

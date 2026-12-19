@@ -8,6 +8,7 @@ pub(crate) const USAGE: &str = "\
 Usage: nixxa [--continue] [--fake] [--attach | --serve | --stop]
        nixxa acp [--fake]
        nixxa doctor
+       nixxa update
        nixxa --export <session> [--verify <file>]
        nixxa run --ci --task <text|file> [--fake] [--events <file>] [--output <dir>]
                  [--provider anthropic|gemini|openai|mistral|groq]
@@ -30,6 +31,8 @@ Usage: nixxa [--continue] [--fake] [--attach | --serve | --stop]
                Check an exported JSONL audit log's hash chain (a removed or edited line shows).
   doctor       Check this machine's setup (config, data, sandbox, accounts, git) and say
                what to fix. Sets nothing up (see the quick start).
+  update       Install the latest release over this copy (checked against its SHA256SUMS),
+               or say how when a package manager installed it.
   -h, --help   Show this help.
   -V, --version
 
@@ -46,6 +49,8 @@ Environment:
   NIXXA_NOTIFY        When a job or a turn finishes while you're away: desktop (a desktop
                       notification and the bell; the default) | bell | off (the status bar's
                       badge only).
+  NIXXA_NO_UPDATE_CHECK
+                      Set (to anything but 0) to stop the daily check for a new release.
   NO_COLOR            Turn colour off.";
 
 /// Settings for one run.
@@ -54,6 +59,8 @@ pub(crate) struct Settings {
     pub(crate) acp: bool,
     /// `nixxa doctor`: check the setup and say what to fix (Stage 17, D-186).
     pub(crate) doctor: bool,
+    /// `nixxa update`: install the latest release (Stage 17, D-189).
+    pub(crate) update: bool,
     pub(crate) run: Option<Box<crate::ci::Run>>,
     /// Use the scripted brain instead of a real model.
     pub(crate) fake: bool,
@@ -113,6 +120,14 @@ pub(crate) fn parse(
                 "-h" | "--help" => return Ok(Parsed::Help),
                 _ => return Err(format!("unknown acp argument `{flag}`\n\n{USAGE}")),
             }
+        }
+    }
+    if args.next_if(|arg| arg == "update").is_some() {
+        settings.update = true;
+        match args.next().as_deref() {
+            None => {}
+            Some("-h" | "--help") => return Ok(Parsed::Help),
+            Some(flag) => return Err(format!("unknown update argument `{flag}` (it takes none)\n\n{USAGE}")),
         }
     }
     if args.next_if(|arg| arg == "doctor").is_some() {
@@ -245,6 +260,14 @@ mod tests {
         assert!(parse(["--export".to_string()], &env(&[])).unwrap_err().contains("needs a session"));
         assert!(parse(["--verify".to_string()], &env(&[])).unwrap_err().contains("needs a file"));
         assert!(USAGE.contains("--export") && USAGE.contains("--verify"), "--help lists both");
+    }
+
+    #[test]
+    fn update_is_a_subcommand() {
+        assert!(run(&["update"], &[]).unwrap().update);
+        assert!(!run(&[], &[]).unwrap().update);
+        assert!(parse(["update".to_string(), "--force".to_string()], &env(&[])).is_err());
+        assert!(USAGE.contains("nixxa update") && USAGE.contains("NIXXA_NO_UPDATE_CHECK"));
     }
 
     #[test]

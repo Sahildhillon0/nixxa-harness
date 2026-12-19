@@ -1514,6 +1514,7 @@ dependencies = [
  "nixxa-knowledge",
  "nixxa-sandbox",
  "ratatui",
+ "reqwest",
  "rustix 1.1.6",
  "serde",
  "serde_json",
