@@ -19,6 +19,7 @@ mod knowledge_view;
 mod logging;
 mod network;
 mod notify;
+mod paste;
 mod paths;
 mod pins;
 mod place;

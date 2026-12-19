@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event as TermEvent,
-    EventStream, KeyCode, KeyEvent, KeyModifiers,
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event as TermEvent, KeyCode,
+    KeyEvent, KeyModifiers,
 };
 use futures::StreamExt;
 use nixxa_contracts::Credentials;
@@ -917,7 +917,7 @@ enum Display {
 }
 
 enum Input {
-    Local(EventStream),
+    Local(crate::paste::Keys),
     Service { events: mpsc::UnboundedReceiver<TermEvent>, stop: mpsc::UnboundedReceiver<()> },
 }
 
@@ -929,7 +929,7 @@ impl Frontend {
         // Focus reporting tells whether the user is looking (D-069); terminals without it never
         // say they lost focus, and then only the idle time counts.
         let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
-        Self { display: Display::Local(terminal), input: Input::Local(EventStream::new()), service: None }
+        Self { display: Display::Local(terminal), input: Input::Local(crate::paste::Keys::new()), service: None }
     }
 
     /// The service's engine: a virtual screen sent to the client, and the client's input.
