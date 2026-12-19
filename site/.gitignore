@@ -5,3 +5,4 @@ out/
 .env
 .env.*
 npm-debug.log*
+next-env.d.ts

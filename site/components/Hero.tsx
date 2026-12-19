@@ -7,7 +7,7 @@ export default function Hero() {
         <div className="hero-in">
           <p className="hero-status">
             <span className="dot" aria-hidden="true" />
-            Nixxa · open source (MIT) · Linux · macOS · Windows
+            Nixxa · open source (MIT) · Linux · macOS · Windows · sandbox on Linux today
           </p>
           <h1 className="hero-title">NIXXA</h1>
           <p className="hero-sub">
@@ -34,13 +34,13 @@ export default function Hero() {
           </p>
           <dl className="hero-specs">
             <dt>isolation</dt>
-            <dd>bubblewrap · Landlock · seccomp</dd>
+            <dd>bubblewrap · Landlock · seccomp (Linux)</dd>
             <dt>surfaces</dt>
             <dd>TUI · ACP editor · CI</dd>
             <dt>modules</dt>
             <dd>8, behind 1 contract</dd>
             <dt>stages</dt>
-            <dd>19, each one runs</dd>
+            <dd>19, each ends in something that runs</dd>
           </dl>
         </div>
       </div>
