@@ -34,6 +34,7 @@ mod proxy;
 #[path = "proxy_off.rs"]
 mod proxy;
 mod repomap;
+pub mod seatbelt;
 
 pub use lsp::{LspConfig, LspLanguage};
 
