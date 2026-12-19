@@ -1,0 +1,27 @@
+export default function Footer() {
+  return (
+    <footer className="foot">
+      <div className="wrap">
+        <div className="foot-big" aria-hidden="true">
+          NIXXA
+        </div>
+        <div className="foot-row">
+          <span>
+            <strong>Nixxa</strong> · MIT · a sandboxed, terminal-native AI agent harness
+          </span>
+          <div className="foot-links">
+            <a href="https://github.com/Sahildhillon0/nixxa-harness">GitHub</a>
+            <a href="https://github.com/Sahildhillon0/nixxa-harness/blob/main/CONTRIBUTING.md">Contributing</a>
+            <a href="https://github.com/Sahildhillon0/nixxa-harness/blob/main/LICENSE">License</a>
+            <a href="#top" aria-label="Back to top">
+              ↑ top
+            </a>
+          </div>
+        </div>
+        <p className="foot-note">
+          Built from the project&apos;s own docs: README, ARCHITECTURE, DESIGN and the user guide.
+        </p>
+      </div>
+    </footer>
+  );
+}
