@@ -31,6 +31,7 @@ mod protocol;
 #[cfg(target_os = "linux")]
 mod proxy;
 mod repomap;
+pub mod seatbelt;
 
 pub use lsp::{LspConfig, LspLanguage};
 
