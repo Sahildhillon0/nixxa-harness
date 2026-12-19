@@ -115,15 +115,18 @@ impl UrlForm {
 }
 
 /// Whose models a picker shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Source {
     Local,
     OpenRouter,
     /// A key provider's models, for the key just typed.
     Key(KeyProvider),
+    /// An existing account's models, to change its model (the accounts screen).
+    Account(nixxa_contracts::AccountRef),
 }
 
 /// A model picker: a server's usable models, filtered by what's typed.
+#[derive(Debug, Clone)]
 pub(crate) struct ModelPicker {
     pub(crate) source: Source,
     /// The local server's URL (local pickers).
@@ -141,7 +144,7 @@ pub(crate) struct ModelPicker {
 }
 
 impl ModelPicker {
-    fn new(source: Source, url: String, models: Vec<ModelInfo>) -> Self {
+    pub(crate) fn new(source: Source, url: String, models: Vec<ModelInfo>) -> Self {
         Self {
             source,
             url,
@@ -670,7 +673,7 @@ impl Setup {
                         return Outcome::none();
                     };
                     picker.state = SetupState::Checking;
-                    let effect = match picker.source {
+                    let effect = match picker.source.clone() {
                         Source::Local => Effect::SaveLocal { url: picker.url.clone(), model },
                         Source::OpenRouter => Effect::SaveOpenRouter { model },
                         Source::Key(provider) if picker.env => Effect::SaveEnvModel { provider, model },
@@ -682,6 +685,8 @@ impl Setup {
                             let url = provider.custom_url.then(|| picker.url.clone());
                             Effect::SaveKeyProvider { provider, url, key, model }
                         }
+                        // The accounts screen's picker, never the setup screen's.
+                        Source::Account(_) => unreachable!("setup doesn't change an account's model"),
                     };
                     return Outcome::effect(effect);
                 }
@@ -782,12 +787,14 @@ impl Setup {
             Step::Pick(picker) if picker.source == Source::Local => Step::LocalUrl(UrlForm::local(&picker.url)),
             // The environment's key isn't typed: back to the choices.
             Step::Pick(picker) if picker.env => {
-                let Source::Key(provider) = picker.source else { unreachable!("an env picker is a key provider's") };
+                let Source::Key(provider) = picker.source.clone() else {
+                    unreachable!("an env picker is a key provider's")
+                };
                 Step::Choose { selected: choice_of(provider) }
             }
             // Back to the key, which is typed again (it is never shown).
             Step::Pick(picker) if matches!(picker.source, Source::Key(_)) => {
-                let Source::Key(provider) = picker.source else { unreachable!("matched above") };
+                let Source::Key(provider) = picker.source.clone() else { unreachable!("matched above") };
                 let url = provider.custom_url.then(|| picker.url.clone());
                 Step::Key(KeyForm::for_provider(provider, url))
             }

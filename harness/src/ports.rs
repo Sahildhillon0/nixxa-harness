@@ -37,6 +37,10 @@ pub(crate) enum UiEvent {
     AccountsListed(Result<crate::wiring::Overview, String>),
     /// A change on the accounts screen: what it did, or why it didn't.
     AccountsChanged(Result<String, String>),
+    /// An account's models, to change its model, or why they can't be listed.
+    AccountModelsListed { account: nixxa_contracts::AccountRef, result: Result<Vec<nixxa_brain::ModelInfo>, String> },
+    /// An account's model was saved (the account and the model), or why not.
+    AccountModelSaved(Result<(nixxa_contracts::AccountRef, String), String>),
     /// A local account's profile and what its server says, or why not.
     ProfileLoaded(Result<crate::wiring::ProfileData, String>),
     /// A local account's profile was saved, or why not.

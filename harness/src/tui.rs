@@ -1349,7 +1349,21 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                         (UiEvent::AccountSaved(Ok(info)), Some(found)) => Some((info.account.clone(), found.clone())),
                         _ => None,
                     };
+                    let new_model = match &event {
+                        UiEvent::AccountModelSaved(Ok((account, _))) => Some(account.clone()),
+                        _ => None,
+                    };
                     produced.extend(receive(&mut tab.app, event).into_iter().map(|effect| (id, effect)));
+                    // An account's new model reaches every other tab thinking with it too, not
+                    // only the one whose accounts screen changed it.
+                    if let Some(account) = new_model {
+                        produced.extend(
+                            others_on(tabs.iter_mut().map(|t| (t.id, t.session.as_ref().map(|s| &s.account))), id, &account)
+                                .into_iter()
+                                .map(|other| (other, Effect::SwitchAccount(account.clone()))),
+                        );
+                        continue;
+                    }
                     if let Some((account, found)) = saved {
                         // The new key is a secret Nixxa holds from now on.
                         if let Some(scrubber) = tab.app.scrubber.clone() {
@@ -1835,6 +1849,25 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                         });
                     }
                 }
+                Effect::ListAccountModels(account) => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result = found.list_account_models(&account).await;
+                            let _ = ui_tx.send(UiEvent::AccountModelsListed { account, result });
+                        });
+                    }
+                }
+                Effect::SaveAccountModel { account, model } => {
+                    if let Some(found) = models.clone() {
+                        let ui_tx = ui_tx.clone();
+                        tokio::spawn(async move {
+                            let result =
+                                found.save_account_model(&account, &model).await.map(|account| (account, model));
+                            let _ = ui_tx.send(UiEvent::AccountModelSaved(result));
+                        });
+                    }
+                }
                 Effect::RemoveAccount(account) => {
                     if let Some(found) = models.clone() {
                         let ui_tx = ui_tx.clone();
@@ -2181,6 +2214,16 @@ fn produced_now(app: &mut App, event: UiEvent) {
 }
 
 /// Applies an event from the controller side; returns what it asks for in turn.
+/// The tabs other than `except` whose session thinks with `account`, from each tab's id and the
+/// account its session uses (none before a session starts).
+fn others_on<'a>(
+    tabs: impl Iterator<Item = (TabId, Option<&'a AccountRef>)>,
+    except: TabId,
+    account: &AccountRef,
+) -> Vec<TabId> {
+    tabs.filter(|(id, used)| *id != except && *used == Some(account)).map(|(id, _)| id).collect()
+}
+
 fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
     match event {
         UiEvent::Controller(event) => {
@@ -2200,6 +2243,8 @@ fn receive(app: &mut App, event: UiEvent) -> Vec<Effect> {
         UiEvent::VaultOpened(_) => {}
         UiEvent::ModelsListed(result) => app.models_listed(result),
         UiEvent::AccountsListed(result) => app.accounts_listed(result),
+        UiEvent::AccountModelsListed { account, result } => app.account_models_listed(&account, result),
+        UiEvent::AccountModelSaved(result) => return app.account_model_saved(result),
         UiEvent::ProfileLoaded(result) => app.profile_loaded(result),
         UiEvent::ProfileSaved(result) => return app.profile_saved(result),
         UiEvent::AccountsChanged(result) => return app.accounts_changed(result),
@@ -2231,6 +2276,14 @@ mod tests {
     use nixxa_contracts::{Credential, Credentials, Secret};
 
     use super::*;
+
+    #[test]
+    fn a_new_model_reaches_the_other_tabs_on_that_account_only() {
+        let claude = AccountRef::new("anthropic", "default");
+        let other = AccountRef::new("openai", "default");
+        let tabs = [(1, Some(&claude)), (2, Some(&claude)), (3, Some(&other)), (4, None)];
+        assert_eq!(others_on(tabs.into_iter(), 1, &claude), vec![2], "not the tab that changed it, nor the others");
+    }
 
     /// Tabs, made the way the loop makes them (forwarders and all).
     async fn three_tabs() -> Tabs {

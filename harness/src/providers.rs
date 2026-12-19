@@ -1,6 +1,6 @@
 //! The providers Nixxa reaches with an API key (D-102): what each is called, where its key comes
-//! from, and how its brain is made. Anthropic keeps its own setup (no model picker); local
-//! servers and OpenRouter have theirs.
+//! from, and how its brain is made. Anthropic keeps its own setup (no model picker at sign-in; its
+//! model is changed from the accounts screen); local servers and OpenRouter have theirs.
 
 use std::sync::Arc;
 

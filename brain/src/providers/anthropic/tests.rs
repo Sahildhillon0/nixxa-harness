@@ -615,6 +615,38 @@ async fn verify_reads_the_model_entry() {
 }
 
 #[tokio::test]
+async fn models_are_listed_from_the_claude_api_and_a_cloud_route_cannot() {
+    let body = json!({
+        "data": [{ "id": "claude-sonnet-5-5" }, { "id": "claude-opus-5-5" }],
+        "has_more": false
+    });
+    let fixtures = Fixtures::with(vec![
+        Ok(Canned { status: 200, retry_after: None, body: serde_json::to_vec(&body).unwrap() }),
+        http_error(401, "authentication_error", "invalid x-api-key"),
+    ]);
+    let brain = brain(&fixtures);
+    let models = brain.list_models(&anthropic()).await.expect("listed");
+    assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-sonnet-5-5", "claude-opus-5-5"]);
+    let sent = fixtures.sent();
+    assert_eq!(sent[0].method, Method::Get);
+    assert_eq!(sent[0].url, "https://api.anthropic.com/v1/models?limit=1000");
+    assert!(matches!(brain.list_models(&AccountRef::new("anthropic", "missing")).await, Err(BrainError::Auth(_))));
+    // Claude on a cloud has no Models list: its model is the deployment the user named.
+    let cloud = brain_with(&fixtures, AnthropicConfig::bedrock("us-east-1", "global.anthropic.claude-sonnet-5-5"));
+    assert!(matches!(cloud.list_models(&anthropic()).await, Err(BrainError::Other(_))));
+}
+
+#[tokio::test]
+async fn with_model_thinks_with_another_model_and_keeps_the_rest() {
+    let fixtures = Fixtures::with(vec![]);
+    let brain = brain(&fixtures);
+    let other = brain.with_model("claude-opus-5-5");
+    assert_eq!(other.describe().model, "claude-opus-5-5");
+    assert_eq!(other.describe().provider, brain.describe().provider);
+    assert_eq!(brain.describe().model, DEFAULT_MODEL, "the original is unchanged");
+}
+
+#[tokio::test]
 async fn debug_output_never_shows_the_key() {
     let fixtures = Fixtures::with(vec![]);
     let shown = format!("{:?}", brain(&fixtures));
