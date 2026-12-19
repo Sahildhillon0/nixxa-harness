@@ -24,7 +24,7 @@ as Seatbelt resolves it (`..`, `//`, `/tmp` for `/private/tmp`), is refused. Its
 on every OS and check the profile text, nothing more. No place uses it yet, because
 `nixxa-sandboxd` is still Linux-only. Apple has deprecated `sandbox-exec`.
 
-**The Windows sandbox (Stage 16 PR D, D-172 to D-174), unverified on real hardware.**
+**The Windows sandbox (Stage 16 PR D, D-172 to D-174), checked by hand on Windows 11.**
 The harness uses it only on Windows when no container engine works (the container wins).
 `windows::WindowsSandbox` runs each command in `cmd.exe` in an AppContainer with no capabilities
 and a Job Object of its own (kill on close, 512 processes, 4 GiB per process, CPU time up to the

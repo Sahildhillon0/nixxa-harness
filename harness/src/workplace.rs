@@ -10,7 +10,7 @@
 //! (D-175 to D-177; bubblewrap always wins when it is installed). On macOS and Windows the
 //! container is the way (D-178 to D-180), unverified on those machines so far; on Windows
 //! without a working engine, commands run in an AppContainer instead (`WindowsSandbox`, D-172,
-//! weaker than the engine's VM and unverified by hand). A place
+//! weaker than the engine's VM; checked by hand on Windows 11). A place
 //! that can't be used is reported by [`blocked`] and never replaced by something less isolated
 //! (D-008); the in-memory `FakeSandbox` is only used with `--fake` and in tests. The workspace
 //! guard ([`guard`], D-049) keeps the agent out of the home directory and the places that hold
@@ -81,7 +81,7 @@ Be brief, and say plainly what you did and what you found.";
 
 /// "Sandbox (empty)" on Windows: no `/workspace`, `cmd.exe`, and no network at all.
 #[cfg(windows)]
-const WINDOWS_EMPTY_INSTRUCTIONS: &str = "You are Nixxa, a coding agent working in a Windows AppContainer sandbox (not yet verified on real hardware). \
+const WINDOWS_EMPTY_INSTRUCTIONS: &str = "You are Nixxa, a coding agent working in a Windows AppContainer sandbox. \
 Your workspace starts empty: the user's files are not there. Paths are relative to the workspace and commands run there in cmd.exe. \
 There is no network, not even localhost. \
 Every action is shown to the user, who may have to approve it. \
@@ -90,7 +90,7 @@ Be brief, and say plainly what you did and what you found.";
 
 /// "Work on my files" on Windows.
 #[cfg(windows)]
-const WINDOWS_MOUNT_INSTRUCTIONS: &str = "You are Nixxa, a coding agent working on the user's project in a Windows AppContainer sandbox (not yet verified on real hardware). \
+const WINDOWS_MOUNT_INSTRUCTIONS: &str = "You are Nixxa, a coding agent working on the user's project in a Windows AppContainer sandbox. \
 Files you write change the user's real files, so look before you change anything and keep changes to what was asked. \
 Paths are relative to the project and commands run there in cmd.exe. \
 There is no network, not even localhost. \
@@ -100,7 +100,7 @@ Be brief, and say plainly what you did and what you found.";
 
 /// "Work on a copy" on Windows.
 #[cfg(windows)]
-const WINDOWS_COPY_INSTRUCTIONS: &str = "You are Nixxa, a coding agent working on a copy of the user's project in a Windows AppContainer sandbox (not yet verified on real hardware). \
+const WINDOWS_COPY_INSTRUCTIONS: &str = "You are Nixxa, a coding agent working on a copy of the user's project in a Windows AppContainer sandbox. \
 The user's real directory is not changed, so you may build, run tests and experiment freely. \
 When you finish, say which changes the user would need to make in their own files. \
 Paths are relative to the copy and commands run there in cmd.exe. \
@@ -493,8 +493,8 @@ fn app_container(dir: &Path, checkpoints: Option<CheckpointConfig>) -> Result<Ar
 
 /// The place picker's line about the AppContainer sandbox (D-172).
 #[cfg(windows)]
-const APPCONTAINER_NOTE: &str = "appcontainer (UNVERIFIED on Windows) isolated: no container engine found; \
-weaker than one (reads what any app may read, most of C:\\Windows); no network, no terminal";
+const APPCONTAINER_NOTE: &str = "appcontainer isolated: no container engine found; \
+weaker than one (reads what any app may read, most of C:\\Windows); no network";
 
 /// `<data dir>/nixxa/scratch`, where the sandbox's scratch folders live.
 fn scratch_root() -> Option<PathBuf> {

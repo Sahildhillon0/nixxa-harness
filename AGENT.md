@@ -44,7 +44,7 @@ existing client. The harness uses it on Linux only when `bwrap` is missing, and 
 `container (<engine>)`. Tests: `sandbox/tests/container.rs` (conformance and each guarantee) with
 `NIXXA_CONTAINER_DAEMON` and `NIXXA_CONTAINER_IMAGE`. Not yet on macOS and Windows.
 
-**Stage 16 PR D, the Windows sandbox: built, unverified on real hardware** (D-172 to D-174).
+**Stage 16 PR D, the Windows sandbox: built, and checked by hand on Windows 11** (D-172 to D-174, PR G D-182 to D-184).
 `WindowsSandbox`, used only on Windows when no container engine works (the container wins):
 an AppContainer with no capabilities and a Job Object per command; files through
 `HostSandbox` after `winplan.rs`'s path checks; jobs and checkpoints carried; the `ctrl+t` terminal on a ConPTY in the container (D-183); no
