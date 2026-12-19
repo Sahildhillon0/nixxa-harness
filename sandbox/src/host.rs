@@ -10,7 +10,9 @@
 //! Background jobs are real host processes with the same limits as in the sandbox (how many run
 //! at once, a time limit, the last part of their output). On Unix each job is its own process
 //! group, and ending it kills the group; a process that leaves the group (`setsid`) escapes,
-//! which is one more way this mode isn't isolated. On Windows only the shell itself is killed.
+//! which is one more way this mode isn't isolated. On Windows each job, and each foreground
+//! command, is in a Job Object of its own (D-182), which nothing it starts can leave: ending
+//! it, or a foreground command finishing or timing out, kills the whole tree.
 //!
 //! Patches replace the file at once (a new file beside it, renamed over it, with its mode kept),
 //! and never through a symbolic link. Checkpoints (undo) live in a store on the host (see
@@ -20,9 +22,8 @@
 //! group of their own that ends with the sandbox, and without the hidden variables; see
 //! [`crate::lsp`]. They run the project's build scripts, which is as much as anything here can.
 //!
-//! The user's terminal (`ctrl+t`, Unix only) is the user's own shell in the root, on a PTY; see
-//! `host_terminal.rs`. On Windows there is none yet: it needs ConPTY (Stage 16), and
-//! [`Sandbox::open_terminal`] says so.
+//! The user's terminal (`ctrl+t`) is the user's own shell in the root, on a PTY (a ConPTY on
+//! Windows); see `host_terminal.rs`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,8 +45,13 @@ use nixxa_contracts::{
 
 use crate::JobLimits;
 use crate::checkpoint::{CheckpointConfig, Checkpoints};
+use crate::group::{self, Group};
+#[cfg(unix)]
+use crate::host_terminal as term;
 use crate::job::{End, Handles, Job, Table, Tail, no_such_job};
 use crate::lsp::{Files, Lsp, LspConfig, Spawn, Transport, on_path};
+#[cfg(windows)]
+use crate::windows::terminal as term;
 
 /// The time limit when the action asks for none.
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -70,7 +76,8 @@ pub struct HostConfig {
     pub hidden_env: Vec<String>,
     /// Limits on background jobs.
     pub jobs: JobLimits,
-    /// The user's shell for the terminal (the harness passes `$SHELL`); `/bin/sh` without one.
+    /// The user's shell for the terminal (the harness passes `$SHELL`); `/bin/sh` without one, and
+    /// on Windows Windows PowerShell unless it names a Windows program.
     pub shell: Option<PathBuf>,
     /// Where checkpoints (undo) are kept; `None` for none.
     pub checkpoints: Option<CheckpointConfig>,
@@ -86,18 +93,16 @@ pub struct HostSandbox {
     hidden_env: Vec<String>,
     job_limits: JobLimits,
     jobs: Mutex<Table>,
-    /// The shell pid of each running job (its process group on Unix), so dropping the sandbox
-    /// can kill them at once, even when the runtime is shutting down and no task runs again.
+    /// The group of each running job (its process group on Unix, its Job Object on Windows),
+    /// so dropping the sandbox can kill them at once, even when the runtime is shutting down
+    /// and no task runs again.
     running: Groups,
     events: broadcast::Sender<SandboxEvent>,
     /// The shell the terminal runs.
-    #[cfg_attr(not(unix), allow(dead_code))]
     shell: Option<PathBuf>,
     /// The open terminal, if any.
-    #[cfg(unix)]
-    terminal: crate::host_terminal::Slot,
+    terminal: term::Slot,
     /// The open services.
-    #[cfg(unix)]
     services: crate::host_service::Slot,
     checkpoints: Option<Checkpoints>,
     /// Numbers temporary files.
@@ -109,8 +114,8 @@ pub struct HostSandbox {
     repo_map: crate::repomap::Cache,
 }
 
-/// Shell pids of the running jobs, by job.
-type Groups = Arc<Mutex<HashMap<JobId, u32>>>;
+/// The running jobs' groups, by job.
+type Groups = Arc<Mutex<HashMap<JobId, Arc<Group>>>>;
 
 impl Drop for HostSandbox {
     /// The session is over: its jobs end with it. The groups are killed here, synchronously:
@@ -120,11 +125,10 @@ impl Drop for HostSandbox {
         if let Ok(jobs) = self.jobs.lock() {
             jobs.stop_all();
         }
-        let pids: Vec<u32> = self.running.lock().map(|running| running.values().copied().collect()).unwrap_or_default();
-        pids.into_iter().for_each(kill_group);
-        #[cfg(unix)]
-        crate::host_terminal::end_now(&self.terminal);
-        #[cfg(unix)]
+        let groups: Vec<Arc<Group>> =
+            self.running.lock().map(|running| running.values().cloned().collect()).unwrap_or_default();
+        groups.iter().for_each(|group| group.kill());
+        term::end_now(&self.terminal);
         crate::host_service::end_now(&self.services);
     }
 }
@@ -151,9 +155,7 @@ impl HostSandbox {
             running: Groups::default(),
             events: broadcast::channel(crate::events::CAPACITY).0,
             shell: config.shell,
-            #[cfg(unix)]
-            terminal: crate::host_terminal::Slot::default(),
-            #[cfg(unix)]
+            terminal: term::Slot::default(),
             services: crate::host_service::Slot::default(),
             checkpoints,
             temp: std::sync::atomic::AtomicU64::new(0),
@@ -333,8 +335,6 @@ impl HostSandbox {
         let limit = timeout_ms.map_or(limits.default_timeout, Duration::from_millis).min(limits.max_timeout);
         let mut shell = shell(command);
         shell.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        #[cfg(unix)]
-        shell.process_group(0);
         for name in &self.hidden_env {
             shell.env_remove(name);
         }
@@ -380,14 +380,47 @@ impl HostSandbox {
         for name in &self.hidden_env {
             shell.env_remove(name);
         }
-        let mut child = match shell.spawn() {
-            Ok(child) => child,
+        // On Windows the command and what it starts are one Job Object (D-182), killed once the
+        // shell has exited and its leftovers have had `LINGER` to finish their output (so a
+        // child left holding the output can't keep the command waiting), or when the future is
+        // dropped by a timeout or an interrupt.
+        #[cfg(windows)]
+        let spawned = group::spawn(&mut shell).map(|(child, tree)| (child, Some(tree)));
+        #[cfg(not(windows))]
+        let spawned = shell.spawn().map(|child| (child, None::<Group>));
+        let (mut child, tree) = match spawned {
+            Ok(spawned) => spawned,
             Err(err) => return Ok(failed(format!("couldn't start the shell: {err}"))),
         };
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             return Err(SandboxError::Other("the command's output wasn't captured".into()));
         };
-        let run = async { tokio::join!(capped(stdout), capped(stderr), child.wait()) };
+        let run = async {
+            let reading = async { tokio::join!(capped(stdout), capped(stderr)) };
+            tokio::pin!(reading);
+            let mut read = None;
+            let status = tokio::select! {
+                status = child.wait() => status,
+                output = &mut reading => {
+                    read = Some(output);
+                    child.wait().await
+                }
+            };
+            let (stdout, stderr) = match read {
+                Some(output) => output,
+                None => match tokio::time::timeout(LINGER, &mut reading).await {
+                    Ok(output) => output,
+                    Err(_) => {
+                        // Without a group (Unix here) this waits for the leftovers, as before.
+                        if let Some(tree) = &tree {
+                            tree.kill();
+                        }
+                        reading.await
+                    }
+                },
+            };
+            (stdout, stderr, status)
+        };
         let (stdout, stderr, status) = tokio::time::timeout(limit, run).await.map_err(|_| SandboxError::Timeout)?;
         let status = status.map_err(|err| SandboxError::Other(format!("waiting for the command: {err}")))?;
         Ok(Outcome::Exec { exit_code: status.code(), stdout, stderr })
@@ -400,12 +433,13 @@ struct HostSpawn {
     hidden_env: Vec<String>,
 }
 
-/// A language server: ending it kills its process group.
-struct HostServer(Child);
+/// A language server: ending it kills its group.
+struct HostServer(Child, Group);
 
 impl Drop for HostServer {
     fn drop(&mut self) {
-        kill_job(&mut self.0);
+        self.1.kill();
+        let _ = self.0.start_kill();
     }
 }
 
@@ -425,16 +459,14 @@ impl Spawn for HostSpawn {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        #[cfg(unix)]
-        server.process_group(0);
         for name in &self.hidden_env {
             server.env_remove(name);
         }
-        let mut child = server.spawn().map_err(|err| err.to_string())?;
+        let (mut child, group) = group::spawn(&mut server).map_err(|err| err.to_string())?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err("its pipes were not opened".into());
         };
-        Ok(Transport { reader: Box::new(stdout), writer: Box::new(stdin), guard: Box::new(HostServer(child)) })
+        Ok(Transport { reader: Box::new(stdout), writer: Box::new(stdin), guard: Box::new(HostServer(child, group)) })
     }
 }
 
@@ -496,14 +528,15 @@ async fn run_job(
 ) -> SandboxEvent {
     let started = Instant::now();
     let Handles { mut stop, done } = handles;
-    let mut child = match shell.spawn() {
-        Ok(child) => child,
+    let (mut child, group) = match group::spawn(&mut shell) {
+        Ok(spawned) => spawned,
         Err(err) => {
             return job.finish(done, End::Failed(format!("couldn't start the shell: {err}")), started.elapsed());
         }
     };
-    if let (Some(pid), Ok(mut running)) = (child.id(), running.lock()) {
-        running.insert(job.id.clone(), pid);
+    let group = Arc::new(group);
+    if let Ok(mut running) = running.lock() {
+        running.insert(job.id.clone(), Arc::clone(&group));
     }
     let out = tokio::spawn(keep_last(child.stdout.take(), Arc::clone(&job.stdout)));
     let err = tokio::spawn(keep_last(child.stderr.take(), Arc::clone(&job.stderr)));
@@ -521,7 +554,8 @@ async fn run_job(
     if matches!(end, End::Exited(_)) {
         drained = tokio::time::timeout(LINGER, &mut collect).await.is_ok();
     }
-    kill_job(&mut child);
+    group.kill();
+    let _ = child.start_kill();
     let _ = child.wait().await;
     if let Ok(mut running) = running.lock() {
         running.remove(&job.id);
@@ -530,25 +564,6 @@ async fn run_job(
         aborts.iter().for_each(|task| task.abort());
     }
     job.finish(done, end, started.elapsed())
-}
-
-/// Kills a job's process group (Unix) or its shell (elsewhere).
-fn kill_job(child: &mut Child) {
-    if let Some(pid) = child.id() {
-        kill_group(pid);
-    }
-    let _ = child.start_kill();
-}
-
-/// Kills the process group led by the shell `pid`. Elsewhere than Unix there is no group to
-/// kill: the shell itself is killed through its `Child` (`kill_on_drop` covers a quit).
-fn kill_group(pid: u32) {
-    #[cfg(unix)]
-    if let Some(group) = rustix::process::Pid::from_raw(pid as i32) {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 /// Reads a stream to its end into `tail`.
@@ -615,10 +630,10 @@ impl Sandbox for HostSandbox {
             isolated: false,
             network: NetworkAccess::Unrestricted,
             jobs: true,
-            terminal: cfg!(unix),
+            terminal: true,
             checkpoints: self.checkpoints.is_some(),
             lsp: true,
-            services: cfg!(unix),
+            services: true,
             actions: SandboxActionKind::ALL.to_vec(),
         }
     }
@@ -641,25 +656,13 @@ impl Sandbox for HostSandbox {
         crate::host_terminal::open(&self.terminal, &self.root, &shell, &self.hidden_env, size)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     async fn open_terminal(&self, size: TerminalSize) -> Result<OpenTerminal, SandboxError> {
-        let _ = size;
-        Err(SandboxError::Unsupported(
-            "the terminal isn't available on Windows yet: it needs ConPTY, which comes with Stage 16".into(),
-        ))
+        crate::windows::terminal::open_host(&self.terminal, &self.root, self.shell.as_ref(), &self.hidden_env, size)
     }
 
-    #[cfg(unix)]
     async fn start_service(&self, spec: ServiceSpec) -> Result<OpenService, SandboxError> {
         crate::host_service::open(&self.services, &self.root, &self.hidden_env, spec)
-    }
-
-    #[cfg(not(unix))]
-    async fn start_service(&self, spec: ServiceSpec) -> Result<OpenService, SandboxError> {
-        let _ = spec;
-        Err(SandboxError::Unsupported(
-            "services aren't available on Windows yet: they come with the host backend's Stage 16 work".into(),
-        ))
     }
 
     fn subscribe(&self) -> BoxStream<'static, SandboxEvent> {
@@ -746,9 +749,7 @@ impl Sandbox for HostSandbox {
         for job in stopped {
             job.wait().await;
         }
-        #[cfg(unix)]
-        crate::host_terminal::end(&self.terminal, "the sandbox was reset").await;
-        #[cfg(unix)]
+        term::end(&self.terminal, "the sandbox was reset").await;
         crate::host_service::end(&self.services, "the sandbox was reset").await;
         self.lsp.stop().await;
         // A running foreground command is killed when its future is dropped.
@@ -1077,7 +1078,7 @@ mod tests {
     }
 
     /// Reads a terminal's events until its output contains `want` (10 s at most).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     async fn shown(open: &mut nixxa_contracts::OpenTerminal, want: &str) -> String {
         use futures::StreamExt;
         let mut seen = String::new();
@@ -1151,13 +1152,83 @@ mod tests {
         assert!(gone, "the terminal's shell {} outlived the session", pid.as_raw_nonzero());
     }
 
-    #[cfg(not(unix))]
+    /// The Windows terminal (D-183): the user's shell (here `cmd`) on a pseudo console, in the
+    /// root, without the hidden variables.
+    #[cfg(windows)]
     #[tokio::test]
-    async fn there_is_no_terminal_on_windows_and_it_says_why() {
-        let sandbox = host(&scratch());
-        assert!(!sandbox.capabilities().terminal);
-        let err = sandbox.open_terminal(SIZE).await.map(|_| ()).unwrap_err();
-        assert!(matches!(&err, SandboxError::Unsupported(why) if why.contains("ConPTY")), "{err:?}");
+    async fn the_windows_terminal_hides_the_secret_variables_and_starts_in_the_root() {
+        let root = scratch();
+        let comspec = PathBuf::from(std::env::var_os("ComSpec").expect("ComSpec"));
+        let sandbox = HostSandbox::new(HostConfig {
+            root: root.clone(),
+            hidden_env: vec!["PROCESSOR_REVISION".into()],
+            jobs: JobLimits::default(),
+            shell: Some(comspec),
+            checkpoints: None,
+            lsp: LspConfig::default(),
+        })
+        .expect("host sandbox");
+        let mut open = sandbox.open_terminal(SIZE).await.expect("open");
+        open.terminal
+            .write(b"echo [%PROCESSOR_REVISION%]> seen.txt& cd >> seen.txt& echo done-%COMPUTERNAME:~0,0%4\r")
+            .await
+            .unwrap();
+        shown(&mut open, "done-4").await;
+        let seen = std::fs::read_to_string(root.join("seen.txt")).unwrap();
+        let root = crate::winplan::plain_dir(&sandbox.root);
+        assert_eq!(seen, format!("[%PROCESSOR_REVISION%]\r\n{}\r\n", root.display()));
+    }
+
+    /// Quitting ends the terminal's shell and what it started, even with its handle leaked.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_terminal_ends_when_the_app_quits() {
+        let root = scratch();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let tick = root.join("tick.txt");
+        runtime.block_on(async {
+            let sandbox = HostSandbox::new(HostConfig {
+                root: root.clone(),
+                hidden_env: Vec::new(),
+                jobs: JobLimits::default(),
+                shell: std::env::var_os("ComSpec").map(PathBuf::from),
+                checkpoints: None,
+                lsp: LspConfig::default(),
+            })
+            .expect("host sandbox");
+            let mut open = sandbox.open_terminal(SIZE).await.expect("open");
+            // A child that appends to a file for ever, started in the background.
+            open.terminal.write(b"start /b cmd /d /c \"for /l %i in (0,0,1) do @echo x>> tick.txt\" & echo ready-%COMPUTERNAME:~0,0%6\r").await.unwrap();
+            shown(&mut open, "ready-6").await;
+            std::mem::forget(open);
+            drop(sandbox);
+        });
+        drop(runtime);
+        std::thread::sleep(Duration::from_millis(500));
+        let len = || std::fs::metadata(&tick).map(|m| m.len()).unwrap_or(0);
+        let before = len();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(len(), before, "a process the terminal started outlived the session");
+    }
+
+    /// A foreground command's background child dies with it, so it can't keep the command
+    /// waiting on its output until the time limit (D-182).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_windows_command_ends_with_its_tree() {
+        let root = scratch();
+        let sandbox = host(&root);
+        let started = Instant::now();
+        let action = SandboxAction::Exec {
+            command: "start /b ping -n 30 127.0.0.1 & echo quick".into(),
+            cwd: None,
+            timeout_ms: Some(20_000),
+            background: false,
+        };
+        let observation = sandbox.execute(ActionId::new("t"), action).await.expect("execute");
+        let Outcome::Exec { stdout, .. } = observation.outcome else { panic!("expected exec") };
+        assert!(stdout.contains("quick"), "{stdout}");
+        assert!(started.elapsed() < Duration::from_secs(10), "the command waited for its child");
     }
 
     #[cfg(unix)]

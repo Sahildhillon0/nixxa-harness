@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use nixxa_contracts::{ActionId, Outcome, Sandbox, SandboxAction};
+use nixxa_contracts::{ActionId, OpenTerminal, Outcome, Sandbox, SandboxAction, TerminalEvent, TerminalSize};
 use nixxa_sandbox::JobLimits;
 use nixxa_sandbox::windows::{WindowsConfig, WindowsSandbox};
 
@@ -139,4 +139,57 @@ async fn stopping_a_job_kills_the_processes_it_started() {
     let after = len();
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert_eq!(len(), after, "a process the job started kept running after the job was stopped");
+}
+
+/// Reads a terminal's events until its output contains `want` (20 s at most).
+async fn shown(events: &mut futures::stream::BoxStream<'static, TerminalEvent>, want: &str) -> String {
+    use futures::StreamExt;
+    let mut seen = String::new();
+    let wait = async {
+        while !seen.contains(want) {
+            match events.next().await {
+                Some(TerminalEvent::Output(bytes)) => seen.push_str(&String::from_utf8_lossy(&bytes)),
+                other => panic!("the terminal ended before {want:?}: {other:?} after {seen:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), wait).await.unwrap_or_else(|_| panic!("no {want:?}"));
+    seen
+}
+
+/// The `ctrl+t` terminal (D-183) is in the container like the commands: it can't read outside
+/// the workspace, doesn't see a hidden variable, says it is the sandbox, and what it started
+/// ends when it is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_terminal_is_confined_like_the_commands() {
+    let workspace = Scratch::new("term");
+    let outside = Scratch::new("term-outside");
+    let secret = outside.0.join("secret.txt");
+    std::fs::write(&secret, "outside-secret").expect("write outside");
+    let sandbox = sandbox(&workspace.0, vec!["PROCESSOR_REVISION".into()]);
+    let OpenTerminal { terminal, mut events } =
+        sandbox.open_terminal(TerminalSize { cols: 100, rows: 30 }).await.expect("open the terminal");
+    let line = format!(
+        "type \"{}\" > read.txt 2>&1& echo [%PROCESSOR_REVISION%]> env.txt& start /b cmd /d /c \"for /l %i in (0,0,1) do @echo x>> tick.txt\"& echo ready-^7\r",
+        secret.display()
+    );
+    terminal.write(line.as_bytes()).await.expect("write");
+    let seen = shown(&mut events, "ready-7").await;
+    assert!(seen.contains("sandbox "), "the prompt must say it is the sandbox: {seen:?}");
+    let read = std::fs::read_to_string(workspace.0.join("read.txt")).unwrap_or_default();
+    assert!(!read.contains("outside-secret"), "the terminal read a file outside the workspace: {read}");
+    assert_eq!(std::fs::read_to_string(workspace.0.join("env.txt")).unwrap().trim(), "[%PROCESSOR_REVISION%]");
+
+    let tick = workspace.0.join("tick.txt");
+    let len = || std::fs::metadata(&tick).map(|m| m.len()).unwrap_or(0);
+    let started = std::time::Instant::now();
+    while len() == 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "the background child never wrote");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    terminal.close().await.expect("close");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let after = len();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(len(), after, "a process the terminal started outlived it");
 }

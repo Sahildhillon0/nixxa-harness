@@ -913,18 +913,12 @@ pub(crate) struct Frontend {
 
 enum Display {
     Local(ratatui::Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>),
-    // Made only by the Unix service until Stage 16.
-    #[cfg_attr(not(unix), allow(dead_code))]
     Service(ratatui::Terminal<crate::serve::ServiceScreen>),
 }
 
 enum Input {
     Local(EventStream),
-    #[cfg_attr(not(unix), allow(dead_code))]
-    Service {
-        events: mpsc::UnboundedReceiver<TermEvent>,
-        stop: mpsc::UnboundedReceiver<()>,
-    },
+    Service { events: mpsc::UnboundedReceiver<TermEvent>, stop: mpsc::UnboundedReceiver<()> },
 }
 
 impl Frontend {
@@ -939,7 +933,6 @@ impl Frontend {
     }
 
     /// The service's engine: a virtual screen sent to the client, and the client's input.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn service(side: crate::serve::Side) -> io::Result<Self> {
         Ok(Self {
             display: Display::Service(ratatui::Terminal::new(side.screen)?),

@@ -24,8 +24,14 @@
 //!
 //! File actions, undo and the repo map are done by the harness on the host, inside the
 //! workspace, by the same code as This directory (`HostSandbox`), with Windows' path tricks
-//! (`..`, drives, UNC, streams, device and 8.3 names) refused first. Language servers, the
-//! terminal and services are not offered: they would run outside the container.
+//! (`..`, drives, UNC, streams, device and 8.3 names) refused first. Language servers and
+//! services are not offered: they would run outside the container.
+//!
+//! The `ctrl+t` terminal (D-183) is `cmd.exe` in the container, on a pseudo console, with the
+//! commands' environment and limits but no CPU time limit, in a Job Object of its own that
+//! ends everything in it when the terminal closes. The console host that draws its screen is
+//! this process's child, outside the container: what the shell writes reaches it only as
+//! console traffic, as it would reach any console window.
 //!
 //! The workspace's ACL entry is taken off and the profile deleted when the last sandbox on it in
 //! this process is dropped (two tabs share one); a run that is killed leaves both behind until
@@ -36,6 +42,13 @@
 // The only `unsafe` in the workspace (D-174): Win32 has no safe AppContainer or Job Object API.
 #[allow(unsafe_code)]
 mod container;
+// The Job Object every This-directory command runs in (D-182): Win32 too.
+#[allow(unsafe_code)]
+pub(crate) mod tree;
+// The pseudo console the `ctrl+t` terminal runs on (D-183): Win32 too.
+#[allow(unsafe_code)]
+pub(crate) mod pty;
+pub(crate) mod terminal;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,8 +59,8 @@ use futures::stream::BoxStream;
 use tokio::sync::broadcast;
 
 use nixxa_contracts::{
-    ActionId, CheckpointId, JobId, NetworkAccess, Observation, Outcome, Protection, Sandbox, SandboxAction,
-    SandboxActionKind, SandboxCapabilities, SandboxError, SandboxEvent, WorkspaceDiff,
+    ActionId, CheckpointId, JobId, NetworkAccess, Observation, OpenTerminal, Outcome, Protection, Sandbox,
+    SandboxAction, SandboxActionKind, SandboxCapabilities, SandboxError, SandboxEvent, TerminalSize, WorkspaceDiff,
 };
 
 use crate::JobLimits;
@@ -91,6 +104,10 @@ pub struct WindowsConfig {
 pub struct WindowsSandbox {
     files: HostSandbox,
     container: Arc<Container>,
+    /// The workspace, canonical: where the terminal opens.
+    root: PathBuf,
+    /// The open terminal, if any.
+    terminal: terminal::Slot,
     hidden_env: Vec<String>,
     job_limits: JobLimits,
     jobs: Mutex<Table>,
@@ -110,6 +127,7 @@ impl Drop for WindowsSandbox {
         if let Ok(jobs) = self.jobs.lock() {
             jobs.stop_all();
         }
+        terminal::end_now(&self.terminal);
     }
 }
 
@@ -131,6 +149,8 @@ impl WindowsSandbox {
         Ok(Self {
             files,
             container: Arc::new(container),
+            root,
+            terminal: terminal::Slot::default(),
             hidden_env: config.hidden_env,
             job_limits: config.jobs,
             jobs: Mutex::new(Table::new(config.jobs.max_running as usize, config.jobs.output_cap as usize, "")),
@@ -249,7 +269,7 @@ impl Sandbox for WindowsSandbox {
             isolated: true,
             network: NetworkAccess::Unrestricted,
             jobs: true,
-            terminal: false,
+            terminal: true,
             checkpoints: files.checkpoints,
             lsp: false,
             services: false,
@@ -303,6 +323,7 @@ impl Sandbox for WindowsSandbox {
         for job in stopped {
             job.wait().await;
         }
+        terminal::end(&self.terminal, "the sandbox was reset").await;
         self.files.reset().await
     }
 
@@ -316,6 +337,14 @@ impl Sandbox for WindowsSandbox {
 
     async fn diff(&self, from: &CheckpointId, to: Option<&CheckpointId>) -> Result<WorkspaceDiff, SandboxError> {
         self.files.diff(from, to).await
+    }
+
+    async fn open_terminal(&self, size: TerminalSize) -> Result<OpenTerminal, SandboxError> {
+        let mut env = self.env();
+        // Says where the shell is, as the Linux sandbox's `PS1` does.
+        env.push(("PROMPT".into(), "sandbox $P$G".into()));
+        let (container, root) = (Arc::clone(&self.container), self.root.clone());
+        terminal::open(&self.terminal, size, move |size| container.spawn_terminal(&root, &env, size))
     }
 
     /// File actions to protected paths fail; commands aren't stopped (see the module docs).

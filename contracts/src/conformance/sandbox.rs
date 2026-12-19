@@ -519,6 +519,51 @@ async fn wait_output(events: &mut BoxStream<'static, TerminalEvent>, want: &str,
     }
 }
 
+/// What makes the shell print the terminal's size: `stty size` (`rows cols`), or on Windows,
+/// where neither PowerShell nor `cmd` has it, `mode con` (`Lines: rows` ... `Columns: cols`).
+const SIZE_QUERY: &[u8] = if cfg!(windows) { b"mode con\r" } else { b"stty size\r" };
+
+/// Waits for [`SIZE_QUERY`]'s answer for `rows` by `cols`. A Windows console sends runs of
+/// spaces as cursor moves, so there it is looked for with escape sequences and white space
+/// taken out (and in English: `mode` speaks the system's language).
+async fn wait_size(events: &mut BoxStream<'static, TerminalEvent>, rows: u16, cols: u16, rule: &str) {
+    if !cfg!(windows) {
+        return wait_output(events, &format!("{rows} {cols}"), rule).await;
+    }
+    let want = [format!("Lines:{rows}"), format!("Columns:{cols}")];
+    let mut deadline = timer(TERMINAL_PATIENCE);
+    let mut seen = Vec::new();
+    while !want.iter().all(|want| compact(&seen).contains(want.as_str())) {
+        match futures::future::select(events.next(), &mut deadline).await {
+            Either::Left((Some(TerminalEvent::Output(bytes)), _)) => seen.extend(bytes),
+            Either::Left((Some(TerminalEvent::Closed { reason }), _)) => {
+                panic!("{rule}: the terminal ended ({reason}) before showing {want:?}")
+            }
+            Either::Left((None, _)) => panic!("{rule}: the terminal's events ended before showing {want:?}"),
+            Either::Right(_) => panic!("{rule}: no {want:?} in the terminal's output ({:?})", compact(&seen)),
+        }
+    }
+}
+
+/// `bytes` as text without escape sequences (`ESC [ ... final`, `ESC ] ... BEL`) or white space.
+fn compact(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.next() {
+                Some('[') => while chars.next().is_some_and(|c| !('\x40'..='\x7e').contains(&c)) {},
+                Some(']') => while chars.next().is_some_and(|c| c != '\x07') {},
+                _ => {}
+            }
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Reads `events` until [`TerminalEvent::Closed`] and the end of the stream; returns the reason.
 async fn wait_closed(events: &mut BoxStream<'static, TerminalEvent>, rule: &str) -> String {
     let mut deadline = timer(TERMINAL_PATIENCE);
@@ -562,11 +607,11 @@ async fn terminal_echoes_and_reports_its_size(sandbox: &dyn Sandbox) {
     let OpenTerminal { terminal, mut events } = open(sandbox, rule).await;
     terminal.write(b"echo nixxa-terminal\r").await.expect("write to the terminal");
     wait_output(&mut events, "nixxa-terminal", rule).await;
-    terminal.write(b"stty size\r").await.expect("write to the terminal");
-    wait_output(&mut events, "24 80", "`stty size` must report the terminal's size").await;
+    terminal.write(SIZE_QUERY).await.expect("write to the terminal");
+    wait_size(&mut events, 24, 80, "the shell must see the terminal's size").await;
     terminal.resize(TerminalSize { cols: 100, rows: 30 }).await.expect("resize the terminal");
-    terminal.write(b"stty size\r").await.expect("write to the terminal");
-    wait_output(&mut events, "30 100", "`stty size` must report the size after a resize").await;
+    terminal.write(SIZE_QUERY).await.expect("write to the terminal");
+    wait_size(&mut events, 30, 100, "the shell must see the size after a resize").await;
     terminal.close().await.expect("close the terminal");
     wait_closed(&mut events, "closing a terminal must end it").await;
 }
@@ -639,8 +684,14 @@ async fn reset_ends_the_terminal(sandbox: &dyn Sandbox) {
 
 // ---- Services ----
 
-/// The program every service scenario starts: it writes its input back.
+/// The program every service scenario starts: it writes its input back, a line at a time. On
+/// Windows, which has no `cat`, Windows PowerShell does it.
 fn cat() -> ServiceSpec {
+    if cfg!(windows) {
+        let echo = "while ($null -ne ($l = [Console]::In.ReadLine())) { [Console]::Out.WriteLine($l); [Console]::Out.Flush() }";
+        let args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", echo];
+        return ServiceSpec { program: "powershell".into(), args: args.map(String::from).to_vec(), env: vec![] };
+    }
     ServiceSpec { program: "cat".into(), args: vec![], env: vec![] }
 }
 

@@ -62,7 +62,7 @@ const _: () = {
 const PROFILE_EXISTS: i32 = 0x8007_00B7_u32 as i32;
 
 /// A NUL-terminated UTF-16 string.
-fn wide(s: &OsStr) -> Vec<u16> {
+pub(super) fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
@@ -78,7 +78,7 @@ fn win32(what: &str, code: u32) -> io::Result<()> {
     }
 }
 
-fn check(what: &str, ok: i32) -> io::Result<()> {
+pub(super) fn check(what: &str, ok: i32) -> io::Result<()> {
     if ok != 0 { Ok(()) } else { Err(io::Error::other(format!("{what}: {}", io::Error::last_os_error()))) }
 }
 
@@ -311,6 +311,21 @@ impl Container {
             stderr: reader(stderr_read),
         })
     }
+
+    /// Starts `cmd.exe` on a pseudo console in `cwd`, inside the container and a new Job Object
+    /// with the commands' limits but no CPU time limit (the terminal is the user's, D-183).
+    pub(crate) fn spawn_terminal(
+        &self,
+        cwd: &Path,
+        env: &[(String, String)],
+        size: super::pty::Size,
+    ) -> io::Result<(super::pty::Session, super::tree::Tree)> {
+        let env = winplan::env_block(env).map_err(io::Error::other)?;
+        let job = job(JobPlan::for_terminal())?;
+        let line = format!("{} /d /k", winplan::quote_arg(&self.cmd).map_err(io::Error::other)?);
+        let session = super::pty::spawn(&line, cwd, &env, size, &job, Some(self.sid.0))?;
+        Ok((session, super::tree::Tree::with_job(job)))
+    }
 }
 
 impl Drop for Container {
@@ -431,10 +446,10 @@ fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
 }
 
 /// A process-thread attribute list, deleted on drop.
-struct Attributes(Vec<u8>);
+pub(super) struct Attributes(Vec<u8>);
 
 impl Attributes {
-    fn new(count: u32) -> io::Result<Self> {
+    pub(super) fn new(count: u32) -> io::Result<Self> {
         let mut size = 0usize;
         // SAFETY: the documented size query: a null list fails and fills in `size`.
         unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
@@ -446,12 +461,12 @@ impl Attributes {
         Ok(Self(buffer))
     }
 
-    fn list(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    pub(super) fn list(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.0.as_ptr().cast_mut().cast()
     }
 
     /// Sets one attribute; `value` must outlive the CreateProcessW call.
-    fn set(&self, attribute: usize, value: *const c_void, size: usize) -> io::Result<()> {
+    pub(super) fn set(&self, attribute: usize, value: *const c_void, size: usize) -> io::Result<()> {
         // SAFETY: an initialised list; the caller keeps `value` alive until the process starts.
         check("setting the command's attributes", unsafe {
             UpdateProcThreadAttribute(self.list(), 0, attribute, value, size, null_mut(), null())
