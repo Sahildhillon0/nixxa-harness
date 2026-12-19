@@ -69,6 +69,9 @@ export default function NavCapsule() {
               {label}
             </a>
           ))}
+          <a href="/docs" className="capsule-link" onClick={() => setOpen(false)}>
+            Docs
+          </a>
         </div>
         <a className="capsule-cta" href="#install">
           Get started

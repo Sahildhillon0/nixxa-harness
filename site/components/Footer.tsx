@@ -10,6 +10,7 @@ export default function Footer() {
             <strong>Nixxa</strong> · MIT · a sandboxed, terminal-native AI agent harness
           </span>
           <div className="foot-links">
+            <a href="/docs">Docs</a>
             <a href="https://github.com/Sahildhillon0/nixxa-harness">GitHub</a>
             <a href="https://github.com/Sahildhillon0/nixxa-harness/blob/main/CONTRIBUTING.md">Contributing</a>
             <a href="https://github.com/Sahildhillon0/nixxa-harness/blob/main/LICENSE">License</a>

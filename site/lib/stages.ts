@@ -23,6 +23,6 @@ export const stages: Stage[] = [
   { n: 14, name: "Policy, replay & audit", delivers: "LOCKED mode, per-source rules, budgets, replay, audit export", status: "done" },
   { n: 15, name: "Editor & CI", delivers: "Agent Client Protocol, GitHub Action / CI mode", status: "done" },
   { n: 16, name: "Every OS, memory, new UI", delivers: "macOS/Windows sandboxes, agent memory, one-column UI, Auto default", status: "in progress" },
-  { n: 17, name: "Hardening & release", delivers: "Config UX, packaging, v0.1.0", status: "planned" },
+  { n: 17, name: "Hardening & release", delivers: "nixxa doctor, installers and packages, docs site, v0.1.0", status: "in progress" },
   { n: 18, name: "Team", delivers: "Shared policy and budgets, org-wide audit logs, session sharing", status: "later" },
 ];
