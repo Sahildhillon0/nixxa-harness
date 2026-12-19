@@ -15,6 +15,7 @@ mod cloud;
 mod commands;
 mod config;
 mod copy;
+mod doctor;
 mod knowledge_view;
 mod logging;
 mod network;
@@ -73,6 +74,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if settings.doctor {
+        return if runtime.block_on(doctor::run(&settings)) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     if let Some(run) = &settings.run {
         return runtime.block_on(ci::run(run, &settings));
     }
