@@ -198,6 +198,8 @@ cargo install --locked --git https://github.com/$repo --tag v$version nixxa-harn
 
 Then run \`nixxa doctor\` to check the setup, and \`nixxa\` in a project folder.
 
+**Already have Nixxa?** Run \`nixxa update\`. Version 0.1.0 has no \`nixxa update\`: run the install command above once more, and from then on Nixxa tells you when a new release is out.
+
 The binaries aren't signed yet. On macOS the install script needs no extra step, but a
 downloaded archive is quarantined: run \`xattr -d com.apple.quarantine nixxa\` before the first
 start. On Windows, SmartScreen may warn the first time: choose More info, then Run anyway.
