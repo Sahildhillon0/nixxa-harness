@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import { useSectionSpy } from "@/lib/use-section-spy";
 
 const links = [
   ["#modules", "Modules"],
@@ -15,38 +17,36 @@ const links = [
   ["#install", "Install"],
 ] as const;
 
-export default function NavCapsule() {
-  const [active, setActive] = useState("modules");
-  const [open, setOpen] = useState(false);
+const spySections = links.map(([href]) => ({ id: href.slice(1) }));
 
-  useEffect(() => {
-    let ticking = false;
-    const onScroll = () => {
-      if (ticking) return;
-      ticking = true;
-      requestAnimationFrame(() => {
-        ticking = false;
-        const band = window.innerHeight * 0.25;
-        let best = "";
-        let bestDist = Infinity;
-        for (const [href] of links) {
-          const el = document.querySelector(href);
-          if (!el) continue;
-          const r = el.getBoundingClientRect();
-          if (r.bottom < 0 || r.top > window.innerHeight) continue;
-          const d = Math.abs(r.top - band);
-          if (d < bestDist) {
-            bestDist = d;
-            best = href.slice(1);
-          }
-        }
-        if (best) setActive(best);
-      });
-    };
-    onScroll();
-    window.addEventListener("scroll", onScroll, { passive: true });
-    return () => window.removeEventListener("scroll", onScroll);
-  }, []);
+const EASE = [0.22, 1, 0.36, 1] as const;
+
+export default function NavCapsule() {
+  const [open, setOpen] = useState(false);
+  const active = useSectionSpy(spySections, 0.25) ?? "modules";
+
+  const linkRow = (withPill: boolean) =>
+    links.map(([href, label]) => {
+      const isActive = active === href.slice(1);
+      return (
+        <a
+          key={href}
+          href={href}
+          className="capsule-link"
+          aria-current={isActive ? "true" : undefined}
+          onClick={() => setOpen(false)}
+        >
+          {withPill && isActive && (
+            <motion.span
+              layoutId="capsule-pill"
+              className="nav-pill"
+              transition={{ type: "spring", stiffness: 350, damping: 30 }}
+            />
+          )}
+          <span className="capsule-link-label">{label}</span>
+        </a>
+      );
+    });
 
   return (
     <header className="capsule-wrap">
@@ -57,35 +57,50 @@ export default function NavCapsule() {
           </span>
           <span className="capsule-word">NIXXA</span>
         </a>
-        <div className={`capsule-links${open ? " is-open" : ""}`}>
-          {links.map(([href, label]) => (
-            <a
-              key={href}
-              href={href}
-              className="capsule-link"
-              aria-current={active === href.slice(1) ? "true" : undefined}
-              onClick={() => setOpen(false)}
-            >
-              {label}
-            </a>
-          ))}
-          <a href="/docs" className="capsule-link" onClick={() => setOpen(false)}>
-            Docs
+
+        <div className="capsule-links capsule-links-desktop">
+          {linkRow(true)}
+          <a href="/docs" className="capsule-link">
+            <span className="capsule-link-label">Docs</span>
           </a>
         </div>
-        <a className="capsule-cta" href="#install">
+
+        <motion.a
+          className="capsule-cta"
+          href="#install"
+          whileHover={{ scale: 1.04 }}
+          whileTap={{ scale: 0.96 }}
+        >
           Get started
-        </a>
+        </motion.a>
+
         <button
           className="capsule-burger"
           aria-label={open ? "Close menu" : "Open menu"}
           aria-expanded={open}
-          onClick={() => setOpen((o) => !o)}
+          onClick={() => setOpen((value) => !value)}
         >
-          <span />
-          <span />
+          <motion.span animate={open ? { rotate: 45, y: 0 } : { rotate: 0, y: -3 }} />
+          <motion.span animate={open ? { rotate: -45, y: 0 } : { rotate: 0, y: 3 }} />
         </button>
       </nav>
+
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            className="capsule-menu"
+            initial={{ opacity: 0, y: -10, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.98 }}
+            transition={{ duration: 0.22, ease: EASE }}
+          >
+            {linkRow(false)}
+            <a href="/docs" className="capsule-link" onClick={() => setOpen(false)}>
+              Docs
+            </a>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </header>
   );
 }

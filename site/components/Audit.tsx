@@ -1,3 +1,7 @@
+import { ChainFlow } from "./motion/chain";
+import { TypeLine } from "./motion/terminal";
+import { MaskReveal, Reveal } from "./motion/core";
+
 const chain = [
   { label: "record", detail: "seq 1 · action · verdict · result" },
   { label: "SHA-256", detail: "each record carries the hash of the one before" },
@@ -27,39 +31,33 @@ export default function Audit() {
 
         <div className="chapter-main">
           <header className="chapter-head">
-            <h2 className="chapter-title">Every session, replayable and provable.</h2>
+            <h2 className="chapter-title">
+              <MaskReveal>Every session, replayable and provable.</MaskReveal>
+            </h2>
             <p className="chapter-lede">
               Press ctrl-s to list sessions, ctrl-v to replay one read-only, ctrl-e (or /export, or{" "}
               <code>nixxa --export &lt;session&gt;</code>) to write a hash-chained JSONL audit plus Markdown and HTML.
             </p>
           </header>
 
-          <div className="chain" aria-hidden="true">
-            {chain.map((c, i) => (
-              <span
-                key={i}
-                className={`chain-node${c.label === "SHA-256" ? " is-hash" : c.label === "seal" ? " is-seal" : ""}`}
-              >
-                <b>{c.label}</b>
-                <i>{c.detail}</i>
-              </span>
-            ))}
-          </div>
+          <ChainFlow nodes={chain} />
 
           <div className="two-col">
-            <div className="panel">
+            <Reveal className="panel">
               <h3 className="panel-title">What the export holds</h3>
               <ul className="tight">
                 {exportHolds.map((line) => (
                   <li key={line}>{line}</li>
                 ))}
               </ul>
-            </div>
+            </Reveal>
 
-            <div className="panel">
+            <Reveal className="panel" delay={0.08}>
               <h3 className="panel-title">Verify it</h3>
               <pre className="mini-code">
-                <code>nixxa --verify ~/exports/&lt;file&gt;.jsonl</code>
+                <code>
+                  <TypeLine text={"nixxa --verify ~/exports/<file>.jsonl"} />
+                </code>
               </pre>
               <p className="panel-note">
                 An edited, moved or removed line fails verification, and Nixxa says which line.
@@ -68,7 +66,7 @@ export default function Audit() {
                 The chain is unkeyed, so keep the head hash somewhere the file&apos;s holder can&apos;t change: a
                 ticket, a commit message, another system.
               </p>
-            </div>
+            </Reveal>
           </div>
         </div>
       </div>

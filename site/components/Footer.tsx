@@ -1,10 +1,18 @@
+import { Parallax } from "./motion/core";
+
+const letters = "NIXXA".split("");
+
 export default function Footer() {
   return (
     <footer className="foot">
       <div className="wrap">
-        <div className="foot-big" aria-hidden="true">
-          NIXXA
-        </div>
+        <Parallax speed={26} className="foot-big-wrap">
+          <div className="foot-big" aria-hidden="true">
+            {letters.map((letter, index) => (
+              <span key={`${letter}-${index}`}>{letter}</span>
+            ))}
+          </div>
+        </Parallax>
         <div className="foot-row">
           <span>
             <strong>Nixxa</strong> · MIT · a sandboxed, terminal-native AI agent harness

@@ -24,6 +24,45 @@ export function listDocs(): DocPage[] {
   return pages;
 }
 
+export type DocHeading = { id: string; text: string; depth: number };
+
+/** A page's h2/h3 headings, with the same ids the rendered HTML gets. */
+export function docHeadings(slug: string): DocHeading[] {
+  if (slug !== "index" && !listDocs().some((page) => page.slug === slug)) return [];
+  const source = read(slug === "index" ? "README.md" : `${slug}.md`);
+  const headings: DocHeading[] = [];
+  const used = new Map<string, number>();
+  let fence = false;
+  for (const line of source.split("\n")) {
+    if (/^\s*```/.test(line)) {
+      fence = !fence;
+      continue;
+    }
+    if (fence) continue;
+    const match = line.match(/^(#{2,3})\s+(.+)$/);
+    if (!match) continue;
+    const text = plainHeading(match[2].trim());
+    let id = anchor(text);
+    const seen = used.get(id) ?? 0;
+    used.set(id, seen + 1);
+    if (seen > 0) id = `${id}-${seen}`;
+    headings.push({ id, text, depth: match[1].length });
+  }
+  return headings;
+}
+
+/** Heading markdown reduced to the text a reader sees. */
+function plainHeading(markdown: string): string {
+  return markdown
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\*\*([^*]*)\*\*/g, "$1")
+    .replace(/\*([^*]*)\*/g, "$1")
+    .replace(/_([^_]*)_/g, "$1")
+    .replace(/<[^>]*>/g, "")
+    .trim();
+}
+
 /** A page's title (its first heading) and HTML; `null` when there is no such page. */
 export function renderDoc(slug: string): { title: string; html: string } | null {
   if (slug !== "index" && !listDocs().some((page) => page.slug === slug)) return null;

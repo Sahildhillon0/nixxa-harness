@@ -1,3 +1,7 @@
+import { CopyButton } from "./motion/surfaces";
+import { StaggerCode } from "./motion/code";
+import { MaskReveal, Reveal } from "./motion/core";
+
 const policySnippet = `protect = ["migrations/**"]
 never_send = ["vault"]
 deny_tools = ["github.*"]
@@ -34,7 +38,9 @@ export default function Policy() {
 
         <div className="chapter-main">
           <header className="chapter-head">
-            <h2 className="chapter-title">A repo can only make it stricter.</h2>
+            <h2 className="chapter-title">
+              <MaskReveal>A repo can only make it stricter.</MaskReveal>
+            </h2>
             <p className="chapter-lede">
               Rules come from two places: <code>AGENTS.md</code> in the repository (prose for the agent plus one
               fenced <code>nixxa-policy</code> TOML block Nixxa enforces) and your own <code>policy.toml</code>. Press
@@ -42,19 +48,46 @@ export default function Policy() {
             </p>
           </header>
 
+          <Reveal className="merge-strip" amount={0.2}>
+            <div className="merge-node">
+              <span className="merge-who">repo</span>
+              <b>AGENTS.md</b>
+              <i>nixxa-policy block</i>
+            </div>
+            <span className="merge-op" aria-hidden="true">
+              ∧
+            </span>
+            <div className="merge-node">
+              <span className="merge-who">you</span>
+              <b>policy.toml</b>
+              <i>your own rules</i>
+            </div>
+            <span className="merge-arrow" aria-hidden="true">
+              →
+            </span>
+            <div className="merge-node is-out">
+              <span className="merge-who">in force</span>
+              <b>the strictest wins</b>
+              <i>nothing can be loosened</i>
+            </div>
+          </Reveal>
+
           <div className="policy-grid">
-            <div className="policy-code">
+            <Reveal className="policy-code" amount={0.15}>
               <div className="code-head">
                 <span>AGENTS.md</span>
-                <span className="code-lang">nixxa-policy</span>
+                <span className="code-head-right">
+                  <span className="code-lang">nixxa-policy</span>
+                  <CopyButton text={policySnippet} alwaysVisible />
+                </span>
               </div>
               <pre>
-                <code>{policySnippet}</code>
+                <StaggerCode code={policySnippet} />
               </pre>
-            </div>
+            </Reveal>
 
             <div className="policy-side">
-              <div className="panel">
+              <Reveal className="panel" delay={0.08}>
                 <h3 className="panel-title">How layering works</h3>
                 <ul className="tight">
                   <li>The strictest rule wins. Every rule from every file applies.</li>
@@ -64,9 +97,9 @@ export default function Policy() {
                   </li>
                   <li>Nested <code>AGENTS.md</code> files are read too (up to 32, 8 levels deep).</li>
                 </ul>
-              </div>
+              </Reveal>
 
-              <div className="panel">
+              <Reveal className="panel" delay={0.16}>
                 <h3 className="panel-title">Budgets have no defaults</h3>
                 <p className="panel-note">
                   Only what you set limits a run. They&apos;re checked between actions, and at the limit the agent
@@ -80,7 +113,7 @@ export default function Policy() {
                     </div>
                   ))}
                 </div>
-              </div>
+              </Reveal>
             </div>
           </div>
         </div>

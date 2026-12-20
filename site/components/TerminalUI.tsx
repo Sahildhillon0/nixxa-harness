@@ -1,3 +1,6 @@
+import { TerminalPlay } from "./motion/terminal";
+import { MaskReveal, Reveal } from "./motion/core";
+
 const transcript: { kind: "user" | "act" | "ok" | "think"; text: string; meta?: string }[] = [
   { kind: "user", text: "Fix the failing test in db/ and run the suite" },
   { kind: "think", text: "reading the failing test first…" },
@@ -38,51 +41,24 @@ export default function TerminalUI() {
 
         <div className="chapter-main">
           <header className="chapter-head">
-            <h2 className="chapter-title">One column, like a conversation with a colleague.</h2>
+            <h2 className="chapter-title">
+              <MaskReveal>One column, like a conversation with a colleague.</MaskReveal>
+            </h2>
             <p className="chapter-lede">
               The transcript with each action as a one-line entry, the message box, and one status line with the
               isolation, the mode, the account and model, the sources and the budget.
             </p>
           </header>
 
-          <div
-            className="terminal"
-            role="img"
-            aria-label="Mock of Nixxa's terminal interface: a transcript of actions with a status bar"
-          >
-            <div className="terminal-bar">
-              <span className="t-dot" />
-              <span className="t-dot" />
-              <span className="t-dot" />
-              <span className="t-title">nixxa · ~/projects/nixxa-harness</span>
-            </div>
-
-            <div className="terminal-body">
-              {transcript.map((l, i) => (
-                <div key={i} className={`t-line t-${l.kind}`}>
-                  {l.kind === "user" && <span className="t-prompt">›</span>}
-                  {l.kind === "act" && <span className="t-mark">▸</span>}
-                  {l.kind === "ok" && <span className="t-mark t-mark-ok">✓</span>}
-                  {l.kind === "think" && <span className="t-mark">…</span>}
-                  <span className="t-text">{l.text}</span>
-                  {l.meta && <span className="t-meta">{l.meta}</span>}
-                </div>
-              ))}
-              <div className="t-line t-input">
-                <span className="t-prompt">›</span>
-                <span className="t-caret" />
-              </div>
-            </div>
-
-            <div className="terminal-status">
-              {statusBar.map((s) => (
-                <span key={s}>{s}</span>
-              ))}
-            </div>
-          </div>
+          <TerminalPlay
+            title="nixxa · ~/projects/nixxa-harness"
+            lines={transcript}
+            status={statusBar}
+            ariaLabel="Mock of Nixxa's terminal interface: a transcript of actions with a status bar"
+          />
 
           <div className="two-col">
-            <div className="panel">
+            <Reveal className="panel">
               <h3 className="panel-title">Network control (ctrl+n)</h3>
               <div className="keys">
                 {netKeys.map(([k, v]) => (
@@ -96,9 +72,9 @@ export default function TerminalUI() {
                 The panel lists recent requests, allowed and blocked; the status bar shows <code>net: off</code>,{" "}
                 <code>net: N domains</code> or <code>net: OPEN</code>.
               </p>
-            </div>
+            </Reveal>
 
-            <div className="panel">
+            <Reveal className="panel" delay={0.08}>
               <h3 className="panel-title">Your history, in SQLite</h3>
               <div className="keys">
                 {historyKeys.map(([k, v]) => (
@@ -111,7 +87,7 @@ export default function TerminalUI() {
               <p className="panel-note">
                 A resumed session runs where you choose; the agent is told the workspace may have changed.
               </p>
-            </div>
+            </Reveal>
           </div>
         </div>
       </div>

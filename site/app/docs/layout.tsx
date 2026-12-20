@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { listDocs } from "@/lib/docs";
 import DocsNav from "@/components/DocsNav";
+import { ReadingProgress } from "@/components/motion/docs";
 
 export default function DocsLayout({ children }: { children: React.ReactNode }) {
   const pages = listDocs();
@@ -19,6 +20,7 @@ export default function DocsLayout({ children }: { children: React.ReactNode }) 
             GitHub ↗
           </a>
         </div>
+        <ReadingProgress />
       </header>
       <div className="wrap docs-shell">
         <DocsNav pages={pages.map(({ slug, title }) => ({ slug, title }))} />

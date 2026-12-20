@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
+import { CursorGlow, MotionProvider, ScrollProgress } from "@/components/motion/ambient";
 
 export const metadata: Metadata = {
   title: "Nixxa — a sandboxed, terminal-native AI agent harness",
@@ -19,7 +20,13 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body>
+        <MotionProvider>
+          <CursorGlow />
+          <ScrollProgress />
+          <div className="site">{children}</div>
+        </MotionProvider>
+      </body>
     </html>
   );
 }

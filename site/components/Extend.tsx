@@ -1,3 +1,6 @@
+import { TiltCard } from "./motion/surfaces";
+import { MaskReveal, Reveal } from "./motion/core";
+
 const acpJson = `{
   "agent_servers": {
     "Nixxa": {
@@ -37,7 +40,9 @@ export default function Extend() {
 
         <div className="chapter-main">
           <header className="chapter-head">
-            <h2 className="chapter-title">An editor, a pipeline, a script.</h2>
+            <h2 className="chapter-title">
+              <MaskReveal>An editor, a pipeline, a script.</MaskReveal>
+            </h2>
             <p className="chapter-lede">
               The same engine runs in your terminal, inside an editor that speaks ACP, and headless in CI. What
               changes is who holds the keyboard &mdash; not the sandbox, the policy or the audit log.
@@ -45,87 +50,91 @@ export default function Extend() {
           </header>
 
           <div className="extend-grid">
-            <article className="panel extend-card" style={{ alignSelf: "start" }}>
-              <div className="extend-head">
-                <h3 className="panel-title">Editor &middot; ACP</h3>
-                <span className="badge">stdio</span>
-              </div>
-              <p className="panel-note">
-                <code>nixxa acp</code> runs Nixxa as an Agent Client Protocol agent. Your editor starts it as
-                a child process and talks newline-delimited JSON-RPC 2.0 over stdin and stdout (ACP version 1).
-                Approvals arrive as the editor&apos;s permission requests, changes as diffs, plans as a plan
-                list.
-              </p>
-              <p className="panel-note">
-                <b>The editor never writes.</b> Every write happens inside Nixxa&apos;s sandbox, which mounts
-                the session directory; the editor just sees files change on disk.
-              </p>
-              <div className="code-block">
-                <div className="code-head">
-                  <span>Zed &middot; agent_servers</span>
-                  <span className="code-lang">json</span>
+            <TiltCard className="tilt-panel">
+              <article className="panel extend-card">
+                <div className="extend-head">
+                  <h3 className="panel-title">Editor &middot; ACP</h3>
+                  <span className="badge">stdio</span>
                 </div>
-                <pre>
-                  <code>{acpJson}</code>
-                </pre>
-              </div>
-              <p className="panel-note">
-                Every ACP editor needs the same three things: command <code>nixxa</code>, argument{" "}
-                <code>acp</code>, and optionally a provider key plus <code>NIXXA_MODEL</code> in the
-                environment. <code>nixxa acp --fake</code> checks the wiring with no key and no network. The
-                entry above follows Zed&apos;s External Agents format; Nixxa has not been tested in Zed yet.
-              </p>
-            </article>
-
-            <article className="panel extend-card">
-              <div className="extend-head">
-                <h3 className="panel-title">CI &middot; GitHub Action</h3>
-                <span className="badge">headless</span>
-              </div>
-              <p className="panel-note">
-                <code>nixxa run --ci</code> runs one unattended turn: no TUI, no history, no questions. It
-                works in the sandbox, then writes an event log, a verifiable audit log, a patch and a summary.
-                The composite action opens a pull request with the patch.
-              </p>
-              <div className="code-block">
-                <div className="code-head">
-                  <span>shell</span>
-                  <span className="code-lang">sh</span>
-                </div>
-                <pre>
-                  <code>{ciCmd}</code>
-                </pre>
-              </div>
-              <ul className="tight" style={{ marginTop: 14 }}>
-                <li>
-                  A budget is mandatory: one positive <code>--steps</code>, <code>--tokens</code>,{" "}
-                  <code>--minutes</code> or <code>--cost-usd</code>, or a <code>[budgets]</code> entry in
-                  AGENTS.md or policy.toml. The strictest limit wins; without one the run exits 2 before
-                  anything starts.
-                </li>
-                <li>
-                  Nobody can answer a prompt in CI, so anything that would ask is denied and recorded.{" "}
-                  <code>--allow-edits</code> pre-authorizes reads, listings, writes and patches; plans, shell
-                  commands and mandatory prompts stay denied.
-                </li>
-                <li>
-                  Put <code>--output</code> and <code>--events</code> outside the checkout, in new paths, then
-                  verify the audit with <code>nixxa --verify</code>.
-                </li>
-              </ul>
-              <div className="exit-codes">
-                <span className="chapter-label">Exit codes</span>
-                {exitCodes.map(([c, m]) => (
-                  <div key={c} className="exit-row">
-                    <kbd>{c}</kbd>
-                    <span>{m}</span>
+                <p className="panel-note">
+                  <code>nixxa acp</code> runs Nixxa as an Agent Client Protocol agent. Your editor starts it as
+                  a child process and talks newline-delimited JSON-RPC 2.0 over stdin and stdout (ACP version 1).
+                  Approvals arrive as the editor&apos;s permission requests, changes as diffs, plans as a plan
+                  list.
+                </p>
+                <p className="panel-note">
+                  <b>The editor never writes.</b> Every write happens inside Nixxa&apos;s sandbox, which mounts
+                  the session directory; the editor just sees files change on disk.
+                </p>
+                <div className="code-block">
+                  <div className="code-head">
+                    <span>Zed &middot; agent_servers</span>
+                    <span className="code-lang">json</span>
                   </div>
-                ))}
-              </div>
-            </article>
+                  <pre>
+                    <code>{acpJson}</code>
+                  </pre>
+                </div>
+                <p className="panel-note">
+                  Every ACP editor needs the same three things: command <code>nixxa</code>, argument{" "}
+                  <code>acp</code>, and optionally a provider key plus <code>NIXXA_MODEL</code> in the
+                  environment. <code>nixxa acp --fake</code> checks the wiring with no key and no network. The
+                  entry above follows Zed&apos;s External Agents format; Nixxa has not been tested in Zed yet.
+                </p>
+              </article>
+            </TiltCard>
+
+            <TiltCard className="tilt-panel" delay={0.1}>
+              <article className="panel extend-card">
+                <div className="extend-head">
+                  <h3 className="panel-title">CI &middot; GitHub Action</h3>
+                  <span className="badge">headless</span>
+                </div>
+                <p className="panel-note">
+                  <code>nixxa run --ci</code> runs one unattended turn: no TUI, no history, no questions. It
+                  works in the sandbox, then writes an event log, a verifiable audit log, a patch and a summary.
+                  The composite action opens a pull request with the patch.
+                </p>
+                <div className="code-block">
+                  <div className="code-head">
+                    <span>shell</span>
+                    <span className="code-lang">sh</span>
+                  </div>
+                  <pre>
+                    <code>{ciCmd}</code>
+                  </pre>
+                </div>
+                <ul className="tight" style={{ marginTop: 14 }}>
+                  <li>
+                    A budget is mandatory: one positive <code>--steps</code>, <code>--tokens</code>,{" "}
+                    <code>--minutes</code> or <code>--cost-usd</code>, or a <code>[budgets]</code> entry in
+                    AGENTS.md or policy.toml. The strictest limit wins; without one the run exits 2 before
+                    anything starts.
+                  </li>
+                  <li>
+                    Nobody can answer a prompt in CI, so anything that would ask is denied and recorded.{" "}
+                    <code>--allow-edits</code> pre-authorizes reads, listings, writes and patches; plans, shell
+                    commands and mandatory prompts stay denied.
+                  </li>
+                  <li>
+                    Put <code>--output</code> and <code>--events</code> outside the checkout, in new paths, then
+                    verify the audit with <code>nixxa --verify</code>.
+                  </li>
+                </ul>
+                <div className="exit-codes">
+                  <span className="chapter-label">Exit codes</span>
+                  {exitCodes.map(([c, m]) => (
+                    <div key={c} className="exit-row">
+                      <kbd>{c}</kbd>
+                      <span>{m}</span>
+                    </div>
+                  ))}
+                </div>
+              </article>
+            </TiltCard>
           </div>
 
-          <div className="panel plus-panel">
+          <Reveal className="panel plus-panel">
             <h3 className="panel-title">And it ships as a project you extend</h3>
             <p className="panel-note">
               Your own <b>MCP servers</b> (<code>[mcp.&lt;name&gt;]</code>), <b>skills</b> (
@@ -133,7 +142,7 @@ export default function Extend() {
               user or project. The agent memory is itself just Markdown in git, so you can read every note and
               undo any change.
             </p>
-          </div>
+          </Reveal>
         </div>
       </div>
     </section>

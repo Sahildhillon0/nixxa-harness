@@ -1,3 +1,5 @@
+import { MaskReveal, Reveal } from "./motion/core";
+
 const knowledge: [string, string, string, string][] = [
   ["claude-mem", "Long-term memory shared with Claude Code: past observations, timelines, session summaries; Nixxa sessions written back", "claude-mem's local worker + MCP search server", "11"],
   ["Obsidian vault", "Your notes as context: search, read, follow [[links]]; a session note written at the end", "Directly on the vault's Markdown; Obsidian doesn't need to be running", "11"],
@@ -8,61 +10,60 @@ const knowledge: [string, string, string, string][] = [
   ["Skills & slash commands", "SKILL.md folders and Markdown command templates, per user or project", "Files you write", "12"],
 ];
 
+const marks: Record<string, string> = {
+  "claude-mem": "cm",
+  "Obsidian vault": "ob",
+  CodeGraph: "cg",
+  Context7: "c7",
+  "Agent memory": "am",
+  "Your MCP servers": "mcp",
+  "Skills & slash commands": "sk",
+};
+
 export default function Integrations() {
   return (
     <section id="integrations" className="chapter">
       <div className="wrap">
-        <div className="chapter-grid">
-          <aside className="chapter-side">
-            <span className="chapter-index">07</span>
-            <span className="chapter-label">Knowledge</span>
-            <p className="chapter-note">Notes, code and memory, read where they already live.</p>
-          </aside>
-
-          <div className="chapter-main">
-            <div className="chapter-head">
-              <h2 className="chapter-title">It knows your notes, your code, your memory.</h2>
-              <p className="chapter-lede">
-                Built-in sources are auto-detected across operating systems. If one is missing, Nixxa says so in the
-                status bar and carries on. <code>ctrl+k</code> is the knowledge panel: each source&apos;s status,
-                where it lives, and on/off for the session.
-              </p>
-            </div>
-
-            <div className="table-wrap">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>Source</th>
-                    <th>What the agent gets</th>
-                    <th>How Nixxa reaches it</th>
-                    <th>Stage</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {knowledge.map((r) => (
-                    <tr key={r[0]}>
-                      <td className="td-strong">{r[0]}</td>
-                      <td>{r[1]}</td>
-                      <td>{r[2]}</td>
-                      <td className="td-mono">{r[3]}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="panel memory-panel">
-              <h3 className="panel-title">Agent memory, auditable by design</h3>
-              <p className="panel-note">
-                Notes live in two git repositories outside your workspace: yours (every session, every project) and
-                this project&apos;s. Every write is one commit whose message is the agent&apos;s own reason, secrets
-                are scrubbed first, and the sandbox can&apos;t read it. Undo any change with{" "}
-                <code>git revert</code>, or turn a layer off with <code>space</code> in <code>ctrl+k</code>.
-              </p>
-            </div>
+        <header className="chapter-head-split">
+          <div>
+            <span className="chapter-kicker">
+              <span className="chapter-kicker-n">07</span> Knowledge
+            </span>
+            <h2 className="chapter-title">
+              <MaskReveal>It knows your notes, your code, your memory.</MaskReveal>
+            </h2>
           </div>
+          <p className="chapter-note">
+            Auto-detected on every OS. If one is missing, the status bar says so and Nixxa carries on.{" "}
+            <code>ctrl+k</code> switches each for the session.
+          </p>
+        </header>
+
+        <div className="source-grid">
+          {knowledge.map(([name, gets, via, stage], i) => (
+            <Reveal as="article" key={name} className="source-card" delay={(i % 3) * 0.06} amount={0.15}>
+              <div className="source-top">
+                <span className="source-mono" aria-hidden="true">
+                  {marks[name]}
+                </span>
+                <span className="source-stage">stage {stage}</span>
+              </div>
+              <h3>{name}</h3>
+              <p>{gets}</p>
+              <span className="source-via">{via}</span>
+            </Reveal>
+          ))}
         </div>
+
+        <Reveal className="panel memory-panel" delay={0.08}>
+          <h3 className="panel-title">Agent memory, auditable by design</h3>
+          <p className="panel-note">
+            Notes live in two git repositories outside your workspace: yours (every session, every project) and this
+            project&apos;s. Every write is one commit whose message is the agent&apos;s own reason, secrets are
+            scrubbed first, and the sandbox can&apos;t read it. Undo any change with <code>git revert</code>, or turn
+            a layer off with <code>space</code> in <code>ctrl+k</code>.
+          </p>
+        </Reveal>
       </div>
     </section>
   );
