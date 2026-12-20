@@ -162,7 +162,7 @@ async fn a_version_1_file_gains_usage_and_keeps_its_sessions() {
         tx.commit().unwrap();
     }
     let account = new_session(7).account;
-    let usage = nixxa_contracts::Usage { input_tokens: 3, output_tokens: 4, cost_micro_usd: Some(5) };
+    let usage = nixxa_contracts::Usage { input_tokens: 3, output_tokens: 4, cached_tokens: 0, cost_micro_usd: Some(5) };
     {
         let store = SqliteStore::open(scratch.db()).await.unwrap();
         assert_eq!(user_version(&scratch.db()), latest());
