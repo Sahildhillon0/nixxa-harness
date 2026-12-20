@@ -99,18 +99,33 @@ nixxa I'll look at the layout first.
   the exit code, stdout and stderr, the diff of a patch…) and folds it again. With nothing chosen
   it takes the latest entry; `tab` moves to the transcript, where `↑`/`↓` choose an entry,
   `pgup`/`pgdn` scroll and `home`/`end` go to the top and back to the latest. `pgup`/`pgdn` scroll
-  from the message box too, so history can be read while typing.
+  from the message box too, so history can be read while typing, and so does the mouse wheel
+  (three lines a notch, D-195).
 - **Input (bottom):** a multi-line message box, wrapped to its width and growing up to four rows;
-  while empty it shows the main keys in grey.
+  while empty it shows the main keys in grey. While a turn runs, a spinner turns next to the
+  pane's title, so a model still working looks different from one that is stuck (#4).
 - **Key line:** shown above the status line only when something needs keys: a view, a prompt, a
   notice, the transcript chosen, the terminal.
 - **Status line (bottom edge, always visible):** the backend and its isolation (`bubblewrap ●
   isolated`, `host ○ NOT ISOLATED`), the mode (`mode: AUTO` in red, `mode: ask`, `mode: plan`,
-  `mode: LOCKED`), account and model, the network, the policy, the budget left, the checks, the
-  notification badge (`● 2 new`, D-068), the terminal, the knowledge sources (`●` ready, `○`
-  off or missing, `✗` error) and the cost.
+  `mode: LOCKED`), the working directory (`cwd …`, shortened to its last two parts), account and
+  model, the network, the policy, the budget left, the checks, the notification badge (`● 2 new`,
+  D-068), the terminal, the knowledge sources (`●` ready, `○` off or missing, `✗` error) and the
+  cost.
 - **Terminal (`ctrl+t`):** full screen over the transcript and the input, the key and status
   lines staying under it (D-067, D-164).
+- **Left pane (`ctrl+l`):** the session's title (and the brain under it), its context (`tokens`,
+  `used` - the latest step's input as a share of the model's context window, or the tokens when
+  the window isn't known - and `cached`), its skills (`●` approved, `○` not) and its MCP servers
+  (`●` ready, `○` missing or off, `✗` error), one section each. It takes its width from the
+  transcript's place only: the input, the keys and the status line keep the whole width, and a
+  screen narrower than 70 columns shows the transcript alone.
+- **Landing (a new session):** while nothing has been said, no action has run and no turn is in
+  flight, the transcript's place shows the Nixxa mark, the directory Nixxa works in, and a few
+  things to try (`/` commands, `@` files, `ctrl+k` knowledge, `ctrl+s` sessions, `ctrl+p` policy,
+  `shift-tab` mode), centered. Notes already on the conversation (startup warnings) are drawn on
+  it too, so they never hide it. The first message or action gives way to the transcript; the
+  message box and the status line stay throughout.
 
 The approval prompt, the plan view, replay, sessions, accounts, policy, network, knowledge, undo,
 worktrees and setup are views over the transcript. The same layout at every width.
@@ -128,11 +143,15 @@ When the controller returns `Ask`, a modal appears over the transcript (while yo
 │ exec  rm -rf build/                              │
 │ cwd   /workspace                                 │
 │ why   "clean before rebuild"                     │
+│ exec asks first                                  │
 │                                                  │
-│ [y] allow  [n] deny  [a] allow all `rm` this     │
-│ session    [e] edit command   [esc] decide later │
+│ › [y] allow                                      │
+│   [n] deny                                       │
+│ ↑/↓ choose · enter confirm · y/n shortcut        │
 └──────────────────────────────────────────────────┘
 ```
+
+The options are a list: the arrows move the choice, `enter` takes it, and `y`/`n` answer directly. Every other key is held back until it is answered, so nothing is typed into the message box under it.
 
 ### Approval modes
 
@@ -160,7 +179,7 @@ Ask prompts for every action; in Auto, reading a file that usually holds secrets
 | `enter` / `shift-enter` (or `alt-enter`) | send / newline — many terminals can't tell `shift-enter` from `enter`, so `alt-enter` works too |
 | `tab` | between the message and the transcript (D-164) |
 | `shift-tab` | switch approval mode: Ask → Plan → Auto (D-052, D-083) |
-| `j` `k` / arrows | in the transcript: choose an action's entry; `pgup` / `pgdn` scroll (also from the message box), `home` the top, `end` the latest (D-164) |
+| `j` `k` / arrows | in the transcript: choose an action's entry; `pgup` / `pgdn` scroll (also from the message box), `home` the top, `end` the latest (D-164); the mouse wheel scrolls too (D-195) |
 | `ctrl-o` | show or fold the full output under the chosen entry, else the latest (D-164) |
 | `ctrl-c` | interrupt the agent (twice: quit) |
 | `m` | cycle approval mode, LOCKED included (Stage 14); in the input it types `m` |
@@ -530,6 +549,11 @@ run failures. A budget stop still leaves a verified audit and patch for review.
 | D-188 | **The user guide is published on the site at `/docs`, from `docs/*.md` at build time.** `site/lib/docs.ts` reads the repository's `docs/` folder (one level above `site/`, which Vercel builds) and renders each page with `marked` into static HTML (`generateStaticParams`, `dynamicParams = false`, so any other slug is a 404). The sidebar and the index cards follow the order `docs/README.md` lists the pages in, so a new page appears once that list names it. Headings get GitHub's anchor IDs, so `page.md#section` links work on both. Links are rewritten: another guide page becomes `/docs/<page>`, and anything else in the repository (the README, examples, ARCHITECTURE) becomes its GitHub URL. Each page ends with a link to edit its source. The landing page's nav and footer link to the guide, and its Install section now shows the install scripts (D-187) and `nixxa doctor` in place of building from source. | One source for GitHub and the site, so the two can't drift; static pages need no server or client-side JavaScript. | 17 |
 | D-189 | **Nixxa says when a newer release is out, and `nixxa update` installs it.** **The check:** after the TUI starts (the background service, `--serve`, runs the same engine, so it checks too and its tabs get the note), a background task asks GitHub's releases API for the latest release, at most once a day; drafts and pre-releases are never returned. The answer is cached in `<data dir>/nixxa/update.json`, written only where Nixxa has started before. When the release is newer, each tab's conversation says so once, with the release page and the command that updates this copy (`nixxa update`, or the package manager's own when one installed it), and the status line shows `⬆ <version> available`. Start-up never waits on it, and a failed check says nothing. It sends no account, key or project data, only a generic `nixxa/<version>` User-Agent, though GitHub sees the address it comes from. It is on by default. `NIXXA_NO_UPDATE_CHECK` (any value but `0`) or `update_check = false` in `config.toml` turns it off, and it never runs with `--fake`; CI and the editor don't start the TUI, so they never check. `nixxa doctor` gets an `update` line; when the check is off it doesn't ask GitHub either, so turning it off means no request at all, short of running `nixxa update`. **`nixxa update`:** takes no arguments. It reads the resolved executable's path to tell how this copy was installed (`$CARGO_HOME/bin` counts as cargo's wherever it is). Homebrew, Scoop, winget, `cargo install` and a source build are left to their own tools, and the right command is printed. A copy the install script placed is replaced. First, the folder must be writable by this user, checked before any download (a copy in `/usr/local/bin` or a distro's folder is updated the way it was installed). Then it downloads the archive for this OS and CPU and the release's `SHA256SUMS` (honouring `NIXXA_RELEASES_URL`, as the scripts do), refuses an archive whose SHA-256 doesn't match, unpacks it with the system's `tar` (which reads zip files on Windows) in a newly created folder inside the install directory (never an existing one, 0700 on Unix, never the shared temporary folder, so nobody else can change what is swapped in), copies every file in beside its target as `<name>.new`, and only then renames them over the old ones: the helpers first, `nixxa` last. On Windows a running `.exe` can't be overwritten, so it is renamed to `.old` first and removed at a later start (only on Windows: nothing is moved aside elsewhere, so nothing is removed). The SHA-256 is checked against the release's own `SHA256SUMS`, fetched from the same place: it catches a damaged or swapped download, not a compromised release (releases aren't signed yet, D-187; GitHub artifact attestations or a compiled-in signing key would close that). If a background service is still running the old version, it says so. | People need to hear about a fix without watching GitHub, and to take it with one command that trusts the release the same way the install scripts do. A package manager's copy is left to it, so the two never disagree about what is installed. Asking once a day from the TUI only, with two ways to turn it off, keeps the one connection Nixxa makes on its own small and visible. | 17 |
 | D-190 | **`/connect` and `/model` replace `ctrl-a` for the accounts screen.** `/connect` opens the accounts screen (where `a` adds a provider), and `/model` opens only the model picker for the account in use, closing once a model is saved. `ctrl-a` no longer opens anything. | Slash commands are listed in the popup, work mid-turn, and don't take a key most terminals (readline) already use for beginning-of-line; `/model` says exactly what the user wants when they only want to change the model. | 17 |
+| D-191 | **A newest exchange too large for the window is trimmed inside itself, and a too-large error says the window.** Trimming still drops the oldest whole exchanges first, so a call never loses its result. When even the newest exchange doesn't fit (one agent turn can run for a long time with no new user message), its oldest messages go too; a cut is made only where every action before it has its observation, so no provider gets a result whose call was dropped (or a call whose result was), and the newest message always stays. If that one message can't fit, the step fails with `ContextTooLarge`, which now carries the context window Nixxa sized the request for when it chose one, and says to raise the window or start a new conversation. The window stays the server's loaded context capped by the profile (D-109). | A 4M-token model still answered "context too large" on its own history: exchange-level trimming alone can never shrink the newest exchange, which is the whole of a long turn, and the error named neither the window nor a way out. | 9 |
+| D-192 | **A left pane (`ctrl+l`) shows the session, and `Usage` carries cached tokens.** The pane lists the title (`tab_title()`: the first request, else the session, else "new") with the brain under it, Context (`tokens`: everything sent and received this session; `used`: the latest step's input as a percentage of the context window, capped at 100%, or the tokens themselves when the window isn't known; `cached`: input the provider served from its cache), Skills (each found skill, `●` approved, `○` waiting) and MCPs (each configured server from `config.toml`, `●` ready, `○` missing or off, `✗` error, from its source). `BrainInfo` gains `context_window` (a serde default), which each provider fills from its own config - for a local server whose loaded size is only known per request, the profile's cap, or none - and `Event::AccountChanged` carries the new brain's `BrainInfo`, so a model switched mid-session keeps its window. It is drawn only beside the transcript's place, 30 columns wide, and hidden when the screen is under 70 columns: the input, the key line and the status line keep the full width. `ctrl+l` toggles it over an approval prompt too, like `ctrl+k`. Counts are short (`812`, `8.1k`, `1.2M`). `Usage` gains `cached_tokens` (a serde default, so old records read as 0): Anthropic's `cache_read_input_tokens`, OpenAI's and the compatible servers' `prompt_tokens_details.cached_tokens`, Gemini's `cachedContentTokenCount`. The harness adds them up per tab, and a new session starts them over. | The context is the number a long turn makes people look for, and the cached share explains a cost that seems too high; a pane keeps both in sight without leaving the conversation. The providers already read cached tokens for pricing, so only the event between them and the screen was missing it. | 17 |
+| D-193 | **The approval prompt is a chooser.** It lists its options (`[y] allow`, `[n] deny`), `↑`/`↓` (and `←`/`→`, `tab`) move the choice, `enter` takes it, and `y`/`n` answer directly; every other key is held back until it is answered, so nothing is typed into the message box under it. While the full-screen terminal takes the keys, the prompt isn't drawn over it: the key line says one waits, and `ctrl+]` brings it back (D-164). | The prompt was a bare key line: a user who saw `needs you` on an action had nothing to select and no hint of what it takes. A chooser makes both answers visible and reachable without knowing the keys. | 17 |
+| D-194 | **A request that doesn't fit is shortened in a ladder, its old tool outputs first.** `trim::fit` (brain/src/providers/common/trim.rs), used by every provider: (1) when the conversation is over budget, the oldest exchanges' observations are clipped to 1,000 characters of their start and 500 of their end (the newest exchange is never touched); (2) then whole exchanges are dropped oldest first, as before; (3) then the newest exchange is cut inside itself at a whole step (D-191). The callers get the fitted messages and whether anything was clipped or left out, for the note the model gets. | OpenCode's compaction shortens a transcript in levels - outputs clipped, then removed, then only the user's text, then omitted - because tool output is the bulk of a context while the task and the shape of the work are what the agent must not lose. Nixxa only dropped exchanges, so the user's own request was the first thing to go. Clipping needs no model call, so it happens before dropping, on every provider. | 17 |
+| D-195 | **The mouse wheel scrolls the chat.** Mouse reporting is enabled where a person's terminal is (the local TUI, and an attached client, whose wheel crosses the wire as `WireInput::Scroll { up }`), and a wheel notch scrolls the transcript three lines, from any focus, through the same `scroll_back` `pgup`/`pgdn` move. Over the shown terminal pane it scrolls the pane's scrollback instead. Clicks and pointer moves are not acted on. Text is still selected with shift held, as in any terminal app that reports the mouse. | A touchpad or a wheel is how most people scroll, and inside the alternate screen the terminal's own scrollback holds nothing of the chat: without mouse reporting the wheel did nothing (or moved the action selection as arrow keys). `pgup`/`pgdn`/`home`/`end` stay for keyboards without a wheel. | 17 |
 
 New decisions get the next ID. A reversed decision is struck through, not deleted.
 
