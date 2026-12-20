@@ -43,7 +43,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(900);
 /// The waits before retrying a rate-limited request (HTTP 429), when the server doesn't say how
 /// long: three more tries, about 14 seconds in all.
 const RATE_WAITS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8)];
-/// The longest wait for a rate limit within a step; a server asking for longer fails the step.
+/// The longest wait for a rate limit within a step, all tries together (a server that keeps
+/// asking for 30 s mustn't keep the step silent for a minute and a half); past it the step fails.
 const MAX_RATE_WAIT: Duration = Duration::from_secs(30);
 /// The most of an error response body that is read.
 const MAX_ERROR_BODY: usize = 64 * 1024;
@@ -496,10 +497,17 @@ impl Brain for OpenAiCompatBrain {
         let (body, map) = self.body(&context, &model, window)?;
         let body = serde_json::to_vec(&body)
             .map_err(|err| BrainError::Other(format!("could not encode the request: {err}")))?;
-        let session = self.config.session_header.map(|name| (name, context.session.as_str()));
+        // No session yet (the controller builds one with an empty id): no header, since Go
+        // answers an empty `x-opencode-session` with 400.
+        let session = self
+            .config
+            .session_header
+            .filter(|_| !context.session.as_str().is_empty())
+            .map(|name| (name, context.session.as_str()));
         // A rate limit that clears in seconds (OpenRouter's free models upstream, a burst) is
         // waited out a few times before the step fails; a used-up quota is not.
         let mut tries = 0;
+        let mut waited = Duration::ZERO;
         let response = loop {
             let response = self.send(&endpoint, Method::Post, "chat/completions", Some(body.clone()), session).await?;
             if response.status == 200 {
@@ -510,8 +518,9 @@ impl Brain for OpenAiCompatBrain {
             let err = errors::explain_no_tools(error_response(response, &endpoint).await, &model);
             let wait = RATE_WAITS.get(tries).copied().map(|backoff| asked.map_or(backoff, Duration::from_millis));
             match wait {
-                Some(wait) if status == 429 && !errors::is_quota(&err) && wait <= MAX_RATE_WAIT => {
+                Some(wait) if status == 429 && !errors::is_quota(&err) && waited + wait <= MAX_RATE_WAIT => {
                     tokio::time::sleep(wait).await;
+                    waited += wait;
                     tries += 1;
                 }
                 _ if status == 429 && tries > 0 => {
@@ -573,8 +582,8 @@ fn parse_models(value: &Value) -> Vec<ModelInfo> {
             };
             // OpenCode Go: a model that trains on the request (`go.training`, blocked by default,
             // and it would get the user's code) is never offered to act. A model outside the
-            // plan's usage (`go.monthly_usage` null) is Go's free tier, with a daily request limit:
-            // offered, and marked free.
+            // plan's usage (`go.monthly_usage` null) is Go's free tier: offered and marked free,
+            // though requests to it are retained (docs/accounts-and-providers.md says so).
             let go = &model["go"];
             let go_free = go.is_object() && go["monthly_usage"].is_null();
             let supports_tools =

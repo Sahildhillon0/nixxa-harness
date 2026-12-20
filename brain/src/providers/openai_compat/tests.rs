@@ -26,6 +26,8 @@ const LOCAL_URL: &str = "http://localhost:1234/v1";
 struct Canned {
     status: u16,
     body: Vec<u8>,
+    /// The `Retry-After` header, when the test server sends one.
+    retry_after: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,13 +72,21 @@ impl Transport for Fixtures {
         });
         let canned = self.responses.lock().unwrap().pop_front().expect("a canned response")?;
         let chunks: Vec<Result<Bytes, String>> = canned.body.chunks(5).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
-        Ok(Response { status: canned.status, retry_after: None, body: futures::stream::iter(chunks).boxed() })
+        Ok(Response {
+            status: canned.status,
+            retry_after: canned.retry_after,
+            body: futures::stream::iter(chunks).boxed(),
+        })
     }
 }
 
 fn fixture(name: &str) -> Result<Canned, String> {
     let path = format!("{}/src/providers/openai_compat/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    Ok(Canned { status: 200, body: std::fs::read(&path).unwrap_or_else(|_| panic!("fixture {path}")) })
+    Ok(Canned {
+        retry_after: None,
+        status: 200,
+        body: std::fs::read(&path).unwrap_or_else(|_| panic!("fixture {path}")),
+    })
 }
 
 /// One account, with the credential given.
@@ -458,7 +468,7 @@ async fn http_errors_map_to_brain_errors() {
         (400, "maximum context length is 8192 tokens", "context too large"),
         (500, "boom", "HTTP 500"),
     ] {
-        let fixtures = Fixtures::with(vec![Ok(Canned { status, body: body(message) })]);
+        let fixtures = Fixtures::with(vec![Ok(Canned { retry_after: None, status, body: body(message) })]);
         let err = local_brain(&fixtures).think(hello()).await.err().unwrap();
         assert!(err.to_string().contains(expected), "{status}: {err}");
     }
@@ -468,6 +478,7 @@ async fn http_errors_map_to_brain_errors() {
 #[tokio::test]
 async fn a_model_without_tools_is_explained() {
     let fixtures = Fixtures::with(vec![Ok(Canned {
+        retry_after: None,
         status: 400,
         body: br#"{"error":"registry.ollama.ai/library/qwen-uncensored does not support tools"}"#.to_vec(),
     })]);
@@ -613,9 +624,17 @@ async fn a_cost_from_a_server_not_known_to_report_one_is_ignored() {
 #[tokio::test]
 async fn openrouter_verify_checks_the_key_then_the_model() {
     let fixtures = Fixtures::with(vec![
-        Ok(Canned { status: 200, body: br#"{"data":{"label":"nixxa","limit":null,"usage":0}}"#.to_vec() }),
+        Ok(Canned {
+            retry_after: None,
+            status: 200,
+            body: br#"{"data":{"label":"nixxa","limit":null,"usage":0}}"#.to_vec(),
+        }),
         fixture("models_rich.json"),
-        Ok(Canned { status: 401, body: br#"{"error":{"message":"No auth credentials found","code":401}}"#.to_vec() }),
+        Ok(Canned {
+            retry_after: None,
+            status: 401,
+            body: br#"{"error":{"message":"No auth credentials found","code":401}}"#.to_vec(),
+        }),
     ]);
     let brain = openrouter_brain(&fixtures);
     let account = AccountRef::new("openrouter", "default");
@@ -810,6 +829,19 @@ async fn opencode_go_lists_its_chat_models_with_tools_and_thinks_at_its_go_url()
     assert_eq!(session(&sent[0]), None, "listing the models needs none");
 }
 
+/// No session yet: an empty id must not be sent, since Go answers an empty header with 400.
+#[tokio::test]
+async fn opencode_go_sends_no_session_header_when_the_id_is_empty() {
+    let fixtures = Fixtures::with(vec![fixture("text.sse")]);
+    let (brain, account) = keyed("opencode-go", OpenAiCompatConfig::opencode_go("kimi-k3"), &fixtures);
+    let mut ctx = hello();
+    ctx.account = account;
+    ctx.session = SessionId::new("");
+    ok(collect(&brain, ctx).await);
+    let sent = fixtures.sent();
+    assert!(sent[0].headers.iter().all(|(name, _)| name != "x-opencode-session"), "no header at all, not an empty one");
+}
+
 #[test]
 fn a_model_that_is_not_for_chat_never_counts_as_able_to_act() {
     let models = super::parse_models(&json!({ "data": [
@@ -849,7 +881,7 @@ fn an_opencode_model_training_on_requests_never_counts_as_able_to_act_and_the_fr
 // ---------------------------------------------------------------------------------------------
 
 fn json_canned(status: u16, value: Value) -> Result<Canned, String> {
-    Ok(Canned { status, body: serde_json::to_vec(&value).unwrap() })
+    Ok(Canned { retry_after: None, status, body: serde_json::to_vec(&value).unwrap() })
 }
 
 fn lm_studio(loaded: Option<u64>) -> Result<Canned, String> {
@@ -1023,7 +1055,11 @@ fn answer(text: &str) -> Result<Canned, String> {
     let chunk = json!({ "choices": [{ "index": 0, "delta": { "content": text } }] });
     let end = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
         "usage": { "prompt_tokens": 50, "completion_tokens": 20 } });
-    Ok(Canned { status: 200, body: format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n").into_bytes() })
+    Ok(Canned {
+        retry_after: None,
+        status: 200,
+        body: format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n").into_bytes(),
+    })
 }
 
 #[tokio::test]
@@ -1077,7 +1113,7 @@ async fn a_prompted_answer_with_nothing_in_it_is_said_never_done() {
     let end = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
         "usage": { "prompt_tokens": 50, "completion_tokens": 20 } });
     let body = format!("data: {thought}\n\ndata: {end}\n\ndata: [DONE]\n\n").into_bytes();
-    let fixtures = Fixtures::with(vec![lm_studio(Some(32_768)), Ok(Canned { status: 200, body })]);
+    let fixtures = Fixtures::with(vec![lm_studio(Some(32_768)), Ok(Canned { retry_after: None, status: 200, body })]);
     let events = collect(&profiled(&fixtures, prompted), hello()).await;
     let Some(Err(BrainError::Provider(why))) = events.last() else { panic!("{events:?}") };
     assert!(why.contains("no JSON tool call") && why.contains("native"), "{why}");
@@ -1094,7 +1130,7 @@ const UPSTREAM_LIMITED: &str = r#"{"error":{"message":"Provider returned error",
 
 #[tokio::test(start_paused = true)]
 async fn a_rate_limit_that_clears_is_waited_out_and_the_step_goes_on() {
-    let limited = || Ok(Canned { status: 429, body: UPSTREAM_LIMITED.as_bytes().to_vec() });
+    let limited = || Ok(Canned { retry_after: None, status: 429, body: UPSTREAM_LIMITED.as_bytes().to_vec() });
     let fixtures = Fixtures::with(vec![limited(), limited(), fixture("openrouter_text.sse")]);
     let items = collect(&openrouter_brain(&fixtures), openrouter_context()).await;
     assert!(items.iter().all(Result::is_ok), "{items:?}");
@@ -1103,7 +1139,7 @@ async fn a_rate_limit_that_clears_is_waited_out_and_the_step_goes_on() {
 
 #[tokio::test(start_paused = true)]
 async fn a_rate_limit_that_lasts_fails_with_the_upstream_reason_after_a_few_tries() {
-    let limited = || Ok(Canned { status: 429, body: UPSTREAM_LIMITED.as_bytes().to_vec() });
+    let limited = || Ok(Canned { retry_after: None, status: 429, body: UPSTREAM_LIMITED.as_bytes().to_vec() });
     let fixtures = Fixtures::with((0..4).map(|_| limited()).collect());
     let Err(err) = openrouter_brain(&fixtures).think(openrouter_context()).await else { panic!("limited") };
     let text = err.to_string();
@@ -1114,8 +1150,31 @@ async fn a_rate_limit_that_lasts_fails_with_the_upstream_reason_after_a_few_trie
 #[tokio::test(start_paused = true)]
 async fn a_used_up_daily_quota_is_not_retried() {
     let body = br#"{"error":{"message":"Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day","code":429}}"#;
-    let fixtures = Fixtures::with(vec![Ok(Canned { status: 429, body: body.to_vec() })]);
+    let fixtures = Fixtures::with(vec![Ok(Canned { retry_after: None, status: 429, body: body.to_vec() })]);
     let Err(err) = openrouter_brain(&fixtures).think(openrouter_context()).await else { panic!("limited") };
     assert!(err.to_string().contains("free-models-per-day"), "{err}");
     assert_eq!(fixtures.sent().len(), 1, "waiting won't bring the quota back");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_past_the_cap_fails_at_once_without_waiting() {
+    let fixtures = Fixtures::with(vec![Ok(Canned { retry_after: Some("60".into()), status: 429, body: b"".to_vec() })]);
+    let Err(err) = openrouter_brain(&fixtures).think(openrouter_context()).await else { panic!("limited") };
+    assert!(matches!(err, BrainError::RateLimited { retry_after_ms: Some(60_000) }), "{err}");
+    assert_eq!(fixtures.sent().len(), 1, "a minute is too long to keep the step silent");
+}
+
+/// OpenAI, Groq and Mistral send a 429 with a plain message: it stays RateLimited (with the
+/// header's wait) and is retried like any other.
+#[tokio::test(start_paused = true)]
+async fn a_plain_429_from_another_provider_is_still_retried_as_rate_limited() {
+    let body = br#"{"error":{"message":"Rate limit reached for llama-3.3-70b on requests per min (RPM): Limit 30"}}"#;
+    let fixtures =
+        Fixtures::with(vec![Ok(Canned { retry_after: None, status: 429, body: body.to_vec() }), fixture("text.sse")]);
+    let (brain, account) = keyed("groq", OpenAiCompatConfig::groq("llama-3.3-70b"), &fixtures);
+    let mut ctx = hello();
+    ctx.account = account;
+    let items = collect(&brain, ctx).await;
+    assert!(items.iter().all(Result::is_ok), "{items:?}");
+    assert_eq!(fixtures.sent().len(), 2, "the generic 429 was retried");
 }

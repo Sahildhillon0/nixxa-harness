@@ -15,12 +15,20 @@ pub struct MemoryStore {
     usage: Mutex<Vec<(nixxa_contracts::SessionId, UsageRecord)>>,
 }
 
+/// A random 8-byte id as 16 hex characters, like the SQLite store's `randomblob(8)`: two Nixxa
+/// users' sessions must never share an id (OpenCode Go routes a conversation by it).
+fn random_id() -> Result<String, StoreError> {
+    let mut bytes = [0u8; 8];
+    getrandom::getrandom(&mut bytes).map_err(|err| StoreError::Backend(err.to_string()))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 #[async_trait]
 impl Store for MemoryStore {
     async fn create_session(&self, new: NewSession) -> Result<SessionInfo, StoreError> {
         let mut all = self.sessions.lock().unwrap();
         let info = SessionInfo {
-            id: nixxa_contracts::SessionId::new(format!("s{}", all.len() + 1)),
+            id: nixxa_contracts::SessionId::new(random_id()?),
             workspace: new.workspace,
             account: new.account,
             started_at: new.started_at,
@@ -117,11 +125,31 @@ impl Store for MemoryStore {
 #[cfg(test)]
 mod tests {
     use nixxa_contracts::conformance::store::run;
+    use nixxa_contracts::{NewSession, Store, Timestamp};
 
     use super::MemoryStore;
 
     #[tokio::test]
     async fn memory_store_conforms() {
         run(MemoryStore::default).await;
+    }
+
+    /// The ids are random like the SQLite store's, not `s1`, `s2`…: they travel to providers as
+    /// the session header, so two users must never share one.
+    #[tokio::test]
+    async fn session_ids_are_random_hex() {
+        let store = MemoryStore::default();
+        let new = || NewSession {
+            workspace: nixxa_contracts::WorkspaceInfo { name: "w".into(), root: std::path::PathBuf::from("/w") },
+            account: nixxa_contracts::AccountRef::new("local", "default"),
+            started_at: Timestamp(0),
+        };
+        let first = store.create_session(new()).await.unwrap().id;
+        let second = store.create_session(new()).await.unwrap().id;
+        for id in [&first, &second] {
+            assert_eq!(id.as_str().len(), 16, "{id}");
+            assert!(id.as_str().chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        }
+        assert_ne!(first, second);
     }
 }

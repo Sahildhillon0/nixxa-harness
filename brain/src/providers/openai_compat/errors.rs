@@ -14,12 +14,18 @@ pub(crate) fn from_status(status: u16, retry_after: Option<&str>, body: &[u8], k
     let message = scrub(&message_of(&error).unwrap_or_else(|| format!("HTTP {status}")), key);
     match status {
         401 | 403 => BrainError::Auth(message),
-        429 => match rate_limit_reason(&error, key) {
-            // The reason is worth more than the bare status: a free model limited upstream, a
-            // daily quota used up (OpenRouter puts the upstream words in `metadata.raw`).
-            Some(why) => BrainError::Provider(format!("rate limited (HTTP 429): {why}")),
-            None => BrainError::RateLimited { retry_after_ms: retry_after.and_then(parse_retry_after) },
-        },
+        429 => {
+            let retry_after_ms = retry_after.and_then(parse_retry_after);
+            match rate_limit_reason(&error, key) {
+                // A reason that says more than a bare 429 does (an upstream provider limiting, a
+                // quota used up) is kept in the error; a provider's own generic message is not,
+                // so its 429 stays RateLimited with the suggested wait.
+                Some(why) if error["metadata"]["raw"].is_string() || is_quota_text(&why) => {
+                    BrainError::Provider(format!("rate limited (HTTP 429): {why}"))
+                }
+                _ => BrainError::RateLimited { retry_after_ms },
+            }
+        }
         413 => BrainError::ContextTooLarge,
         400 if is_context_too_long(&message) => BrainError::ContextTooLarge,
         404 => BrainError::Provider(format!("not found (HTTP 404): {message}")),
@@ -46,7 +52,13 @@ fn rate_limit_reason(error: &Value, key: &str) -> Option<String> {
 
 /// A 429 that waiting a few seconds won't clear: a daily (or monthly) quota, or credits, used up.
 pub(crate) fn is_quota(err: &BrainError) -> bool {
-    let text = err.to_string().to_lowercase();
+    is_quota_text(&err.to_string())
+}
+
+/// The words that mean a used-up quota. Matched loosely on purpose: a false match only means
+/// no retry, which fails safe (the step still fails with the server's reason).
+fn is_quota_text(text: &str) -> bool {
+    let text = text.to_lowercase();
     ["per-day", "per day", "daily", "per-month", "monthly", "quota", "credits", "insufficient"]
         .iter()
         .any(|word| text.contains(word))

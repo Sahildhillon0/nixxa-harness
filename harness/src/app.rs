@@ -2822,12 +2822,23 @@ pub(crate) mod tests {
         );
         assert_eq!(
             app.account_model_saved(Ok((account.clone(), "glm-5.4".into()))),
-            vec![Effect::SwitchAccount(account)]
+            vec![Effect::SwitchAccount(account.clone())]
         );
         assert!(app.accounts.is_none(), "the picker closes once saved");
         // Esc leaves it without going to the accounts list.
         type_text(&mut app, "/model");
         app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.accounts.is_none());
+        // A failed model list shows its reason (and esc still leaves).
+        type_text(&mut app, "/model");
+        app.handle_key(key(KeyCode::Enter));
+        app.account_models_listed(&account, Err("the provider is down".into()));
+        assert_eq!(
+            app.accounts.as_ref().unwrap().message,
+            Some(("the provider is down".into(), false)),
+            "the reason is shown, not an empty picker"
+        );
         app.handle_key(key(KeyCode::Esc));
         assert!(app.accounts.is_none());
     }
