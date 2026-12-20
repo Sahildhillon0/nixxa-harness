@@ -81,6 +81,32 @@ pub(crate) enum Hosting {
     Compat(Box<OpenAiCompatConfig>),
 }
 
+impl Hosting {
+    /// The account's profile says how big its model's context really is: it wins over the
+    /// provider's default. Nothing set: the default stays.
+    pub(crate) fn with_context(self, window: Option<u64>) -> Self {
+        let Some(window) = window else { return self };
+        match self {
+            Self::Anthropic(mut config) => {
+                config.context_window = window;
+                Self::Anthropic(config)
+            }
+            Self::Gemini(mut config) => {
+                config.context_window = window;
+                Self::Gemini(config)
+            }
+            Self::OpenAi(mut config) => {
+                config.context_window = window;
+                Self::OpenAi(config)
+            }
+            Self::Compat(mut config) => {
+                config.context_window = window;
+                Self::Compat(config)
+            }
+        }
+    }
+}
+
 /// A brain for a key provider, with what setup needs from it besides thinking.
 pub(crate) enum Hosted {
     Anthropic(Box<AnthropicBrain>),

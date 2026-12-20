@@ -89,9 +89,9 @@ pub(crate) fn event(event: &Event) {
             tracing::info!(backend = %safe::line(&capabilities.backend), isolated = capabilities.isolated, "sandbox");
         }
         Event::ModeChanged { mode } => tracing::info!(?mode, "approval mode changed"),
-        Event::AccountChanged { account, model } => tracing::info!(
+        Event::AccountChanged { account, brain } => tracing::info!(
             account = %safe::line(&account.to_string()),
-            model = %safe::line(model),
+            model = %safe::line(&brain.model),
             "account changed"
         ),
         Event::UsageUnknown { account } => {
@@ -333,7 +333,11 @@ pub(crate) mod tests {
             event(&Event::SessionStarted {
                 session: SessionId::new("s1"),
                 account: AccountRef::new("scripted", "default"),
-                brain: BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into() },
+                brain: BrainInfo {
+                    provider: ProviderId::new("scripted"),
+                    model: "scripted-1".into(),
+                    context_window: None,
+                },
             });
             event(&Event::Message {
                 turn: turn.clone(),

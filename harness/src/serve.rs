@@ -19,7 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::event::Event as TermEvent;
-use crossterm::event::{DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange};
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
+    EnableMouseCapture,
+};
 use ratatui::backend::{Backend, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Rect, Size};
@@ -548,7 +551,9 @@ where
         }
     };
     let mut terminal = ratatui::init();
-    let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
+    // Mouse reporting too, so the wheel scrolls the chat instead of the terminal's scrollback
+    // (D-195); shift still selects text.
+    let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange, EnableMouseCapture);
     let (columns, rows) = match crossterm::terminal::size() {
         Ok((columns, rows)) if columns > 0 && rows > 0 => (columns, rows),
         _ => (80, 24),
@@ -577,7 +582,7 @@ where
             },
         }
     };
-    let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
+    let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange, DisableMouseCapture);
     ratatui::restore();
     writer.abort();
     if let Some(note) = note {

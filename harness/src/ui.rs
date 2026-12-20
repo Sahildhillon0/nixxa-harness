@@ -1,5 +1,7 @@
 //! Draws [`App`] with ratatui. Layout and visual language follow DESIGN.md §4.
 
+use std::path::{Component, Path};
+
 use nixxa_contracts::{
     AccountUsage, Action, ActionRequest, ApprovalMode, AuthMethod, BudgetLeft, KnowledgeAction, NetResult,
     NetworkAccess, NetworkPolicy, Outcome, SandboxAction, SourceStatus, Timestamp,
@@ -100,7 +102,21 @@ pub(crate) fn draw_with_tabs(frame: &mut Frame, app: &mut App, titles: &[String]
             draw_approval(frame, app, theme, body);
         }
     } else {
-        draw_transcript(frame, app, theme, body);
+        // The left pane (`ctrl+l`) takes its width from the transcript's place; the input, the
+        // keys and the status line keep the whole width, and a narrow screen keeps the
+        // transcript alone.
+        let main = if app.sidebar && body.width >= SIDEBAR_WIDTH + SIDEBAR_MIN_MAIN {
+            let [side, main] = Layout::horizontal([Constraint::Length(SIDEBAR_WIDTH), Constraint::Min(0)]).areas(body);
+            draw_sidebar(frame, app, theme, side);
+            main
+        } else {
+            body
+        };
+        if app.landing() {
+            draw_landing(frame, app, theme, main);
+        } else {
+            draw_transcript(frame, app, theme, main);
+        }
         draw_input(frame, app, theme, input);
         draw_hints(frame, app, theme, body);
         draw_approval(frame, app, theme, body);
@@ -163,6 +179,9 @@ fn status_line(app: &App, theme: Theme) -> Line<'static> {
         ApprovalMode::Ask => ("mode: ask", Style::new()),
     };
     part(&mut spans, mode.to_string(), style);
+    if !app.directory.is_empty() {
+        part(&mut spans, format!("cwd {}", safe::line(&short_path(Path::new(&app.directory)))), theme.dim());
+    }
     if let Some(account) = &app.account {
         let model = app.brain.as_ref().map(|b| format!(" · {}", b.model)).unwrap_or_default();
         part(&mut spans, safe::line(&format!("{account}{model}")), Style::new());
@@ -216,6 +235,26 @@ fn status_line(app: &App, theme: Theme) -> Line<'static> {
     let (cost, style) = cost(app.cost_micro_usd, app.cost_unknown, theme);
     part(&mut spans, cost, style);
     Line::from(spans)
+}
+
+/// A directory short enough for the status line: its last two components, with `…` in front
+/// when there were more, so a deep path still says which folder it is and where it sits. A
+/// path of one or two components is shown whole.
+fn short_path(path: &Path) -> String {
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        })
+        .collect();
+    if parts.len() <= 2 {
+        return path.display().to_string();
+    }
+    let (parent, name) = (&parts[parts.len() - 2], &parts[parts.len() - 1]);
+    let sep = std::path::MAIN_SEPARATOR;
+    format!("…{sep}{parent}{sep}{name}")
 }
 
 /// A cost in dollars; `+?` when some of it isn't known, so it never reads as the whole (D-103).
@@ -321,6 +360,147 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     let top = max_back - app.scroll_back;
     let visible: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(Paragraph::new(visible), area);
+}
+
+/// The landing for a new session: the mark, where Nixxa works, and the first things to try,
+/// centered in the transcript's place. The first message gives way to the transcript.
+fn draw_landing(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
+    let lines = landing_lines(app, theme, area.width);
+    let room = usize::from(area.height);
+    let top = room.saturating_sub(lines.len()) / 2;
+    let mut shown: Vec<Line<'static>> = vec![Line::default(); top];
+    shown.extend(lines.into_iter().take(room.saturating_sub(top)));
+    frame.render_widget(Paragraph::new(shown), area);
+}
+
+/// The landing's lines, each centered in `width`: the mark, the directory Nixxa works in, the
+/// notes already on the conversation (startup warnings), then the first things to try. The
+/// directory and the notes are untrusted, so they go through `safe::line`.
+fn landing_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let mark = theme.accent();
+    let mut lines = vec![
+        centered(Line::from(Span::styled("╭───────────╮", mark)), width),
+        centered(Line::from(Span::styled("│   nixxa   │", mark.add_modifier(Modifier::BOLD))), width),
+        centered(Line::from(Span::styled("╰───────────╯", mark)), width),
+        centered(Line::from(Span::styled("a sandboxed agent harness", theme.dim())), width),
+    ];
+    if !app.directory.is_empty() {
+        lines.push(Line::default());
+        lines.push(centered(Line::from(Span::styled("working in", theme.dim())), width));
+        lines.push(centered(Line::from(Span::styled(safe::line(&app.directory), Style::new())), width));
+    }
+    // Notes are why the session may differ from the usual one: kept in sight on the landing,
+    // in the transcript's own label column, wrapped.
+    if !app.conversation.is_empty() {
+        lines.push(Line::default());
+        for entry in &app.conversation {
+            for row in wrap(&safe::lines(&entry.text).join("\n"), width) {
+                lines.push(Line::from(vec![
+                    Span::styled("note  ", theme.dim().add_modifier(Modifier::BOLD)),
+                    Span::styled(row, theme.dim()),
+                ]));
+            }
+        }
+    }
+    lines.push(Line::default());
+    lines.push(centered(Line::from(Span::styled("type a message to start", Style::new())), width));
+    lines.push(centered(Line::from(Span::styled("/ commands · @ files · ctrl+k knowledge", theme.dim())), width));
+    lines.push(centered(
+        Line::from(Span::styled("ctrl+s sessions · ctrl+p policy · ctrl+l session · shift-tab mode", theme.dim())),
+        width,
+    ));
+    lines
+}
+
+/// `line` with the spaces that center it in `width` in front (none when it is wider).
+fn centered(line: Line<'static>, width: usize) -> Line<'static> {
+    let pad = width.saturating_sub(line.width()) / 2;
+    let mut spans = vec![Span::raw(" ".repeat(pad))];
+    spans.extend(line.spans);
+    Line::from(spans)
+}
+
+/// The width of the left pane (`ctrl+l`), and the columns the transcript keeps beside it: a
+/// narrower screen shows the transcript alone.
+const SIDEBAR_WIDTH: u16 = 30;
+const SIDEBAR_MIN_MAIN: u16 = 40;
+
+/// The left pane (`ctrl+l`): the session's title, its context, its skills and its MCP servers,
+/// one section each. Untrusted names go through [`safe::line`].
+fn draw_sidebar(frame: &mut Frame, app: &App, theme: Theme, area: Rect) {
+    let block = Block::bordered().title(" Session ").border_style(theme.dim());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let width = usize::from(inner.width).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let heading = |lines: &mut Vec<Line<'static>>, title: &str| {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.push(Line::styled(title.to_string(), theme.accent().add_modifier(Modifier::BOLD)));
+    };
+    // The title: what was asked first, else the session's id, else "new"; the brain under it.
+    lines.push(Line::from(Span::styled(truncate(&app.tab_title(), width), Style::new().add_modifier(Modifier::BOLD))));
+    if let Some(brain) = &app.brain {
+        let brain = format!("{} · {}", brain.provider, brain.model);
+        lines.push(Line::styled(truncate(&safe::line(&brain), width), theme.dim()));
+    }
+    heading(&mut lines, "Context");
+    let row = |label: &str, value: String| {
+        Line::from(vec![Span::styled(format!("{label:<7}"), theme.dim()), Span::raw(value)])
+    };
+    lines.push(row("tokens", token_count(app.tokens.input + app.tokens.output)));
+    // The latest step's input against the window, when the brain knows it: how full the context
+    // is. Without a window the tokens are shown, never a guessed percentage.
+    let window = app.brain.as_ref().and_then(|brain| brain.context_window).filter(|window| *window > 0);
+    let used = match window {
+        Some(window) => format!("{}%", (app.tokens.last_input.saturating_mul(100) / window).min(100)),
+        None => token_count(app.tokens.last_input),
+    };
+    lines.push(row("used", used));
+    lines.push(row("cached", token_count(app.tokens.cached)));
+    heading(&mut lines, "Skills");
+    let skills = app.skills.as_ref().map(|skills| skills.list()).unwrap_or_default();
+    if skills.is_empty() {
+        lines.push(Line::styled("none", theme.dim()));
+    }
+    for skill in skills {
+        let (mark, style) = if skill.approved { ("●", theme.ok()) } else { ("○", theme.dim()) };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{mark} "), style),
+            Span::styled(truncate(&safe::line(&skill.name), width.saturating_sub(2)), style),
+        ]));
+    }
+    heading(&mut lines, "MCPs");
+    if app.mcp.is_empty() {
+        lines.push(Line::styled("none", theme.dim()));
+    }
+    for name in &app.mcp {
+        let status = app.sources.iter().find(|source| source.id.as_str() == name.as_str()).map(|source| &source.status);
+        let (mark, style) = match status {
+            Some(SourceStatus::Ready) => ("●", theme.ok()),
+            Some(SourceStatus::Error(_)) => ("✗", theme.bad()),
+            Some(SourceStatus::Missing) | None => ("○", theme.dim()),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{mark} "), style),
+            Span::styled(truncate(&safe::line(name), width.saturating_sub(2)), style),
+        ]));
+    }
+    let room = usize::from(inner.height);
+    frame.render_widget(Paragraph::new(lines.into_iter().take(room).collect::<Vec<_>>()), inner);
+}
+
+/// A token count short enough for a narrow pane: `812`, `8.1k`, `1.2M`.
+fn token_count(n: u64) -> String {
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{}.{}k", n / 1_000, n % 1_000 / 100)
+    } else {
+        format!("{}.{}M", n / 1_000_000, n % 1_000_000 / 100_000)
+    }
 }
 
 /// A conversation entry's lines, its speaker in the label column, set apart by blank lines.
@@ -674,8 +854,20 @@ fn secret_lines(secrets: &[Found], send_anyway: &[String]) -> Vec<String> {
     lines
 }
 
+/// The frames of the spinner by the message box while a turn runs: braille dots, one step a
+/// tick of the terminal loop (#4).
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// The spinner's frame at `step`: it wraps around, so any step has one.
+fn spinner(step: usize) -> &'static str {
+    SPINNER[step % SPINNER.len()]
+}
+
 fn draw_input(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
-    let block = pane("Message", app.focus == Focus::Input, theme);
+    // A running turn turns the spinner in the title, so a model that is still working looks
+    // different from one that is stuck (#4).
+    let title = if app.busy { format!("Message {}", spinner(app.spinner)) } else { "Message".to_string() };
+    let block = pane(&title, app.focus == Focus::Input, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let ghost = app.ghost();
@@ -2149,12 +2341,16 @@ fn draw_approval(frame: &mut Frame, app: &mut App, theme: Theme, over: Rect) {
     }
     lines.push(Line::styled(safe::line(&prompt.reason), theme.dim()));
     lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::styled("[y]", theme.ok()),
-        Span::raw(" allow  "),
-        Span::styled("[n]", theme.bad()),
-        Span::raw(" deny"),
-    ]));
+    let option = |chosen: bool, key: &str, what: &str, style: Style| {
+        Line::from(vec![
+            Span::styled(if chosen { "› " } else { "  " }, theme.accent()),
+            Span::styled(format!("[{key}]"), style),
+            Span::styled(format!(" {what}"), if chosen { style.add_modifier(Modifier::BOLD) } else { style }),
+        ])
+    };
+    lines.push(option(app.approval_choice == 0, "y", "allow", theme.ok()));
+    lines.push(option(app.approval_choice == 1, "n", "deny", theme.bad()));
+    lines.push(Line::styled("↑/↓ choose · enter confirm · y/n shortcut", theme.dim()));
 
     let width = over.width.min(60);
     let height = u16::try_from(lines.len()).unwrap_or(u16::MAX).saturating_add(2).min(over.height);
@@ -2245,6 +2441,118 @@ pub(crate) mod tests {
             .join("\n")
     }
 
+    /// A new session opens on the landing: the mark, where it works, and what to try (#5).
+    #[test]
+    fn a_new_session_shows_the_landing() {
+        let mut app = App::new(false);
+        app.directory = "C:\\Users\\me\\project".into();
+        let shown = screen(&mut app, 100, 30);
+        for part in [
+            "nixxa",
+            "a sandboxed agent harness",
+            "working in",
+            "C:\\Users\\me\\project",
+            "type a message to start",
+            "/ commands · @ files · ctrl+k knowledge",
+            "ctrl+s sessions · ctrl+p policy · ctrl+l session · shift-tab mode",
+        ] {
+            assert!(shown.contains(part), "missing {part:?}:\n{shown}");
+        }
+        // Centered, not at the top: the mark has blank rows above it.
+        let mark = shown.lines().position(|line| line.contains('╭')).expect("the mark");
+        assert!(mark > 0, "the landing is centered:\n{shown}");
+        assert!(shown.lines().take(mark).all(|line| line.trim().is_empty()), "blank above the mark:\n{shown}");
+    }
+
+    /// The first message gives way to the transcript (issue #5).
+    #[test]
+    fn the_first_message_replaces_the_landing() {
+        let mut app = started();
+        app.directory = "/home/me/project".into();
+        assert!(screen(&mut app, 100, 30).contains("type a message to start"));
+        // Typing starts the first message: the landing gives way at once.
+        for c in "hello there".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert!(!screen(&mut app, 100, 30).contains("type a message to start"));
+        // Its message arrives: the transcript shows it.
+        app.apply(Event::Message {
+            turn: TurnId::new("t"),
+            message: Message::text(Role::User, "hello there", Timestamp(0)),
+        });
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("hello there"), "{shown}");
+        assert!(!shown.contains("a sandboxed agent harness"), "{shown}");
+    }
+
+    /// A startup note doesn't hide the landing: it is drawn on it (#5).
+    #[test]
+    fn the_landing_keeps_startup_notes_in_sight() {
+        let mut app = App::new(false);
+        app.note("Not found on this machine: claude-mem. The session starts without it.");
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("a sandboxed agent harness"), "the landing stays:\n{shown}");
+        assert!(shown.contains("note  Not found on this machine"), "the note is on it:\n{shown}");
+        assert!(shown.contains("type a message to start"), "{shown}");
+    }
+
+    /// The left pane (`ctrl+l`) shows the session: title, context, skills and MCP servers.
+    #[test]
+    fn the_left_pane_shows_the_session() {
+        let mut app = started();
+        app.brain = Some(BrainInfo {
+            provider: ProviderId::new("anthropic"),
+            model: "claude-sonnet-5-5".into(),
+            context_window: Some(200_000),
+        });
+        app.tokens = crate::app::TokenMeter { input: 12_000, output: 400, cached: 3_200, last_input: 8_100 };
+        app.skills = Some(std::sync::Arc::new(nixxa_knowledge::Skills::discover(Vec::new())));
+        app.mcp = vec!["github".into(), "docs".into()];
+        app.apply(Event::SourceStatus {
+            source: SourceInfo { id: SourceId::new("github"), name: "GitHub".into(), status: SourceStatus::Ready },
+        });
+        app.apply(Event::SourceStatus {
+            source: SourceInfo { id: SourceId::new("docs"), name: "Docs".into(), status: SourceStatus::Missing },
+        });
+        app.sidebar = true;
+        let shown = screen(&mut app, 100, 30);
+        for part in [
+            "Session",
+            "anthropic ·",
+            "Context",
+            "tokens",
+            "12.4k",
+            "used",
+            // 8,100 of 200,000: the latest step's share of the window.
+            "4%",
+            "cached",
+            "3.2k",
+            "Skills",
+            "MCPs",
+            "● github",
+            "○ docs",
+        ] {
+            assert!(shown.contains(part), "missing {part:?}:\n{shown}");
+        }
+        // A brain that doesn't know its window gets no guessed percentage: the tokens are shown.
+        app.brain.as_mut().unwrap().context_window = None;
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("8.1k") && !shown.contains("4%"), "{shown}");
+        // Under 70 columns the transcript keeps the whole width: no pane.
+        let narrow = screen(&mut app, 60, 20);
+        assert!(!narrow.contains("MCPs"), "no pane on a narrow screen:\n{narrow}");
+    }
+
+    /// The working directory is repository or user input: drawn safely, never run.
+    #[test]
+    fn the_landing_shows_an_untrusted_directory_safely() {
+        let mut app = App::new(false);
+        app.directory = format!("C:\\{HOSTILE}");
+        let shown = screen(&mut app, 120, 30);
+        assert!(shown.contains("working in") && shown.contains("PWNED-TITLE"), "{shown}");
+        assert!(!shown.contains('\x1b') && !shown.contains('\x07'), "no raw control characters:\n{shown}");
+    }
+
     #[test]
     fn a_cloud_form_shows_each_field_the_selected_ones_hint_and_how_it_signs_in() {
         let mut app = App::new(false);
@@ -2275,6 +2583,20 @@ pub(crate) mod tests {
         assert!(shown.contains("alt+1… send one as it is"), "the hint: {shown}");
         app.send_anyway = app.input_secrets().into_iter().map(|f| f.placeholder).collect();
         assert!(screen(&mut app, 140, 20).contains("⚠ a aws-access-key goes as it is (you chose; alt+1 undoes)"));
+    }
+
+    #[test]
+    fn the_message_pane_spins_while_a_turn_runs() {
+        let mut app = started();
+        assert!(!screen(&mut app, 100, 20).contains("Message ⠋"), "at rest there is no spinner");
+        app.busy = true;
+        assert!(screen(&mut app, 100, 20).contains("Message ⠋"), "a turn shows the first frame");
+        app.spin();
+        assert!(screen(&mut app, 100, 20).contains("Message ⠙"), "a tick moves it");
+        app.spinner = SPINNER.len();
+        assert!(screen(&mut app, 100, 20).contains("Message ⠋"), "it wraps around");
+        app.busy = false;
+        assert!(!screen(&mut app, 100, 20).contains("Message ⠋"), "a finished turn rests");
     }
 
     #[test]
@@ -2359,7 +2681,11 @@ pub(crate) mod tests {
         app.apply(Event::SessionStarted {
             session: SessionId::new("s1"),
             account: AccountRef::new("scripted", "default"),
-            brain: BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into() },
+            brain: BrainInfo {
+                provider: ProviderId::new("scripted"),
+                model: "scripted-1".into(),
+                context_window: None,
+            },
         });
         app.apply(Event::SandboxStatus {
             capabilities: SandboxCapabilities {
@@ -2450,6 +2776,31 @@ pub(crate) mod tests {
         for part in ["bubblewrap ● isolated", "mode: AUTO", "● 2 new"] {
             assert!(status.contains(part), "missing {part:?} in {status:?}");
         }
+    }
+
+    #[test]
+    fn the_status_line_shows_the_working_directory() {
+        let mut app = started();
+        app.directory = std::env::temp_dir().join("nixxa-status-project").display().to_string();
+        let status = screen_of(&mut app).lines().last().unwrap().to_string();
+        assert!(status.contains("cwd "), "{status}");
+        assert!(status.contains("nixxa-status-project"), "the folder's name is in sight: {status}");
+        // A directory is untrusted text: a control character in it is drawn visibly.
+        app.directory.push('\u{1b}');
+        let status = screen_of(&mut app).lines().last().unwrap().to_string();
+        assert!(status.contains("^["), "{status}");
+        assert!(!status.contains('\u{1b}'), "no raw escape: {status:?}");
+    }
+
+    #[test]
+    fn a_deep_directory_keeps_its_last_two_parts() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let deep = Path::new("one").join("two").join("three").join("project");
+        assert_eq!(short_path(&deep), format!("…{sep}three{sep}project"));
+        let two = Path::new("one").join("project");
+        assert_eq!(short_path(&two), two.display().to_string());
+        assert_eq!(short_path(Path::new("project")), "project");
+        assert_eq!(short_path(Path::new("")), "");
     }
 
     #[test]
@@ -2750,7 +3101,14 @@ pub(crate) mod tests {
         };
         let (prompt, _answer) = crate::ports::PendingApproval::for_test(request, "approval needed");
         app.ask(prompt);
-        assert!(screen(&mut app, 120, 20).contains("Approve action?"));
+        let shown = screen(&mut app, 120, 20);
+        assert!(shown.contains("Approve action?"), "{shown}");
+        // The options are a list to choose from, the first chosen until an arrow moves it.
+        assert!(shown.contains("› [y] allow") && shown.contains("[n] deny"), "{shown}");
+        assert!(shown.contains("↑/↓ choose · enter confirm"), "{shown}");
+        app.handle_key(key(KeyCode::Down));
+        let shown = screen(&mut app, 120, 20);
+        assert!(shown.contains("› [n] deny") && !shown.contains("› [y] allow"), "{shown}");
         for (width, height) in [(1, 1), (10, 5), (30, 8), (99, 12)] {
             screen(&mut app, width, height);
             app.focus = Focus::Conversation;
@@ -3061,6 +3419,11 @@ pub(crate) mod tests {
     #[test]
     fn reading_history_is_not_pushed_along_by_new_lines() {
         let mut app = started();
+        // A real message first: with notes alone the landing is drawn, and it doesn't scroll.
+        app.apply(Event::Message {
+            turn: TurnId::new("turn-0"),
+            message: Message::text(Role::User, "hello", Timestamp(0)),
+        });
         for i in 0..40 {
             app.note(format!("note {i}"));
         }
@@ -3076,6 +3439,24 @@ pub(crate) mod tests {
         app.note("and another");
         let _ = screen(&mut app, 80, 24);
         assert_eq!(app.scroll_back, 0);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_transcript_and_back() {
+        let mut app = started();
+        app.apply(Event::Message {
+            turn: TurnId::new("turn-0"),
+            message: Message::text(Role::User, "hello", Timestamp(0)),
+        });
+        for i in 0..40 {
+            app.note(format!("note {i}"));
+        }
+        let bottom = screen(&mut app, 80, 24);
+        app.wheel(true);
+        let up = screen(&mut app, 80, 24);
+        assert_ne!(up, bottom, "the wheel moved the view");
+        app.wheel(false);
+        assert_eq!(screen(&mut app, 80, 24), bottom, "down comes back to the bottom");
     }
 
     #[test]
@@ -3198,6 +3579,7 @@ pub(crate) mod tests {
         used.add(Some(&nixxa_contracts::Usage {
             input_tokens: 12_000,
             output_tokens: 300,
+            cached_tokens: 0,
             cost_micro_usd: Some(1_230_000),
         }));
         used.add(None);
@@ -3268,7 +3650,12 @@ pub(crate) mod tests {
     #[test]
     fn a_local_accounts_usage_is_never_a_floor() {
         let mut used = AccountUsage::new(nixxa_contracts::AccountRef::new("local", "default"));
-        used.add(Some(&nixxa_contracts::Usage { input_tokens: 10, output_tokens: 1, cost_micro_usd: Some(0) }));
+        used.add(Some(&nixxa_contracts::Usage {
+            input_tokens: 10,
+            output_tokens: 1,
+            cached_tokens: 0,
+            cost_micro_usd: Some(0),
+        }));
         used.add(None);
         assert!(!usage_words(Some(&used)).contains("+?"), "{}", usage_words(Some(&used)));
     }

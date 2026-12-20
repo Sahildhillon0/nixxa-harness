@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event as TermEvent, KeyCode,
-    KeyEvent, KeyModifiers,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
+    EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers, MouseEventKind,
 };
 use futures::StreamExt;
 use nixxa_contracts::Credentials;
@@ -593,6 +593,8 @@ async fn session_services(
             }
             app.skills = Some(skills.clone());
             personal.push(skills);
+            // The left pane lists them by name; each one's source carries its status.
+            app.mcp = config.mcp.iter().map(|server| server.name.clone()).collect();
             for server in &config.mcp {
                 use crate::config::{Kind, Run};
                 let detail = match &server.transport {
@@ -927,8 +929,10 @@ impl Frontend {
         // `init` enters raw mode and the alternate screen and restores them on panic.
         let terminal = ratatui::init();
         // Focus reporting tells whether the user is looking (D-069); terminals without it never
-        // say they lost focus, and then only the idle time counts.
-        let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
+        // say they lost focus, and then only the idle time counts. Mouse reporting is what turns
+        // the wheel into events Nixxa scrolls with instead of the terminal's own scrollback
+        // (D-195): text is still selected with shift held.
+        let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange, EnableMouseCapture);
         Self { display: Display::Local(terminal), input: Input::Local(crate::paste::Keys::new()), service: None }
     }
 
@@ -985,7 +989,7 @@ impl Frontend {
 
     fn restore(&mut self) {
         if matches!(self.display, Display::Local(_)) {
-            let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
+            let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange, DisableMouseCapture);
             ratatui::restore();
         }
     }
@@ -1122,6 +1126,11 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
     }
 
     let mut notifier = crate::notify::SystemNotifier;
+    // While a turn runs, a short tick moves the spinner by the message box and the loop
+    // redraws, so a model that is still working looks different from one that is stuck (#4).
+    // Idle, the branch is off and nothing redraws.
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let result = loop {
         let titles: Vec<String> = tabs.tabs.iter().map(tab_title).collect();
         let active = tabs.active;
@@ -1195,6 +1204,14 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                         }
                     }
                 }
+                Some(Ok(TermEvent::Mouse(mouse))) => {
+                    // The wheel scrolls the chat, or the terminal's scrollback over it (D-195);
+                    // clicks and moves have nothing to act on yet.
+                    if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+                        tabs.active_mut().app.wheel(mouse.kind == MouseEventKind::ScrollUp);
+                    }
+                    Vec::new()
+                }
                 Some(Ok(TermEvent::Paste(text))) => {
                     let id = tabs.active_id();
                     tabs.active_mut().app.paste(&text).into_iter().map(|effect| (id, effect)).collect()
@@ -1215,7 +1232,6 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                     frontend.resize(columns, rows);
                     Vec::new()
                 }
-                Some(Ok(_)) => Vec::new(),
                 Some(Err(err)) => break Err(err),
                 None => break Ok(()),
             },
@@ -1436,6 +1452,12 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                     }
                 }
                 produced
+            }
+            // A turn runs: one tick moves its spinner. The redraw at the top of the loop is
+            // the point; no effects follow.
+            _ = tick.tick(), if tabs.active().app.busy => {
+                tabs.active_mut().app.spin();
+                Vec::new()
             }
         };
         for tab in tabs.iter_mut() {

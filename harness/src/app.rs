@@ -81,6 +81,16 @@ pub(crate) struct Entry {
     pub(crate) text: String,
 }
 
+/// The tokens one session has used, for the left pane: everything sent and received, the share
+/// the provider served from its cache, and the latest step's input (the context in use).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TokenMeter {
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) cached: u64,
+    pub(crate) last_input: u64,
+}
+
 /// One line of the input's suggestion popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Hint {
@@ -395,6 +405,8 @@ pub(crate) struct App {
     pub(crate) mention_root: Option<PathBuf>,
     pub(crate) focus: Focus,
     approvals: VecDeque<PendingApproval>,
+    /// The approval prompt's chosen option: 0 allows, 1 denies. Arrows move it, Enter answers.
+    pub(crate) approval_choice: usize,
     /// A plan waiting for the user (plan mode, #2), and its view.
     pub(crate) plan: Option<(PendingPlanApproval, PlanView)>,
     /// The project's checks (D-085): found, and whether the user confirmed them.
@@ -404,6 +416,14 @@ pub(crate) struct App {
     /// A newer release, when the daily check found one (D-189): the status line shows it.
     pub(crate) update: Option<crate::update::Release>,
     pub(crate) busy: bool,
+    /// The spinner's step while a turn runs; the terminal loop's tick moves it (#4).
+    pub(crate) spinner: usize,
+    /// The left pane (`ctrl+l`) is shown: the title, the context, the skills and the MCP servers.
+    pub(crate) sidebar: bool,
+    /// Tokens this session sent, got back, had served from cache, and the last step's input.
+    pub(crate) tokens: TokenMeter,
+    /// The MCP servers this session was configured with, by name: their sources carry the status.
+    pub(crate) mcp: Vec<String>,
     pub(crate) notice: Option<String>,
     pub(crate) ended: bool,
     last_ctrl_c: Option<Instant>,
@@ -418,7 +438,8 @@ pub(crate) struct App {
     /// The start-up question (sandbox or this directory), until it is answered. It sits above
     /// everything else, the setup screen included.
     pub(crate) place: Option<PlacePicker>,
-    /// The directory Nixxa was started in, shown by the start-up question.
+    /// The directory Nixxa was started in (or the worktree since), shown by the start-up
+    /// question and short in the status line.
     pub(crate) directory: String,
     /// The same directory, to tell its sessions from the others in the session list.
     pub(crate) root: PathBuf,
@@ -509,11 +530,16 @@ impl App {
             mention_root: None,
             focus: Focus::Input,
             approvals: VecDeque::new(),
+            approval_choice: 0,
             plan: None,
             checks: None,
             checks_status: None,
             update: None,
             busy: false,
+            spinner: 0,
+            sidebar: false,
+            tokens: TokenMeter::default(),
+            mcp: Vec::new(),
             notice: None,
             ended: false,
             last_ctrl_c: None,
@@ -576,6 +602,12 @@ impl App {
     /// can't be picked.
     pub(crate) fn ask_place(&mut self, blocked: Vec<(Place, String)>) {
         self.place = Some(PlacePicker::new(blocked));
+    }
+
+    /// Moves the spinner by the message box one step; the terminal loop's tick calls it while
+    /// a turn runs, and the draw shows the step (#4).
+    pub(crate) fn spin(&mut self) {
+        self.spinner = self.spinner.wrapping_add(1);
     }
 
     /// Whether `ctrl-w` may close this tab now: a busy tab needs a second press within
@@ -946,6 +978,10 @@ impl App {
         self.worktrees = None;
         self.auto_again = false;
         self.busy = false;
+        // The tokens are the session's: a new one counts from zero (the last step's input
+        // included), and its MCP servers come with its own sources.
+        self.tokens = TokenMeter::default();
+        self.mcp.clear();
         self.ended = false;
     }
 
@@ -962,6 +998,21 @@ impl App {
     /// Adds a note from the harness itself to the conversation.
     pub(crate) fn note(&mut self, text: impl Into<String>) {
         self.conversation.push(Entry { speaker: Speaker::System, text: text.into() });
+    }
+
+    /// Whether this session is still new: nothing said or being written, nothing running, no
+    /// action yet. Notes (startup warnings, errors) don't count - they are shown on the landing
+    /// itself. The landing view takes the transcript's place until the first message, then
+    /// gives way to it.
+    pub(crate) fn landing(&self) -> bool {
+        self.conversation.iter().all(|entry| entry.speaker == Speaker::System)
+            && self.streaming.is_none()
+            && self.queued.is_empty()
+            && self.activity.is_empty()
+            && self.happenings.is_empty()
+            && self.input.is_empty()
+            && !self.busy
+            && !self.ended
     }
 
     /// A short name for this tab in the tab bar: its first request, else its session, else
@@ -991,6 +1042,7 @@ impl App {
 
     /// Queues an approval prompt.
     pub(crate) fn ask(&mut self, prompt: PendingApproval) {
+        self.approval_choice = 0;
         self.approvals.push_back(prompt);
     }
 
@@ -1040,17 +1092,18 @@ impl App {
                 None => self.sources.push(source),
             },
             Event::ModeChanged { mode } => self.mode = mode,
-            Event::AccountChanged { account, model } => {
+            Event::AccountChanged { account, brain } => {
                 if let Some(view) = self.accounts.as_mut() {
                     view.in_use = Some(account.clone());
                     view.pending = None;
                 }
-                self.brain = Some(BrainInfo { provider: account.provider.clone(), model });
+                self.brain = Some(brain);
                 self.account = Some(account);
             }
             Event::TurnStarted { .. } => {
                 self.close_undo("a turn started while /undo was open: open it again once it is over");
                 self.busy = true;
+                self.spinner = 0;
                 self.streaming = None;
                 self.scroll_back = 0;
             }
@@ -1103,10 +1156,16 @@ impl App {
                 }
             }
             // A cost the provider didn't give is never counted as nothing: the total says so.
-            Event::Usage { usage, .. } => match usage.cost_micro_usd {
-                Some(cost) => self.cost_micro_usd += cost,
-                None => self.cost_unknown = true,
-            },
+            Event::Usage { usage, .. } => {
+                self.tokens.input += usage.input_tokens;
+                self.tokens.output += usage.output_tokens;
+                self.tokens.cached += usage.cached_tokens;
+                self.tokens.last_input = usage.input_tokens;
+                match usage.cost_micro_usd {
+                    Some(cost) => self.cost_micro_usd += cost,
+                    None => self.cost_unknown = true,
+                }
+            }
             // A model on the user's own server costs nothing, even for a step cut short (D-112).
             Event::UsageUnknown { account } => self.cost_unknown |= account.provider.as_str() != crate::wiring::LOCAL,
             // What is left of the configured budgets, for the status bar (Stage 14).
@@ -1403,6 +1462,11 @@ impl App {
         // Over an approval prompt too: turning a source off may be the answer.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
             self.open_knowledge();
+            return Vec::new();
+        }
+        // Over an approval prompt too: the left pane is only shown or hidden.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
+            self.sidebar = !self.sidebar;
             return Vec::new();
         }
         // Over an approval prompt too: what an agent did in its worktree may be the answer.
@@ -1936,15 +2000,29 @@ impl App {
         }
     }
 
+    /// Answers the approval prompt on screen: the arrows move the choice, Enter takes it, and
+    /// `y`/`n` are shortcuts for the two. Any other key is held back until it is answered.
     fn answer_approval(&mut self, code: KeyCode) {
+        const OPTIONS: usize = 2;
         let verdict = match code {
+            KeyCode::Up | KeyCode::Left => {
+                self.approval_choice = (self.approval_choice + OPTIONS - 1) % OPTIONS;
+                return;
+            }
+            KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
+                self.approval_choice = (self.approval_choice + 1) % OPTIONS;
+                return;
+            }
             KeyCode::Char('y' | 'Y') => Verdict::Allow,
             KeyCode::Char('n' | 'N') => Verdict::Deny("denied by the user".into()),
+            KeyCode::Enter if self.approval_choice == 0 => Verdict::Allow,
+            KeyCode::Enter => Verdict::Deny("denied by the user".into()),
             _ => return,
         };
         if let Some(prompt) = self.approvals.pop_front() {
             prompt.answer(verdict);
         }
+        self.approval_choice = 0;
     }
 
     /// While a project skill waits for its first yes: y approves it, n or esc leaves it.
@@ -2351,6 +2429,19 @@ impl App {
         }
     }
 
+    /// The mouse wheel (D-195): over the terminal it scrolls its scrollback, else the transcript,
+    /// three lines a notch as most terminals scroll. It works in every focus, like pgup/pgdn,
+    /// so a touchpad scrolls the chat from the message box too.
+    pub(crate) fn wheel(&mut self, up: bool) {
+        const LINES: usize = 3;
+        if self.terminal.shown {
+            self.terminal.wheel(up);
+            return;
+        }
+        self.scroll_back =
+            if up { self.scroll_back.saturating_add(LINES) } else { self.scroll_back.saturating_sub(LINES) };
+    }
+
     /// pgup/pgdn scroll the transcript, home goes to its top and end back to the newest and the
     /// bottom. Works from the message box too, so history can be read while typing.
     fn scroll_transcript(&mut self, code: KeyCode) {
@@ -2446,6 +2537,31 @@ pub(crate) mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("9.9.9"));
         assert_eq!(app.update.as_ref().map(|r| r.version), Some(crate::update::Version(9, 9, 9)));
+    }
+
+    /// The landing holds while the session is new and gives way once anything happens in it.
+    #[test]
+    fn the_landing_shows_only_while_the_session_is_new() {
+        let mut app = App::new(false);
+        assert!(app.landing());
+        // Typing the first message starts the session: the landing gives way, and clearing the
+        // message brings it back.
+        type_text(&mut app, "hello");
+        assert!(!app.landing());
+        app.input.clear();
+        assert!(app.landing());
+        // A turn in flight leaves it, and so does its first message.
+        app.apply(Event::TurnStarted { turn: turn() });
+        assert!(!app.landing());
+        app.apply(Event::Message { turn: turn(), message: Message::text(Role::User, "hello", Timestamp(0)) });
+        assert!(!app.landing());
+        // A note is shown on the landing, not instead of it; a real message takes over.
+        app.start_over();
+        assert!(app.landing());
+        app.note("something happened");
+        assert!(app.landing(), "a note is shown on the landing, not instead of it");
+        app.apply(Event::Message { turn: turn(), message: Message::text(Role::User, "hello", Timestamp(0)) });
+        assert!(!app.landing());
     }
 
     fn key_form(app: &App) -> &KeyForm {
@@ -2631,6 +2747,31 @@ pub(crate) mod tests {
         app.handle_key(ctrl(']'));
         app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(answer.try_recv(), Ok(Verdict::Allow), "answered once the user left the terminal");
+    }
+
+    #[test]
+    fn the_approval_is_chosen_with_the_arrows_or_its_shortcuts() {
+        let mut app = App::new(true);
+        let (prompt, mut answer) = PendingApproval::for_test(request("a1"), "exec asks first");
+        app.ask(prompt);
+        // The arrows move the choice and enter takes it: deny is the second option.
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(answer.try_recv(), Ok(Verdict::Deny("denied by the user".into())));
+        // A key that answers nothing is held back; the shortcuts answer directly.
+        let (prompt, mut answer) = PendingApproval::for_test(request("a2"), "exec asks first");
+        app.ask(prompt);
+        assert!(app.handle_key(key(KeyCode::Char('x'))).is_empty());
+        assert!(answer.try_recv().is_err(), "not answered by a key that isn't one");
+        app.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(answer.try_recv(), Ok(Verdict::Allow));
+        // Up wraps from allow to deny and round again.
+        let (prompt, mut answer) = PendingApproval::for_test(request("a3"), "exec asks first");
+        app.ask(prompt);
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(answer.try_recv(), Ok(Verdict::Deny("denied by the user".into())));
+        assert!(app.input.is_empty(), "answering never types");
     }
 
     #[test]
@@ -2856,7 +2997,10 @@ pub(crate) mod tests {
         let view = app.accounts.as_ref().unwrap();
         assert!(view.message.as_ref().is_some_and(|(m, _)| m.contains("when the running turn ends")));
         assert_eq!(view.pending, Some(work.clone()));
-        app.apply(Event::AccountChanged { account: work.clone(), model: "m".into() });
+        app.apply(Event::AccountChanged {
+            account: work.clone(),
+            brain: BrainInfo { provider: work.provider.clone(), model: "m".into(), context_window: None },
+        });
         let view = app.accounts.as_ref().unwrap();
         assert_eq!((view.in_use.clone(), view.pending.clone()), (Some(work), None));
     }
@@ -2939,7 +3083,12 @@ pub(crate) mod tests {
     fn an_unknown_cost_makes_the_total_a_floor_and_a_switch_shows_the_new_account() {
         let mut app = App::new(true);
         let account = AccountRef::new("gemini", "work");
-        let priced = nixxa_contracts::Usage { input_tokens: 1, output_tokens: 1, cost_micro_usd: Some(10_000) };
+        let priced = nixxa_contracts::Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cached_tokens: 0,
+            cost_micro_usd: Some(10_000),
+        };
         app.apply(Event::Usage { account: account.clone(), usage: priced });
         assert!(!app.cost_unknown);
         app.apply(Event::UsageUnknown { account: account.clone() });
@@ -2948,9 +3097,21 @@ pub(crate) mod tests {
         let unpriced = nixxa_contracts::Usage { cost_micro_usd: None, ..priced };
         app.apply(Event::Usage { account: account.clone(), usage: unpriced });
         assert!(app.cost_unknown, "no price is not free");
-        app.apply(Event::AccountChanged { account: account.clone(), model: "gemini-3.8-flash".into() });
+        app.apply(Event::AccountChanged {
+            account: account.clone(),
+            brain: BrainInfo {
+                provider: account.provider.clone(),
+                model: "gemini-3.8-flash".into(),
+                context_window: Some(1_048_576),
+            },
+        });
         assert_eq!(app.account, Some(account));
         assert_eq!(app.brain.as_ref().map(|b| b.model.as_str()), Some("gemini-3.8-flash"));
+        assert_eq!(
+            app.brain.as_ref().and_then(|b| b.context_window),
+            Some(1_048_576),
+            "the window comes with the model"
+        );
     }
 
     #[test]
@@ -3253,11 +3414,41 @@ pub(crate) mod tests {
     #[test]
     fn usage_cost_adds_up() {
         let mut app = App::new(true);
-        let usage = Usage { input_tokens: 1, output_tokens: 1, cost_micro_usd: Some(1_500) };
+        let usage = Usage { input_tokens: 1, output_tokens: 1, cached_tokens: 0, cost_micro_usd: Some(1_500) };
         let account = AccountRef::new("p", "a");
         app.apply(Event::Usage { account: account.clone(), usage });
         app.apply(Event::Usage { account, usage });
         assert_eq!(app.cost_micro_usd, 3_000);
+    }
+
+    #[test]
+    fn usage_fills_the_token_meter() {
+        let mut app = App::new(true);
+        let account = AccountRef::new("p", "a");
+        let usage = Usage { input_tokens: 1_200, output_tokens: 30, cached_tokens: 1_000, cost_micro_usd: Some(1) };
+        app.apply(Event::Usage { account: account.clone(), usage });
+        app.apply(Event::Usage { account, usage: Usage { input_tokens: 800, ..usage } });
+        assert_eq!(app.tokens.input, 2_000);
+        assert_eq!(app.tokens.output, 60);
+        assert_eq!(app.tokens.cached, 2_000);
+        assert_eq!(app.tokens.last_input, 800, "the latest step's input, not the sum");
+        // A new session starts the meter over.
+        app.start_over();
+        assert_eq!(app.tokens, TokenMeter::default());
+    }
+
+    #[test]
+    fn ctrl_l_shows_and_hides_the_left_pane() {
+        let mut app = App::new(true);
+        assert!(!app.sidebar);
+        assert!(app.handle_key(ctrl('l')).is_empty());
+        assert!(app.sidebar);
+        // Over an approval prompt too: it only shows or hides.
+        let (prompt, _answer) = crate::ports::PendingApproval::for_test(request("a1"), "r");
+        app.ask(prompt);
+        assert!(app.approval().is_some());
+        assert!(app.handle_key(ctrl('l')).is_empty());
+        assert!(!app.sidebar);
     }
 
     #[test]
@@ -3316,6 +3507,29 @@ pub(crate) mod tests {
         assert_eq!(app.scroll_back, usize::MAX, "clamped to the top when drawn");
         app.handle_key(key(KeyCode::End));
         assert_eq!(app.scroll_back, 0);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_chat_and_the_terminal_pane() {
+        let mut app = App::new(true);
+        app.wheel(true);
+        assert_eq!(app.scroll_back, 3);
+        app.wheel(true);
+        assert_eq!(app.scroll_back, 6);
+        app.wheel(false);
+        assert_eq!(app.scroll_back, 3);
+        app.wheel(false);
+        app.wheel(false);
+        assert_eq!(app.scroll_back, 0, "never past the bottom");
+        // Over the terminal, the wheel scrolls its scrollback, not the chat behind it.
+        app.terminal.shown = true;
+        for i in 0..40 {
+            app.terminal.feed(format!("line {i}\r\n").as_bytes());
+        }
+        app.wheel(true);
+        assert_eq!((app.scroll_back, app.terminal.scrolled()), (0, 3));
+        app.wheel(false);
+        assert_eq!(app.terminal.scrolled(), 0);
     }
 
     #[test]

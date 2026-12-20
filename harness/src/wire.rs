@@ -7,7 +7,7 @@
 //! The screen is sent whole (not as diffs): a client that attaches late gets the current screen
 //! in one message, and there is no state to resynchronise.
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
 use serde::{Deserialize, Serialize};
@@ -244,7 +244,8 @@ impl From<WireModifier> for Modifier {
 }
 
 /// An input event, as Nixxa sends it. Only what the engine acts on: a key's code and
-/// modifiers (its press/release kind and lock state are not used), a paste, focus and size.
+/// modifiers (its press/release kind and lock state are not used), a paste, focus, size and the
+/// mouse wheel's direction (where the pointer is and the other mouse events are not used).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum WireInput {
     Key { code: WireKeyCode, modifiers: Vec<WireKeyModifier> },
@@ -252,10 +253,12 @@ pub(crate) enum WireInput {
     FocusGained,
     FocusLost,
     Resize { columns: u16, rows: u16 },
+    Scroll { up: bool },
 }
 
 impl WireInput {
-    /// The wire form of a terminal event; `None` for the ones Nixxa doesn't act on (mouse).
+    /// The wire form of a terminal event; `None` for the ones Nixxa doesn't act on (clicks and
+    /// pointer moves).
     pub(crate) fn of(event: Event) -> Option<Self> {
         Some(match event {
             Event::Key(key) => {
@@ -265,7 +268,11 @@ impl WireInput {
             Event::FocusGained => Self::FocusGained,
             Event::FocusLost => Self::FocusLost,
             Event::Resize(columns, rows) => Self::Resize { columns, rows },
-            Event::Mouse(_) => return None,
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => Self::Scroll { up: true },
+                MouseEventKind::ScrollDown => Self::Scroll { up: false },
+                _ => return None,
+            },
         })
     }
 
@@ -280,6 +287,13 @@ impl WireInput {
             Self::FocusGained => Event::FocusGained,
             Self::FocusLost => Event::FocusLost,
             Self::Resize { columns, rows } => Event::Resize(*columns, *rows),
+            // Where the pointer was is not sent: the wheel scrolls whatever is on screen.
+            Self::Scroll { up } => Event::Mouse(MouseEvent {
+                kind: if *up { MouseEventKind::ScrollUp } else { MouseEventKind::ScrollDown },
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
         })
     }
 }
@@ -560,10 +574,15 @@ mod tests {
             let wire = WireInput::of(event.clone()).expect("an event");
             assert_eq!(wire.to_event(), Some(event));
         }
-        // A mouse event is not sent, and a key this end doesn't know is dropped.
+        // The wheel goes over and comes back; a click or a move is not sent.
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            let event = Event::Mouse(MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE });
+            let wire = WireInput::of(event.clone()).expect("the wheel");
+            assert_eq!(wire.to_event(), Some(event));
+        }
         assert_eq!(
-            WireInput::of(Event::Mouse(crossterm::event::MouseEvent {
-                kind: crossterm::event::MouseEventKind::Moved,
+            WireInput::of(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
                 column: 0,
                 row: 0,
                 modifiers: KeyModifiers::NONE,
