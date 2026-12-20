@@ -36,7 +36,8 @@ pub(crate) struct Decoder {
     text: String,
     calls: BTreeMap<u64, Call>,
     finish_reason: Option<String>,
-    usage: Option<(u64, u64)>,
+    /// The step's tokens: input, output, and how many of the input came from the server's cache.
+    usage: Option<(u64, u64, u64)>,
     finished: bool,
     /// Tools are prompted (D-111): a call is the JSON block that ends the answer.
     prompted: bool,
@@ -103,7 +104,8 @@ impl Decoder {
             if let (Some(prompt), Some(completion)) =
                 (usage["prompt_tokens"].as_u64(), usage["completion_tokens"].as_u64())
             {
-                self.usage = Some((prompt, completion));
+                let cached = usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+                self.usage = Some((prompt, completion, cached));
             }
         }
         // OpenRouter reports the step's cost in credits, which are US dollars.
@@ -153,7 +155,7 @@ impl Decoder {
     }
 
     fn usage(&self) -> Option<Result<BrainEvent, BrainError>> {
-        let (input_tokens, output_tokens) = self.usage?;
+        let (input_tokens, output_tokens, cached_tokens) = self.usage?;
         // A local server bills nothing; a server that reports its cost is believed; anything
         // else has no price, and none is guessed.
         let cost_micro_usd = if self.local {
@@ -163,7 +165,7 @@ impl Decoder {
         } else {
             quirks::cost_micro_usd(self.prices, &self.model, input_tokens, output_tokens)
         };
-        Some(Ok(BrainEvent::Usage { usage: Usage { input_tokens, output_tokens, cost_micro_usd } }))
+        Some(Ok(BrainEvent::Usage { usage: Usage { input_tokens, output_tokens, cached_tokens, cost_micro_usd } }))
     }
 
     fn finish(&mut self) -> Items {

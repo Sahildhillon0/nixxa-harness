@@ -188,8 +188,9 @@ fn exec(command: &str) -> Action {
     }
 }
 
-const LOCAL_USAGE: BrainEvent =
-    BrainEvent::Usage { usage: Usage { input_tokens: 120, output_tokens: 30, cost_micro_usd: Some(0) } };
+const LOCAL_USAGE: BrainEvent = BrainEvent::Usage {
+    usage: Usage { input_tokens: 120, output_tokens: 30, cached_tokens: 0, cost_micro_usd: Some(0) },
+};
 
 // ---------------------------------------------------------------------------------------------
 // Streams
@@ -596,7 +597,7 @@ async fn openrouter_gets_the_signed_in_key_its_url_and_attribution_headers() {
     });
     assert_eq!(
         usage,
-        Some(Usage { input_tokens: 50, output_tokens: 5, cost_micro_usd: Some(421) }),
+        Some(Usage { input_tokens: 50, output_tokens: 5, cached_tokens: 0, cost_micro_usd: Some(421) }),
         "the reported cost"
     );
 }
@@ -766,7 +767,10 @@ async fn groq_usage_in_x_groq_is_counted_and_priced() {
         BrainEvent::Usage { usage } => Some(usage),
         _ => None,
     });
-    assert_eq!(usage, Some(Usage { input_tokens: 1_000, output_tokens: 100, cost_micro_usd: Some(206) }));
+    assert_eq!(
+        usage,
+        Some(Usage { input_tokens: 1_000, output_tokens: 100, cached_tokens: 0, cost_micro_usd: Some(206) })
+    );
     let sent = fixtures.sent().remove(0);
     assert_eq!(sent.url, "https://api.groq.com/openai/v1/chat/completions");
     assert_eq!(sent.body.unwrap()["stream_options"], json!({ "include_usage": true }));
@@ -956,6 +960,51 @@ async fn a_local_model_is_trimmed_to_the_context_it_is_loaded_with() {
     let fixtures = Fixtures::with(vec![lm_studio(Some(131_072)), fixture("text.sse")]);
     ok(collect(&profiled(&fixtures, capped), long_history()).await);
     assert!(!fixtures.sent()[1].body.as_ref().unwrap()["messages"].to_string().contains(&"x".repeat(20_000)));
+}
+
+/// A model loaded with 4M tokens of context must not be treated as a small one.
+#[tokio::test]
+async fn a_model_loaded_with_millions_of_tokens_keeps_a_long_history() {
+    let fixtures = Fixtures::with(vec![lm_studio(Some(4_194_304)), fixture("text.sse")]);
+    ok(collect(&profiled(&fixtures, small_output()), long_history()).await);
+    let messages = fixtures.sent()[1].body.as_ref().unwrap()["messages"].to_string();
+    assert_eq!(messages.matches(&"x".repeat(20_000)).count(), 2, "nothing trimmed at 4M");
+}
+
+/// One long turn (many steps, no new user message) is trimmed inside itself, since dropping old
+/// exchanges can't shrink it.
+#[tokio::test]
+async fn one_long_turn_is_trimmed_inside_itself_not_refused() {
+    let profile =
+        crate::Profile { context_window: Some(8_192), max_output_tokens: Some(1_024), ..crate::Profile::default() };
+    let fixtures = Fixtures::with(vec![lm_studio(Some(4_194_304)), fixture("text.sse")]);
+    let at = Timestamp(0);
+    let mut messages = vec![Message::text(Role::User, "go", at)];
+    for i in 0..12 {
+        let id = format!("call_{i}");
+        let request = ActionRequest { id: ActionId::new(&id), action: exec("ls"), reason: None };
+        let observation = nixxa_contracts::Observation::new(
+            ActionId::new(&id),
+            nixxa_contracts::Outcome::Text { content: "x".repeat(3_000) },
+        );
+        messages.push(Message { role: Role::Agent, content: Content::Action { request }, at });
+        messages.push(Message { role: Role::Observation, content: Content::Observation { observation }, at });
+    }
+    ok(collect(&profiled(&fixtures, profile), context(messages)).await);
+    let all = fixtures.sent()[1].body.as_ref().unwrap()["messages"].to_string();
+    assert!(all.contains("trimmed to fit"), "the oldest steps go");
+    assert!(all.contains("call_11"), "the newest step stays");
+    assert!(!all.contains("call_0\""), "the oldest step went");
+}
+
+/// When even the newest message can't fit, the error says the window and what to do.
+#[tokio::test]
+async fn a_message_too_large_for_the_window_says_which_window() {
+    let fixtures = Fixtures::with(vec![lm_studio(Some(8_192))]);
+    let messages = vec![Message::text(Role::User, "x".repeat(100_000), Timestamp(0))];
+    let err = profiled(&fixtures, small_output()).think(context(messages)).await.err().expect("refused");
+    let text = err.to_string();
+    assert!(text.contains("8192") && text.contains("raise"), "{text}");
 }
 
 #[tokio::test]

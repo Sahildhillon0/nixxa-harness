@@ -254,9 +254,9 @@ impl GeminiBrain {
             .saturating_sub(u64::from(max_tokens))
             .saturating_sub(self.config.context_window / 10)
             .saturating_sub(fixed);
-        let start = trim::keep_from(&context.messages, budget)?;
+        let fitted = trim::fit(&context.messages, budget, self.config.context_window)?;
         let mut body = json!({
-            "contents": request::contents(&context.messages[start..], start > 0, self.own()),
+            "contents": request::contents(&fitted.messages, fitted.trimmed, self.own()),
             "systemInstruction": { "parts": [{ "text": system }] },
             "generationConfig": { "maxOutputTokens": max_tokens },
         });
@@ -285,7 +285,11 @@ fn check_model(model: &str) -> Result<(), BrainError> {
 #[async_trait]
 impl Brain for GeminiBrain {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: ProviderId::new(self.own()), model: self.config.model.clone() }
+        BrainInfo {
+            provider: ProviderId::new(self.own()),
+            model: self.config.model.clone(),
+            context_window: Some(self.config.context_window),
+        }
     }
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {

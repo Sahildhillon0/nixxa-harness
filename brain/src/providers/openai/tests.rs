@@ -178,6 +178,7 @@ fn usage() -> BrainEvent {
         usage: Usage {
             input_tokens: 1_200,
             output_tokens: 300,
+            cached_tokens: 1_000,
             cost_micro_usd: Some((200 * 2_500 + 1_000 * 250 + 300 * 15_000_u64).div_ceil(1000)),
         },
     }

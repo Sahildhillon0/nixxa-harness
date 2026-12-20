@@ -13,8 +13,8 @@ pub(crate) fn from_status(status: u16, retry_after: Option<&str>, body: &[u8], k
     match (status, kind.as_deref()) {
         (401 | 403, _) | (_, Some("authentication_error" | "permission_error")) => BrainError::Auth(message),
         (429, _) | (_, Some("rate_limit_error")) => BrainError::RateLimited { retry_after_ms },
-        (413, _) | (_, Some("request_too_large")) => BrainError::ContextTooLarge,
-        (400, _) if is_context_too_long(&message) => BrainError::ContextTooLarge,
+        (413, _) | (_, Some("request_too_large")) => BrainError::ContextTooLarge { window: None },
+        (400, _) if is_context_too_long(&message) => BrainError::ContextTooLarge { window: None },
         (_, Some(kind)) => BrainError::Provider(format!("{kind} (HTTP {status}): {message}")),
         _ => BrainError::Provider(format!("HTTP {status}: {message}")),
     }
@@ -28,8 +28,8 @@ pub(crate) fn from_stream_error(data: &Value, key: &str) -> BrainError {
     match kind {
         "authentication_error" | "permission_error" => BrainError::Auth(message),
         "rate_limit_error" => BrainError::RateLimited { retry_after_ms: None },
-        "request_too_large" => BrainError::ContextTooLarge,
-        _ if is_context_too_long(&message) => BrainError::ContextTooLarge,
+        "request_too_large" => BrainError::ContextTooLarge { window: None },
+        _ if is_context_too_long(&message) => BrainError::ContextTooLarge { window: None },
         _ => BrainError::Provider(format!("{kind}: {message}")),
     }
 }
@@ -74,10 +74,13 @@ mod tests {
             from_status(429, Some("Wed, 21 Oct 2026 07:28:00 GMT"), b"", KEY),
             BrainError::RateLimited { retry_after_ms: None }
         );
-        assert_eq!(from_status(413, None, &body("request_too_large", "big"), KEY), BrainError::ContextTooLarge);
+        assert_eq!(
+            from_status(413, None, &body("request_too_large", "big"), KEY),
+            BrainError::ContextTooLarge { window: None }
+        );
         assert_eq!(
             from_status(400, None, &body("invalid_request_error", "prompt is too long: 1200000 tokens > 1000000"), KEY),
-            BrainError::ContextTooLarge
+            BrainError::ContextTooLarge { window: None }
         );
         assert_eq!(
             from_status(400, None, &body("invalid_request_error", "messages: roles must alternate"), KEY),

@@ -23,7 +23,7 @@ pub(crate) fn from_status(status: u16, retry_after: Option<&str>, body: &[u8], k
         429 => {
             BrainError::RateLimited { retry_after_ms: retry_after.and_then(seconds).or_else(|| retry_delay(&error)) }
         }
-        400 if is_context_too_long(&message) => BrainError::ContextTooLarge,
+        400 if is_context_too_long(&message) => BrainError::ContextTooLarge { window: None },
         404 => BrainError::Provider(format!("not found (HTTP 404): {message}")),
         _ => BrainError::Provider(format!("HTTP {status}: {message}")),
     }
@@ -32,7 +32,11 @@ pub(crate) fn from_status(status: u16, retry_after: Option<&str>, body: &[u8], k
 /// An `error` object inside the stream.
 pub(crate) fn from_stream_error(error: &Value, key: &str) -> BrainError {
     let message = scrub(error["message"].as_str().unwrap_or("no message"), key);
-    if is_context_too_long(&message) { BrainError::ContextTooLarge } else { BrainError::Provider(message) }
+    if is_context_too_long(&message) {
+        BrainError::ContextTooLarge { window: None }
+    } else {
+        BrainError::Provider(message)
+    }
 }
 
 fn is_context_too_long(message: &str) -> bool {
@@ -98,7 +102,7 @@ mod tests {
             "The input token count (2000000) exceeds the maximum number of tokens allowed (1048576).",
             json!([]),
         );
-        assert_eq!(from_status(400, None, &long, KEY), BrainError::ContextTooLarge);
+        assert_eq!(from_status(400, None, &long, KEY), BrainError::ContextTooLarge { window: None });
         assert_eq!(from_status(503, None, b"down", KEY), BrainError::Provider("HTTP 503: HTTP 503".into()));
         assert!(!from_stream_error(&json!({ "message": KEY }), KEY).to_string().contains(KEY));
     }
