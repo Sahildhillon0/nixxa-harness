@@ -4,7 +4,7 @@ Every model provider and every integration key goes through one place. You can k
 
 ## Add an account
 
-Press `ctrl-a`, then `a`, to open the setup screen. It opens on its own the first time.
+Type `/connect`, then press `a`, to open the setup screen. It opens on its own the first time.
 
 | Kind | Providers | What you give Nixxa |
 |---|---|---|
@@ -66,7 +66,7 @@ nixxa
 
 ## The account switcher
 
-`ctrl-a` lists every account with its model and what it has used across sessions.
+`/connect` lists every account with its model and what it has used across sessions.
 
 | Key | Action |
 |---|---|

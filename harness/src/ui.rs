@@ -27,6 +27,8 @@ use nixxa_sandbox::network::PRESETS;
 const LABEL: usize = 6;
 /// The column the suggestion popup keeps for a command or file name.
 const NAME_COLUMN: usize = 24;
+/// The most rows the suggestion popup shows at once; it scrolls for the rest.
+const HINTS_SHOWN: usize = 8;
 
 /// Colour with meaning, or no colour at all (`NO_COLOR`).
 #[derive(Clone, Copy)]
@@ -753,7 +755,7 @@ fn cell_width(c: char) -> usize {
 
 /// The keys, for the empty message box.
 fn idle_keys(app: &App) -> String {
-    let accounts = if app.setup_available { " · ctrl-a accounts" } else { "" };
+    let accounts = if app.setup_available { " · /connect accounts · /model" } else { "" };
     format!(
         "enter send · tab transcript · ctrl-o output · shift-tab mode · ctrl-t terminal · ctrl-s sessions{accounts} · ctrl-z undo · ctrl-p policy · ctrl-n network · ctrl-k knowledge · ctrl-r worktrees · alt-enter newline · ctrl-c interrupt"
     )
@@ -763,19 +765,24 @@ fn idle_keys(app: &App) -> String {
 /// the chosen one highlighted. It covers the bottom of `area` (the conversation).
 fn draw_hints(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     let Some(completion) = app.popup() else { return };
-    let rows = u16::try_from(completion.hints.len().min(8)).unwrap_or(8);
+    let shown = completion.hints.len().min(HINTS_SHOWN);
+    let rows = u16::try_from(shown).unwrap_or(8);
     let height = rows + 2;
     if area.height < height {
         return;
     }
     let popup = Rect { x: area.x, y: area.bottom() - height, width: area.width.min(80), height };
     let selected = app.selected_hint().min(completion.hints.len().saturating_sub(1));
+    // The window scrolls with the selection, so a hint below the first rows is still drawn.
+    let first = (selected + 1).saturating_sub(shown);
     let room = usize::from(popup.width).saturating_sub(2 + 1 + NAME_COLUMN);
+    let more = completion.hints.len() > shown;
     let lines: Vec<Line> = completion
         .hints
         .iter()
-        .take(8)
         .enumerate()
+        .skip(first)
+        .take(shown)
         .map(|(i, hint)| {
             let style = if i == selected { theme.accent().add_modifier(Modifier::BOLD) } else { Style::new() };
             Line::from(vec![
@@ -784,12 +791,13 @@ fn draw_hints(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
             ])
         })
         .collect();
-    let title = match completion.kind {
+    let name = match completion.kind {
         Completing::Slash => "Commands",
         Completing::Mention => "Files",
     };
+    let title = if more { format!("{name} {}/{}", selected + 1, completion.hints.len()) } else { name.to_string() };
     frame.render_widget(Clear, popup);
-    frame.render_widget(Paragraph::new(lines).block(pane(title, true, theme)), popup);
+    frame.render_widget(Paragraph::new(lines).block(pane(&title, true, theme)), popup);
 }
 
 /// `text` cut to `cap` characters.
@@ -1502,7 +1510,7 @@ pub(crate) fn usage_words(usage: Option<&AccountUsage>) -> String {
     words
 }
 
-/// The accounts screen (`ctrl-a`, D-106), over the panes. Labels, hints and models are the
+/// The accounts screen (`/connect`, D-106), over the panes. Labels, hints and models are the
 /// user's or a server's: every one goes through `safe::line`.
 fn draw_accounts(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     let Some(view) = app.accounts.as_ref() else { return };
@@ -2281,6 +2289,23 @@ pub(crate) mod tests {
         assert!(shown.contains("> /plan"), "the ghost completes it in the input: {shown}");
     }
 
+    /// Regression: the popup showed the first 8 commands only, so ↓ past them chose a command
+    /// that wasn't drawn.
+    #[test]
+    fn the_command_popup_scrolls_with_the_selection() {
+        let mut app = started();
+        app.handle_key(key(KeyCode::Char('/')));
+        let all = crate::commands::BUILTINS.len();
+        assert!(all > 8);
+        assert!(screen(&mut app, 120, 30).contains(&format!("Commands 1/{all}")));
+        for _ in 1..all {
+            app.handle_key(key(KeyCode::Down));
+        }
+        let shown = screen(&mut app, 120, 30);
+        assert!(shown.contains("/help") && shown.contains(&format!("Commands {all}/{all}")), "{shown}");
+        assert!(!shown.contains("/ask "), "the first ones scrolled away: {shown}");
+    }
+
     #[test]
     fn the_file_popup_lists_matching_files() {
         let dir = std::env::temp_dir().join(format!("nixxa-ui-mentions-{}", std::process::id()));
@@ -2955,9 +2980,9 @@ pub(crate) mod tests {
     fn the_empty_message_box_shows_the_keys_and_offers_the_key_setup_when_available() {
         let mut app = started();
         let shown = screen(&mut app, 200, 20);
-        assert!(shown.contains("ctrl-o output") && !shown.contains("ctrl-a accounts"), "{shown}");
+        assert!(shown.contains("ctrl-o output") && !shown.contains("/connect accounts"), "{shown}");
         app.setup_available = true;
-        assert!(screen(&mut app, 200, 20).contains("ctrl-a accounts"));
+        assert!(screen(&mut app, 200, 20).contains("/connect accounts"));
         app.input = "hi".into();
         assert!(!screen(&mut app, 200, 20).contains("ctrl-o output"), "gone once typing");
     }
@@ -3151,7 +3176,10 @@ pub(crate) mod tests {
         let mut app = started();
         app.setup_available = true;
         app.account = Some(AccountRef::new("gemini", "work"));
-        app.handle_key(crate::app::tests::ctrl('a'));
+        for c in "/connect".chars() {
+            app.handle_key(crossterm::event::KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_key(crossterm::event::KeyEvent::from(KeyCode::Enter));
         assert!(screen(&mut app, 140, 30).contains("Loading…"));
         let row = |label: &str, usage: Option<AccountUsage>| crate::wiring::AccountRow {
             info: AccountInfo {

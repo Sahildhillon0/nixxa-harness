@@ -120,7 +120,8 @@ cargo run -p nixxa-harness
 | `tab` | Move between your message and the transcript (then `↑`/`↓` choose an action) |
 | `m` (when not typing) | Cycle the mode, including LOCKED |
 | `ctrl-z` or `/undo` | Show what going back would change, then restore |
-| `ctrl-a` | Accounts and setup |
+| `/connect` | Accounts and setup |
+| `/model` | Choose the model for this session |
 | `ctrl-s` | List and search sessions |
 | `ctrl-n` | Network for this run (off by default in the sandbox) |
 | `ctrl-t` | A full-screen terminal of your own where the agent works (`ctrl-]` then `ctrl-t` to come back) |

@@ -449,7 +449,7 @@ impl Models {
         } else {
             Err(format!(
                 "This directory is pinned to {account}, which no longer exists; starting with the default. Unpin it \
-                 in the accounts screen (ctrl-a)."
+                 in the accounts screen (/connect)."
             ))
         }
     }
@@ -2434,9 +2434,10 @@ pub(crate) mod tests {
         let models = replaying(&replay);
         let key = Secret::new("sk-opencode-go-test-0123456789");
         let listed = models.list_key_models(crate::providers::OPENCODE_GO, &key, None).await.unwrap();
-        // The setup picker shows only models that can use tools: not Go's decision or embedding ones.
+        // The setup picker shows only models that can use tools: not Go's decision or embedding
+        // ones, nor one that trains on requests; the free tier is offered.
         let usable: Vec<_> = listed.iter().filter(|m| m.supports_tools != Some(false)).map(|m| m.id.as_str()).collect();
-        assert_eq!(usable, ["kimi-k3", "minimax-m3"]);
+        assert_eq!(usable, ["kimi-k3", "minimax-m3", "subq-savant-1.4-free"]);
         let info = models.save_key_provider(crate::providers::OPENCODE_GO, key, None, "kimi-k3").await.unwrap();
         let account = AccountRef::new("opencode-go", SETUP_LABEL);
         assert_eq!(info.account, account);

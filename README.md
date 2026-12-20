@@ -175,10 +175,10 @@ goes through one place, and you can keep several accounts per provider (e.g. *wo
 
 **Model providers so far:** Anthropic (Messages API), Google Gemini (its native API), OpenAI
 (the Responses API), Mistral, Groq, OpenRouter, OpenCode Go, any OpenAI-compatible server you name, and local
-servers (LM Studio, Ollama). Each is set up from the setup screen (`ctrl-a`, then `a`): key, then
+servers (LM Studio, Ollama). Each is set up from the setup screen (`/connect`, then `a`): key, then
 a model from the provider's own list.
 
-**Accounts (`ctrl-a`):** every account with its model and what it has used across sessions (a
+**Accounts (`/connect`):** every account with its model and what it has used across sessions (a
 cost Nixxa can't know, such as an interrupted step's, shows as `+?`, never as zero). `enter`
 switches the open session to another account, even another provider, and the conversation goes
 on; `d` makes one the default; `p` pins one to the directory you're in, so sessions started there
@@ -295,11 +295,11 @@ Without an engine, Windows falls back to running commands in an AppContainer (no
 terminal is `cmd.exe` in it), weaker than the container and shown as `appcontainer`.
 
 **Keys worth knowing:** `shift-tab` switches between Ask (every action asks first) and Auto (no
-prompts); `ctrl-a` accounts; `ctrl-c` interrupts (twice: quit).
+prompts); `/connect` accounts, `/model` model; `ctrl-c` interrupts (twice: quit).
 
 ## Setting up a model
 
-With nothing set up yet, Nixxa opens a setup screen with two choices. Press `ctrl-a`, then `a`, to
+With nothing set up yet, Nixxa opens a setup screen with two choices. Type `/connect`, then press `a`, to
 come back to it later.
 
 1. **Anthropic API key (Claude).** Paste a key from the
