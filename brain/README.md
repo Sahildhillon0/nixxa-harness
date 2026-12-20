@@ -104,7 +104,8 @@ OpenAI-compatible providers.
     `/api/v0/models/{id}`, Ollama `/api/ps`, llama.cpp `/props`; `ServerContext`), 5 seconds
     each, the one that answered first next time; not loaded is the profile's window or an error
     saying so, not said is the profile's or the default; the answer gets at most half (D-109);
-    `context_size` lets the harness show it;
+    `context_size` lets the harness show it; a turn longer than what's left is trimmed inside
+    itself, at whole steps (D-191);
   - the `Profile`: output limit, temperature, top-p, reasoning effort, parallel tool calls, extra
     instructions and the timeout go into the request only when set; `preset(model)` for gpt-oss,
     Qwen and Llama (D-110);
@@ -173,7 +174,8 @@ a step served by several models, is `None`; the price is never guessed.
 **Errors:**
 - 401/403 → `Auth`;
 - 429 → `RateLimited` (with `retry-after`);
-- 413 and "prompt is too long" → `ContextTooLarge`;
+- 413 and "prompt is too long" → `ContextTooLarge` (it says the window when Nixxa sized the
+  request, and what to change either way);
 - other 4xx/5xx and overloaded → `Provider`;
 - transport failures → `Network`.
 
@@ -181,8 +183,11 @@ There are no automatic retries. The key never appears in an error or in `Debug`.
 
 **Trimming:**
 - **Estimate:** a pessimistic three bytes per token, no network call.
-- **What goes:** the oldest whole exchanges first, so a call never loses its result; the newest
-  exchange always stays.
+- **What goes:** the oldest whole exchanges first, so a call never loses its result. If the
+  newest exchange alone doesn't fit (one long agent turn), its oldest messages go too, cut only
+  where every call before the cut has its result (D-191).
+- **When nothing fits:** `ContextTooLarge`, saying the window Nixxa trimmed to and to raise it
+  or start a new conversation.
 - **Effect:** `[Earlier conversation was trimmed …]` is inserted, and no thinking block is sent,
   because the prefix changed.
 

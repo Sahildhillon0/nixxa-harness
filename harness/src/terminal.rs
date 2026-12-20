@@ -227,6 +227,12 @@ impl TerminalPane {
         self.parser.screen().scrollback()
     }
 
+    /// The mouse wheel over the pane: its scrollback, as a terminal scrolls (D-195).
+    pub(crate) fn wheel(&mut self, up: bool) {
+        const ROWS: isize = 3;
+        self.scroll_by(if up { ROWS } else { -ROWS });
+    }
+
     fn scroll_by(&mut self, rows: isize) {
         let now = self.parser.screen().scrollback();
         self.parser.set_scrollback(now.saturating_add_signed(rows));

@@ -248,11 +248,11 @@ its fake (scripted brain, fake sandbox, in-memory store, fake knowledge).
 On screen, one column (D-163, D-164): the transcript (the conversation, each action a one-line
 entry where it happened, its output under it after `ctrl+o`, job ends and wake-ups as lines), the
 message box, a key line only when something needs keys, and one status line (isolation, mode,
-account · model, network, policy, budget, checks, the `● N new` badge, terminal, knowledge
-sources, cost). Sessions start in the mode `default_mode` in `config.toml` gives (Auto unless it
-says `ask` or `plan`, D-165); the controller gets the same mode as its first command. Approval
-prompts take `y` / `n`. `NO_COLOR` is honoured. A message sent while a turn is
-running is shown dimmed as "(queued)" until its turn starts.
+working directory, account · model, network, policy, budget, checks, the `● N new` badge,
+terminal, knowledge sources, cost). Sessions start in the mode `default_mode` in `config.toml`
+gives (Auto unless it says `ask` or `plan`, D-165); the controller gets the same mode as its
+first command. Approval prompts take `y` / `n`, or the arrows and `enter`. `NO_COLOR` is honoured. A message sent while a
+turn is running is shown dimmed as "(queued)" until its turn starts.
 
 **Untrusted text:** everything drawn that Nixxa did not write goes through `safe::line` /
 `safe::lines`; new UI code must do the same (the frame scrub is only a backstop).
@@ -263,8 +263,8 @@ can be found, logging is off and the conversation says so.
 
 Keys: `enter` send · `alt-enter` / `shift-enter` newline · `tab` message / transcript ·
 `shift-tab` Ask/Plan/Auto · `m` cycle the mode (LOCKED too) · in the transcript `j` `k` / arrows
-choose an action, `pgup`/`pgdn` scroll (from the message box too), `home` the top, `end` back to
-newest · `ctrl-o` show or fold the output · `ctrl-t` terminal ·
+choose an action, `pgup`/`pgdn` or the mouse wheel scroll (from the message box too), `home` the
+top, `end` back to newest · `ctrl-o` show or fold the output · `ctrl-t` terminal ·
 `ctrl-s` sessions (`ctrl-v` replay, `ctrl-e` export the chosen one) · `ctrl-n` network ·
 `ctrl-k` knowledge · `ctrl-p` policy · `ctrl-z` (or `/undo`) undo · `ctrl-c` interrupt (twice: quit) ·
 `ctrl-g` new tab · `ctrl-w` close tab · `ctrl-1`…`ctrl-9` show a tab · `ctrl-pgup`/`ctrl-pgdn` move ·

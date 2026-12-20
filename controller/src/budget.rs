@@ -153,7 +153,7 @@ mod tests {
     }
 
     fn usage(input: u64, output: u64, cost: Option<u64>) -> Usage {
-        Usage { input_tokens: input, output_tokens: output, cost_micro_usd: cost }
+        Usage { input_tokens: input, output_tokens: output, cached_tokens: 0, cost_micro_usd: cost }
     }
 
     #[test]

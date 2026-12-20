@@ -121,8 +121,8 @@ async fn usage_adds_up_per_account_and_unknown_is_never_zero(store: &dyn Store) 
         usage,
         at: Timestamp(5),
     };
-    let priced = Usage { input_tokens: 100, output_tokens: 10, cost_micro_usd: Some(2_000) };
-    let unpriced = Usage { input_tokens: 50, output_tokens: 5, cost_micro_usd: None };
+    let priced = Usage { input_tokens: 100, output_tokens: 10, cached_tokens: 0, cost_micro_usd: Some(2_000) };
+    let unpriced = Usage { input_tokens: 50, output_tokens: 5, cached_tokens: 0, cost_micro_usd: None };
     let first = store.create_session(new_session(T0)).await.unwrap().id;
     let second = store.create_session(new_session(Timestamp(1))).await.unwrap().id;
     store.record_usage(&first, record(&work, Some(priced))).await.unwrap();

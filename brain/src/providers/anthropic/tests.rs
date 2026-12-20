@@ -238,7 +238,12 @@ async fn plain_text_streams_deltas_then_the_final_intents() {
             say("Hello there."),
             done("done"),
             BrainEvent::Usage {
-                usage: nixxa_contracts::Usage { input_tokens: 20, output_tokens: 12, cost_micro_usd: Some(160) }
+                usage: nixxa_contracts::Usage {
+                    input_tokens: 20,
+                    output_tokens: 12,
+                    cached_tokens: 0,
+                    cost_micro_usd: Some(160)
+                }
             },
         ]
     );
@@ -535,7 +540,8 @@ async fn a_context_that_cannot_fit_is_context_too_large() {
     let messages = vec![Message::text(Role::User, "x".repeat(100_000), Timestamp(0))];
     let config = AnthropicConfig { context_window: 10_000, max_output_tokens: 1_000, ..AnthropicConfig::default() };
     let err = brain_with(&fixtures, config).think(context(messages)).await.err().unwrap();
-    assert_eq!(err, BrainError::ContextTooLarge);
+    assert_eq!(err, BrainError::ContextTooLarge { window: Some(10_000) });
+    assert!(err.to_string().contains("10000") && err.to_string().contains("raise"), "{err}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -561,9 +567,9 @@ async fn http_errors_map_to_brain_errors_without_the_key() {
             }),
             |e| *e == BrainError::RateLimited { retry_after_ms: Some(12_000) },
         ),
-        (http_error(413, "request_too_large", "too big"), |e| *e == BrainError::ContextTooLarge),
+        (http_error(413, "request_too_large", "too big"), |e| *e == BrainError::ContextTooLarge { window: None }),
         (http_error(400, "invalid_request_error", "prompt is too long: 1048577 tokens > 1000000 maximum"), |e| {
-            *e == BrainError::ContextTooLarge
+            *e == BrainError::ContextTooLarge { window: None }
         }),
         (http_error(400, "invalid_request_error", "bad field"), |e| matches!(e, BrainError::Provider(_))),
         (http_error(404, "not_found_error", "model: claude-nope"), |e| matches!(e, BrainError::Provider(_))),

@@ -323,6 +323,14 @@ impl AnthropicBrain {
         Self { credentials: self.credentials.clone(), config, transport: self.transport.clone() }
     }
 
+    /// The same brain (route, transport and credentials) sizing its requests against another
+    /// context window: the account's profile says what the model really takes.
+    pub fn with_context(&self, context_window: u64) -> Self {
+        let mut config = self.config.clone();
+        config.context_window = context_window;
+        Self { credentials: self.credentials.clone(), config, transport: self.transport.clone() }
+    }
+
     async fn verify_auth(&self, auth: &Auth) -> Result<(), BrainError> {
         let url = format!("{}/v1/models/{}", self.config.base_url, self.config.model);
         let headers = self.headers(auth, false)?;
@@ -500,9 +508,9 @@ impl AnthropicBrain {
             .saturating_sub(u64::from(max_tokens))
             .saturating_sub(self.config.context_window / 10)
             .saturating_sub(fixed);
-        let start = trim::keep_from(&context.messages, budget)?;
-        let trimmed = start > 0;
-        let messages = request::messages(&context.messages[start..], !trimmed, trimmed);
+        let fitted = trim::fit(&context.messages, budget, self.config.context_window)?;
+        let trimmed = fitted.trimmed;
+        let messages = request::messages(&fitted.messages, !trimmed, trimmed);
 
         let mut body = json!({
             "model": model,
@@ -534,7 +542,11 @@ impl AnthropicBrain {
 #[async_trait]
 impl Brain for AnthropicBrain {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: ProviderId::new(request::PROVIDER), model: self.config.model.clone() }
+        BrainInfo {
+            provider: ProviderId::new(request::PROVIDER),
+            model: self.config.model.clone(),
+            context_window: Some(self.config.context_window),
+        }
     }
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {

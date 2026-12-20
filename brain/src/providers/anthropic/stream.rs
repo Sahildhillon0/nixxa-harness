@@ -212,7 +212,13 @@ impl Decoder {
             pricing::cost_micro_usd(&self.model, &self.tokens)
         };
         BrainEvent::Usage {
-            usage: Usage { input_tokens: self.tokens.total_input(), output_tokens: self.tokens.output, cost_micro_usd },
+            usage: Usage {
+                input_tokens: self.tokens.total_input(),
+                output_tokens: self.tokens.output,
+                // What the provider served from its cache: read back this step.
+                cached_tokens: self.tokens.cache_read,
+                cost_micro_usd,
+            },
         }
     }
 

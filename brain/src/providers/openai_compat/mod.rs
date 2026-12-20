@@ -437,8 +437,8 @@ impl OpenAiCompatBrain {
                  model's context length; Ollama: OLLAMA_CONTEXT_LENGTH)"
             )));
         }
-        let start = trim::keep_from(&context.messages, room - fixed)?;
-        let mut messages = request::messages(&system, &context.messages[start..], start > 0);
+        let fitted = trim::fit(&context.messages, room - fixed, window)?;
+        let mut messages = request::messages(&system, &fitted.messages, fitted.trimmed);
         quirks::apply(&mut messages, self.config.quirks);
         if prompted {
             prompted::flatten(&mut messages);
@@ -474,7 +474,17 @@ impl OpenAiCompatBrain {
 #[async_trait]
 impl Brain for OpenAiCompatBrain {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: self.config.provider.clone(), model: self.config.model.clone() }
+        BrainInfo {
+            provider: self.config.provider.clone(),
+            model: self.config.model.clone(),
+            // A server's loaded context is only known per request (D-109): the profile's cap
+            // is the most a request will use, and without one it isn't known.
+            context_window: if self.config.read_context {
+                self.config.profile.context_window
+            } else {
+                Some(self.config.context_window)
+            },
+        }
     }
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {

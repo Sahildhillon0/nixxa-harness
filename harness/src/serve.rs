@@ -19,7 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::event::Event as TermEvent;
-use crossterm::event::{DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange};
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
+    EnableMouseCapture,
+};
 use ratatui::backend::{Backend, WindowSize};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::{Rect, Size};
@@ -479,6 +482,16 @@ async fn watch_signals(state: Arc<ServiceState>) {
 #[cfg(not(unix))]
 async fn watch_signals(_state: Arc<ServiceState>) {}
 
+/// Turns mouse reporting off when it goes out of scope: on the way out, and on a panic, which
+/// ratatui's hook doesn't cover (it restores the screen and raw mode only).
+struct MouseCapture;
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
+    }
+}
+
 /// The client: draws the service's screen in this terminal and sends it this terminal's input.
 ///
 /// Unless the user asked for it (`--attach`), it refuses a service working in another
@@ -548,7 +561,12 @@ where
         }
     };
     let mut terminal = ratatui::init();
-    let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
+    // Mouse reporting too, so the wheel scrolls the chat instead of the terminal's scrollback
+    // (D-195); shift still selects text.
+    let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange, EnableMouseCapture);
+    // Held until the end: a panic unwinds through it, so the terminal stops reporting the
+    // mouse too (ratatui's hook restores the screen and raw mode only).
+    let mouse = MouseCapture;
     let (columns, rows) = match crossterm::terminal::size() {
         Ok((columns, rows)) if columns > 0 && rows > 0 => (columns, rows),
         _ => (80, 24),
@@ -577,6 +595,7 @@ where
             },
         }
     };
+    drop(mouse);
     let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     writer.abort();

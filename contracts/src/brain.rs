@@ -46,6 +46,9 @@ pub struct Usage {
     pub input_tokens: u64,
     /// Output tokens.
     pub output_tokens: u64,
+    /// Input tokens the provider served from its own cache, when it says (0 when it doesn't).
+    #[serde(default)]
+    pub cached_tokens: u64,
     /// Cost in millionths of a US dollar, if known.
     pub cost_micro_usd: Option<u64>,
 }
@@ -88,6 +91,10 @@ pub struct BrainInfo {
     pub provider: ProviderId,
     /// The default model.
     pub model: String,
+    /// The context window requests are sized against, when it is known before one is made:
+    /// the left pane shows how much of it the latest step used.
+    #[serde(default)]
+    pub context_window: Option<u64>,
 }
 
 /// The stream returned by [`Brain::think`].

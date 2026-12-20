@@ -75,7 +75,7 @@ impl ScriptedBrain {
 
     /// A brain of another provider and model.
     fn other(provider: &str, model: &str, steps: Vec<Step>) -> Arc<Self> {
-        let info = BrainInfo { provider: ProviderId::new(provider), model: model.into() };
+        let info = BrainInfo { provider: ProviderId::new(provider), model: model.into(), context_window: None };
         Arc::new(Self { steps: Mutex::new(steps.into()), contexts: Mutex::default(), info: Some(info) })
     }
 
@@ -87,9 +87,11 @@ impl ScriptedBrain {
 #[async_trait]
 impl Brain for ScriptedBrain {
     fn describe(&self) -> BrainInfo {
-        self.info
-            .clone()
-            .unwrap_or_else(|| BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into() })
+        self.info.clone().unwrap_or_else(|| BrainInfo {
+            provider: ProviderId::new("scripted"),
+            model: "scripted-1".into(),
+            context_window: None,
+        })
     }
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {
@@ -732,7 +734,11 @@ async fn session_start_reports_brain_sandbox_and_sources() {
             Event::SessionStarted {
                 session: SessionId::new("s1"),
                 account: AccountRef::new("scripted", "default"),
-                brain: BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into() },
+                brain: BrainInfo {
+                    provider: ProviderId::new("scripted"),
+                    model: "scripted-1".into(),
+                    context_window: None
+                },
             },
             Event::SandboxStatus { capabilities: EchoSandbox.capabilities() },
             Event::SourceStatus {
@@ -1331,7 +1337,7 @@ async fn interrupt_cancels_a_streaming_turn_and_the_next_turn_still_runs() {
 #[tokio::test]
 async fn a_switch_thinks_with_the_new_account_from_the_next_turn_and_the_agent_hears_of_the_model() {
     let first = ScriptedBrain::new(vec![step(vec![intent(Intent::Done { summary: "a".into() })])]);
-    let used = Usage { input_tokens: 5, output_tokens: 1, cost_micro_usd: Some(9) };
+    let used = Usage { input_tokens: 5, output_tokens: 1, cached_tokens: 0, cost_micro_usd: Some(9) };
     let second = ScriptedBrain::other(
         "gemini",
         "gemini-3.8-flash",
@@ -1344,9 +1350,14 @@ async fn a_switch_thinks_with_the_new_account_from_the_next_turn_and_the_agent_h
     rig.tx.send(Command::Switch(switch)).await.unwrap();
     rig.turn("two").await;
 
-    assert!(
-        rig.sink.all().contains(&Event::AccountChanged { account: work.clone(), model: "gemini-3.8-flash".into() })
-    );
+    assert!(rig.sink.all().contains(&Event::AccountChanged {
+        account: work.clone(),
+        brain: BrainInfo {
+            provider: ProviderId::new("gemini"),
+            model: "gemini-3.8-flash".into(),
+            context_window: None
+        }
+    }));
     assert_eq!(rig.brain.contexts().len(), 1, "the old brain isn't asked again");
     let context = &second.contexts()[0];
     assert_eq!(context.account, work, "the new account pays");
@@ -1578,7 +1589,11 @@ async fn resume_redraws_the_conversation_and_past_actions() {
             Event::SessionStarted {
                 session: SessionId::new("s1"),
                 account: AccountRef::new("scripted", "default"),
-                brain: BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into() },
+                brain: BrainInfo {
+                    provider: ProviderId::new("scripted"),
+                    model: "scripted-1".into(),
+                    context_window: None
+                },
             },
             Event::Message { turn: t0(), message: text(Role::User, "hello") },
             Event::ActionProposed { turn: t0(), request: exec_request("act-1", "echo hi") },
@@ -1640,7 +1655,7 @@ async fn resume_with_another_account_says_so() {
     assert!(rig.sink.all().contains(&Event::SessionStarted {
         session: SessionId::new("s1"),
         account: AccountRef::new("scripted", "default"),
-        brain: BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into() },
+        brain: BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into(), context_window: None },
     }));
 }
 

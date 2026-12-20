@@ -211,11 +211,11 @@ impl OpenAiBrain {
             .saturating_sub(u64::from(max_tokens))
             .saturating_sub(self.config.context_window / 10)
             .saturating_sub(fixed);
-        let start = trim::keep_from(&context.messages, budget)?;
+        let fitted = trim::fit(&context.messages, budget, self.config.context_window)?;
         let mut body = json!({
             "model": model,
             "instructions": system,
-            "input": request::input(&context.messages[start..], start > 0, self.own()),
+            "input": request::input(&fitted.messages, fitted.trimmed, self.own()),
             "stream": true,
             // Nothing is kept at OpenAI; the reasoning comes back encrypted instead.
             "store": false,
@@ -232,7 +232,11 @@ impl OpenAiBrain {
 #[async_trait]
 impl Brain for OpenAiBrain {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: ProviderId::new(self.own()), model: self.config.model.clone() }
+        BrainInfo {
+            provider: ProviderId::new(self.own()),
+            model: self.config.model.clone(),
+            context_window: Some(self.config.context_window),
+        }
     }
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {

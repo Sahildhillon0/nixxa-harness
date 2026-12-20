@@ -137,6 +137,7 @@ impl Decoder {
         let usage = Usage {
             input_tokens: tokens.input,
             output_tokens: tokens.output,
+            cached_tokens: tokens.cached,
             cost_micro_usd: if self.priced { pricing::cost_micro_usd(&self.model, &tokens) } else { None },
         };
         Some(Ok(BrainEvent::Usage { usage }))

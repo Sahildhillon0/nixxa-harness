@@ -147,7 +147,7 @@ impl ScriptedBrain {
 #[async_trait]
 impl Brain for ScriptedBrain {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: "scripted".into(), model: "scripted-1".into() }
+        BrainInfo { provider: "scripted".into(), model: "scripted-1".into(), context_window: None }
     }
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {

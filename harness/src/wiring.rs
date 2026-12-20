@@ -572,21 +572,30 @@ impl Models {
             let account = account.clone();
             async move { self.credentials.setting(&model_setting(&account)).await.map_err(|err| err.to_string()) }
         };
+        // The profile's context window is the model's real one, for every provider: the
+        // provider defaults are only guesses (D-109, D-192).
+        let profile = self.profile(account).await?;
+        let window = profile.context_window;
         match account.provider.as_str() {
-            ANTHROPIC => match model {
-                Some(model) => Ok(Arc::new(self.anthropic.with_model(model))),
-                None => match saved(account).await? {
-                    Some(model) => Ok(Arc::new(self.anthropic.with_model(model))),
-                    None => Ok(self.anthropic.clone()),
-                },
-            },
+            ANTHROPIC => {
+                let chosen = match model {
+                    Some(model) => Some(model.to_string()),
+                    None => saved(account).await?,
+                };
+                let brain: Arc<dyn Brain> = match (chosen, window) {
+                    (Some(model), Some(window)) => Arc::new(self.anthropic.with_model(model).with_context(window)),
+                    (Some(model), None) => Arc::new(self.anthropic.with_model(model)),
+                    (None, Some(window)) => Arc::new(self.anthropic.with_context(window)),
+                    (None, None) => self.anthropic.clone(),
+                };
+                Ok(brain)
+            }
             LOCAL => {
                 let model = match model {
                     Some(model) => Some(model.to_string()),
                     None => saved(account).await?,
                 }
                 .ok_or_else(|| format!("no model is chosen for {account} yet"))?;
-                let profile = self.profile(account).await?;
                 let brain = (self.local)(self.credentials.clone(), OpenAiCompatConfig::local(model, profile))
                     .map_err(|err| format!("could not set up the local model client: {err}"))?;
                 Ok(Arc::new(brain))
@@ -615,7 +624,7 @@ impl Models {
                 })?;
                 let place: CloudPlace = serde_json::from_str(&place)
                     .map_err(|err| format!("where {account} points can't be read: {err}"))?;
-                let brain = (self.hosted)(self.credentials.clone(), place.hosting(&model))
+                let brain = (self.hosted)(self.credentials.clone(), place.hosting(&model).with_context(window))
                     .map_err(|err| format!("could not set up the {} client: {err}", place.kind().name()))?;
                 Ok(brain.brain())
             }
@@ -630,7 +639,7 @@ impl Models {
                         .ok_or_else(|| format!("no model is chosen for {account} yet"))?,
                 };
                 let url = setting(url_setting(account)).await?;
-                let hosting = hosting(provider, &model, url.as_deref())?;
+                let hosting = hosting(provider, &model, url.as_deref())?.with_context(window);
                 let brain = (self.hosted)(self.credentials.clone(), hosting)
                     .map_err(|err| format!("could not set up the {} client: {err}", provider.name))?;
                 Ok(brain.brain())
@@ -1104,7 +1113,7 @@ fn kind(err: &BrainError) -> &'static str {
         BrainError::Auth(_) => "rejected",
         BrainError::Network(_) => "network",
         BrainError::RateLimited { .. } => "rate limited",
-        BrainError::ContextTooLarge | BrainError::Provider(_) | BrainError::Other(_) => "other",
+        BrainError::ContextTooLarge { .. } | BrainError::Provider(_) | BrainError::Other(_) => "other",
     }
 }
 
@@ -2356,7 +2365,13 @@ pub(crate) mod tests {
         let brain = models.brain_for(&local_account()).await.unwrap();
         assert_eq!(
             brain.describe(),
-            nixxa_contracts::BrainInfo { provider: ProviderId::new(LOCAL), model: "qwen3-8b".into() }
+            nixxa_contracts::BrainInfo {
+                provider: ProviderId::new(LOCAL),
+                model: "qwen3-8b".into(),
+                // A local server's loaded context is only known per request: no profile value,
+                // nothing to say.
+                context_window: None,
+            }
         );
     }
 
@@ -2444,6 +2459,13 @@ pub(crate) mod tests {
         assert_eq!(models.start_account().await, Some(account.clone()));
         let brain = models.brain_for(&account).await.unwrap();
         assert_eq!((brain.describe().provider.as_str(), brain.describe().model.as_str()), ("opencode-go", "kimi-k3"));
+        // The provider default is 128k, but the account's profile can say what the model
+        // really takes: the brain sizes to it and reports it (the left pane's percentage).
+        assert_eq!(brain.describe().context_window, Some(128_000));
+        let profile = Profile { context_window: Some(4_000_000), ..Profile::default() };
+        models.save_profile(&account, &profile).await.unwrap();
+        let brain = models.brain_for(&account).await.unwrap();
+        assert_eq!(brain.describe().context_window, Some(4_000_000));
         let context = nixxa_contracts::Context {
             session: SessionId::new("s"),
             account,
@@ -2575,7 +2597,8 @@ pub(crate) mod tests {
             })
             .await
             .unwrap();
-        let used = nixxa_contracts::Usage { input_tokens: 10, output_tokens: 2, cost_micro_usd: Some(30) };
+        let used =
+            nixxa_contracts::Usage { input_tokens: 10, output_tokens: 2, cached_tokens: 0, cost_micro_usd: Some(30) };
         let record = nixxa_contracts::UsageRecord {
             account: work.clone(),
             model: "m-1".into(),

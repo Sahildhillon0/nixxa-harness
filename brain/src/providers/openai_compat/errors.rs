@@ -26,8 +26,8 @@ pub(crate) fn from_status(status: u16, retry_after: Option<&str>, body: &[u8], k
                 _ => BrainError::RateLimited { retry_after_ms },
             }
         }
-        413 => BrainError::ContextTooLarge,
-        400 if is_context_too_long(&message) => BrainError::ContextTooLarge,
+        413 => BrainError::ContextTooLarge { window: None },
+        400 if is_context_too_long(&message) => BrainError::ContextTooLarge { window: None },
         404 => BrainError::Provider(format!("not found (HTTP 404): {message}")),
         _ => BrainError::Provider(format!("HTTP {status}: {message}")),
     }
@@ -36,7 +36,11 @@ pub(crate) fn from_status(status: u16, retry_after: Option<&str>, body: &[u8], k
 /// An `error` object inside the stream.
 pub(crate) fn from_stream_error(error: &Value, key: &str) -> BrainError {
     let message = scrub(&message_of(error).unwrap_or_else(|| "no message".into()), key);
-    if is_context_too_long(&message) { BrainError::ContextTooLarge } else { BrainError::Provider(message) }
+    if is_context_too_long(&message) {
+        BrainError::ContextTooLarge { window: None }
+    } else {
+        BrainError::Provider(message)
+    }
 }
 
 /// Why a 429 happened, when the server says more than "rate limited": OpenRouter's upstream
@@ -126,9 +130,9 @@ mod tests {
             BrainError::Provider("not found (HTTP 404): model \"qwen9\" not found, try pulling it first".into())
         );
         assert_eq!(from_status(429, Some("3"), b"", KEY), BrainError::RateLimited { retry_after_ms: Some(3000) });
-        assert_eq!(from_status(413, None, b"", KEY), BrainError::ContextTooLarge);
+        assert_eq!(from_status(413, None, b"", KEY), BrainError::ContextTooLarge { window: None });
         let too_long = br#"{"error":{"message":"This model's maximum context length is 8192 tokens"}}"#;
-        assert_eq!(from_status(400, None, too_long, KEY), BrainError::ContextTooLarge);
+        assert_eq!(from_status(400, None, too_long, KEY), BrainError::ContextTooLarge { window: None });
         assert_eq!(from_status(500, None, b"oops", KEY), BrainError::Provider("HTTP 500: HTTP 500".into()));
     }
 

@@ -343,9 +343,9 @@ removes what was created since; an older checkpoint restores after a newer one; 
   `Store::usage_by_account() -> Vec<AccountUsage>` (D-103): a step's `usage: None` is unknown,
   and the totals keep unpriced and unknown steps apart from the cost; the suite checks the totals
   across sessions and catches a store that counts an unknown cost as zero. `Event::UsageUnknown
-  { account }`; `Event::AccountChanged` now carries the `model` and is emitted on a switch
-  (D-104). `Action::Unavailable { tool, input, why }`: a tool call that can't run, refused by the
-  gate with its reason (D-107).
+  { account }`; `Event::AccountChanged` carries the new `BrainInfo` (its model and context window)
+  and is emitted on a switch (D-104). `Action::Unavailable { tool, input, why }`: a tool call that
+  can't run, refused by the gate with its reason (D-107).
 - **Accounts (PR D):** `Credential::CloudSession(CloudSession)`: a cloud account's short-lived
   credentials (`Aws { access_key_id, secret_access_key, session_token, expires_at }` or
   `Bearer { token, expires_at }`), what `get` hands out for a `CloudProfile` (never the profile
