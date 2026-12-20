@@ -59,9 +59,10 @@ export default function Accounts() {
 
             <div className="two-col">
               <div className="panel">
-                <h3 className="panel-title">The account switcher (ctrl-a)</h3>
+                <h3 className="panel-title">The account switcher (/connect)</h3>
                 <p className="panel-note">
-                  <code>ctrl-a</code> lists every account with its model and what it has used across sessions.
+                  <code>/connect</code> lists every account with its model and what it has used across sessions;{" "}
+                  <code>/model</code> picks the model alone.
                 </p>
                 <div className="keys">
                   {switchKeys.map(([k, v]) => (

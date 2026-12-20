@@ -426,7 +426,7 @@ pub(crate) struct App {
     pub(crate) sessions: Option<SessionList>,
     /// The replay of a stored session (#4, Stage 14), when open: read-only, never resumed.
     pub(crate) replay: Option<ReplayView>,
-    /// The accounts screen (`ctrl-a`, D-106).
+    /// The accounts screen (`/connect`, D-106).
     pub(crate) accounts: Option<AccountsView>,
     /// A local account's model profile, over the accounts screen (#13, D-110).
     pub(crate) profile: Option<ProfileView>,
@@ -1449,10 +1449,6 @@ impl App {
             return Vec::new();
         }
         self.notice = None;
-        if self.setup_available && key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
-            self.accounts = Some(AccountsView::new(self.account.clone()));
-            return vec![Effect::ListAccounts];
-        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
             self.sessions = Some(SessionList::new(&self.root, self.session.clone()));
             return vec![Effect::ListSessions];
@@ -1488,6 +1484,31 @@ impl App {
             self.setup = None;
         }
         outcome.effects
+    }
+
+    /// `/connect`: the accounts screen, to connect a provider (`a`) or switch, rename or remove
+    /// an account.
+    fn open_accounts(&mut self) -> Vec<Effect> {
+        if !self.setup_available {
+            self.notice = Some("Accounts can't be changed in this session (--fake).".into());
+            return Vec::new();
+        }
+        self.accounts = Some(AccountsView::new(self.account.clone()));
+        vec![Effect::ListAccounts]
+    }
+
+    /// `/model`: the model picker for the account this session thinks with.
+    fn open_model_picker(&mut self) -> Vec<Effect> {
+        if !self.setup_available {
+            self.notice = Some("The model can't be changed in this session (--fake).".into());
+            return Vec::new();
+        }
+        let Some(account) = self.account.clone() else {
+            self.notice = Some("No account yet: connect a provider first with /connect.".into());
+            return Vec::new();
+        };
+        self.accounts = Some(AccountsView::model_for(account.clone()));
+        vec![Effect::ListAccounts, Effect::ListAccountModels(account)]
     }
 
     fn accounts_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -1597,6 +1618,12 @@ impl App {
                 } else {
                     format!("{account} now thinks with {model}.")
                 };
+                // `/model` opened the picker alone: it closes once the model is saved.
+                if self.accounts.as_ref().is_some_and(|view| view.only_model) {
+                    self.accounts = None;
+                    self.notice = Some(said);
+                    return if in_use { vec![Effect::SwitchAccount(account)] } else { Vec::new() };
+                }
                 let mut effects = self.accounts_changed(Ok(said));
                 if in_use {
                     effects.push(Effect::SwitchAccount(account));
@@ -2000,6 +2027,8 @@ impl App {
                 return Some(Vec::new());
             }
             "terminal" => return Some(self.toggle_terminal()),
+            "connect" => return Some(self.open_accounts()),
+            "model" => return Some(self.open_model_picker()),
             "replay" => {
                 self.sessions = Some(SessionList::new(&self.root, self.session.clone()));
                 return Some(vec![Effect::ListSessions]);
@@ -2751,16 +2780,67 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ctrl_a_opens_the_accounts_only_when_available_and_a_there_adds_one() {
+    fn slash_connect_opens_the_accounts_only_when_available_and_a_there_adds_one() {
         let mut app = App::new(true);
-        assert!(app.handle_key(ctrl('a')).is_empty());
+        assert!(app.handle_key(ctrl('a')).is_empty(), "ctrl-a no longer opens anything");
+        type_text(&mut app, "/connect");
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
         assert!(app.accounts.is_none(), "not with --fake");
         app.setup_available = true;
         app.account = Some(AccountRef::new("anthropic", "default"));
-        assert_eq!(app.handle_key(ctrl('a')), vec![Effect::ListAccounts]);
-        assert!(app.accounts.as_ref().is_some_and(|v| v.in_use == app.account));
+        assert!(app.handle_key(ctrl('a')).is_empty() && app.accounts.is_none());
+        type_text(&mut app, "/connect");
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), vec![Effect::ListAccounts]);
+        assert!(app.accounts.as_ref().is_some_and(|v| v.in_use == app.account && !v.only_model));
         app.handle_key(key(KeyCode::Char('a')));
         assert!(app.accounts.is_none() && app.setup.as_ref().is_some_and(|f| !f.first_run), "a opens the setup");
+    }
+
+    #[test]
+    fn slash_model_opens_the_picker_for_the_account_in_use_and_closes_once_saved() {
+        let mut app = App::new(true);
+        app.setup_available = true;
+        type_text(&mut app, "/model");
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("/connect")), "no account yet");
+        let account = AccountRef::new("opencode-go", "default");
+        app.account = Some(account.clone());
+        type_text(&mut app, "/model");
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![Effect::ListAccounts, Effect::ListAccountModels(account.clone())]
+        );
+        let models = vec![
+            ModelInfo { id: "kimi-k3".into(), supports_tools: Some(true), free: None },
+            ModelInfo { id: "glm-5.4".into(), supports_tools: Some(true), free: None },
+        ];
+        app.account_models_listed(&account, Ok(models));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            vec![Effect::SaveAccountModel { account: account.clone(), model: "glm-5.4".into() }]
+        );
+        assert_eq!(
+            app.account_model_saved(Ok((account.clone(), "glm-5.4".into()))),
+            vec![Effect::SwitchAccount(account.clone())]
+        );
+        assert!(app.accounts.is_none(), "the picker closes once saved");
+        // Esc leaves it without going to the accounts list.
+        type_text(&mut app, "/model");
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.accounts.is_none());
+        // A failed model list shows its reason (and esc still leaves).
+        type_text(&mut app, "/model");
+        app.handle_key(key(KeyCode::Enter));
+        app.account_models_listed(&account, Err("the provider is down".into()));
+        assert_eq!(
+            app.accounts.as_ref().unwrap().message,
+            Some(("the provider is down".into(), false)),
+            "the reason is shown, not an empty picker"
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.accounts.is_none());
     }
 
     #[test]
@@ -2768,7 +2848,8 @@ pub(crate) mod tests {
         let mut app = App::new(true);
         app.setup_available = true;
         app.account = Some(AccountRef::new("gemini", "home"));
-        app.handle_key(ctrl('a'));
+        type_text(&mut app, "/connect");
+        app.handle_key(key(KeyCode::Enter));
         app.busy = true;
         let work = AccountRef::new("gemini", "work");
         app.switched(Ok(work.clone()));
@@ -2796,7 +2877,8 @@ pub(crate) mod tests {
         let mut app = App::new(true);
         app.setup_available = true;
         app.account = Some(local.clone());
-        app.handle_key(ctrl('a'));
+        type_text(&mut app, "/connect");
+        app.handle_key(key(KeyCode::Enter));
         let row = |account: &AccountRef| crate::wiring::AccountRow {
             info: AccountInfo { account: account.clone(), method: AuthMethod::Local, is_default: false, hint: None },
             model: Some("openai/gpt-oss-20b".into()),
@@ -2844,7 +2926,8 @@ pub(crate) mod tests {
     fn a_change_on_the_accounts_screen_is_said_and_the_list_read_again() {
         let mut app = App::new(true);
         app.setup_available = true;
-        app.handle_key(ctrl('a'));
+        type_text(&mut app, "/connect");
+        app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.accounts_changed(Err("no".into())), vec![Effect::ListAccounts]);
         assert_eq!(app.accounts.as_ref().unwrap().message, Some(("no".into(), false)));
         app.handle_key(key(KeyCode::Esc));

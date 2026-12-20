@@ -14,7 +14,18 @@ pub(crate) fn from_status(status: u16, retry_after: Option<&str>, body: &[u8], k
     let message = scrub(&message_of(&error).unwrap_or_else(|| format!("HTTP {status}")), key);
     match status {
         401 | 403 => BrainError::Auth(message),
-        429 => BrainError::RateLimited { retry_after_ms: retry_after.and_then(parse_retry_after) },
+        429 => {
+            let retry_after_ms = retry_after.and_then(parse_retry_after);
+            match rate_limit_reason(&error, key) {
+                // A reason that says more than a bare 429 does (an upstream provider limiting, a
+                // quota used up) is kept in the error; a provider's own generic message is not,
+                // so its 429 stays RateLimited with the suggested wait.
+                Some(why) if error["metadata"]["raw"].is_string() || is_quota_text(&why) => {
+                    BrainError::Provider(format!("rate limited (HTTP 429): {why}"))
+                }
+                _ => BrainError::RateLimited { retry_after_ms },
+            }
+        }
         413 => BrainError::ContextTooLarge,
         400 if is_context_too_long(&message) => BrainError::ContextTooLarge,
         404 => BrainError::Provider(format!("not found (HTTP 404): {message}")),
@@ -26,6 +37,31 @@ pub(crate) fn from_status(status: u16, retry_after: Option<&str>, body: &[u8], k
 pub(crate) fn from_stream_error(error: &Value, key: &str) -> BrainError {
     let message = scrub(&message_of(error).unwrap_or_else(|| "no message".into()), key);
     if is_context_too_long(&message) { BrainError::ContextTooLarge } else { BrainError::Provider(message) }
+}
+
+/// Why a 429 happened, when the server says more than "rate limited": OpenRouter's upstream
+/// provider's words, else the message.
+fn rate_limit_reason(error: &Value, key: &str) -> Option<String> {
+    let raw = error["metadata"]["raw"].as_str().map(str::to_string);
+    let why = raw.or_else(|| message_of(error))?;
+    let why = scrub(why.trim(), key);
+    let plain = why.to_lowercase();
+    (!why.is_empty() && plain != "rate limited" && plain != "rate limit exceeded" && plain != "too many requests")
+        .then_some(why)
+}
+
+/// A 429 that waiting a few seconds won't clear: a daily (or monthly) quota, or credits, used up.
+pub(crate) fn is_quota(err: &BrainError) -> bool {
+    is_quota_text(&err.to_string())
+}
+
+/// The words that mean a used-up quota. Matched loosely on purpose: a false match only means
+/// no retry, which fails safe (the step still fails with the server's reason).
+fn is_quota_text(text: &str) -> bool {
+    let text = text.to_lowercase();
+    ["per-day", "per day", "daily", "per-month", "monthly", "quota", "credits", "insufficient"]
+        .iter()
+        .any(|word| text.contains(word))
 }
 
 fn message_of(error: &Value) -> Option<String> {
@@ -68,7 +104,7 @@ fn is_context_too_long(message: &str) -> bool {
         .any(|phrase| message.contains(phrase))
 }
 
-fn parse_retry_after(value: &str) -> Option<u64> {
+pub(crate) fn parse_retry_after(value: &str) -> Option<u64> {
     let seconds: f64 = value.trim().parse().ok()?;
     (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 1000.0).round() as u64)
 }

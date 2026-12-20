@@ -40,6 +40,12 @@ use crate::providers::common::{history, percent_encode, scrub, tools, trim};
 
 /// Local models can take minutes to read a long prompt before the first token on a CPU.
 const READ_TIMEOUT: Duration = Duration::from_secs(900);
+/// The waits before retrying a rate-limited request (HTTP 429), when the server doesn't say how
+/// long: three more tries, about 14 seconds in all.
+const RATE_WAITS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8)];
+/// The longest wait for a rate limit within a step, all tries together (a server that keeps
+/// asking for 30 s mustn't keep the step silent for a minute and a half); past it the step fails.
+const MAX_RATE_WAIT: Duration = Duration::from_secs(30);
 /// The most of an error response body that is read.
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
@@ -71,6 +77,10 @@ pub struct OpenAiCompatConfig {
     /// Ask the server, before each step, what context the model is loaded with, and trim to it
     /// (local servers, D-109).
     pub read_context: bool,
+    /// A header that carries the session id on every chat request, so the provider can route a
+    /// conversation to the same place and cache its prompt (OpenCode Go: `x-opencode-session`,
+    /// required). The id is Nixxa's own, never a secret.
+    pub session_header: Option<&'static str>,
 }
 
 pub use self::profile::{EFFORTS, MAX_EXTRA_INSTRUCTIONS, Profile, ServerContext, ToolMode, preset};
@@ -105,6 +115,7 @@ impl OpenAiCompatConfig {
             quirks: Quirks::default(),
             profile: Profile::default(),
             read_context: false,
+            session_header: None,
         }
     }
 
@@ -150,12 +161,14 @@ impl OpenAiCompatConfig {
 
     /// OpenCode Go (<https://opencode.ai/docs/go>), the subscription to OpenCode's curated
     /// models, with a Go key: plain Chat Completions at [`OPENCODE_GO_URL`]. Its usage counts
-    /// against the plan's limits, so cost is never estimated.
+    /// against the plan's limits, so cost is never estimated. Go refuses a request without a stable
+    /// session id per conversation in `x-opencode-session` (HTTP 400).
     pub fn opencode_go(model: impl Into<String>) -> Self {
         Self {
             base_url: Some(OPENCODE_GO_URL.into()),
             max_output_tokens: 16_384,
             context_window: 128_000,
+            session_header: Some("x-opencode-session"),
             ..Self::new("opencode-go", model)
         }
     }
@@ -253,7 +266,7 @@ impl OpenAiCompatBrain {
     /// The models the account's server offers.
     pub async fn list_models(&self, account: &AccountRef) -> Result<Vec<ModelInfo>, BrainError> {
         let endpoint = self.endpoint(account).await?;
-        let response = self.send(&endpoint, Method::Get, "models", None).await?;
+        let response = self.send(&endpoint, Method::Get, "models", None, None).await?;
         if response.status != 200 {
             return Err(error_response(response, &endpoint).await);
         }
@@ -267,7 +280,7 @@ impl OpenAiCompatBrain {
     pub async fn verify(&self, account: &AccountRef) -> Result<(), BrainError> {
         if let Some(path) = &self.config.key_check {
             let endpoint = self.endpoint(account).await?;
-            let response = self.send(&endpoint, Method::Get, path, None).await?;
+            let response = self.send(&endpoint, Method::Get, path, None, None).await?;
             if response.status != 200 {
                 return Err(error_response(response, &endpoint).await);
             }
@@ -325,6 +338,7 @@ impl OpenAiCompatBrain {
         method: Method,
         path: &str,
         body: Option<Vec<u8>>,
+        session: Option<(&'static str, &str)>,
     ) -> Result<Response, BrainError> {
         let mut headers = HeaderMap::new();
         for (name, value) in &self.config.headers {
@@ -335,6 +349,9 @@ impl OpenAiCompatBrain {
         }
         if let Some(key) = &endpoint.key {
             header(&mut headers, "authorization", &format!("Bearer {key}"), true).map_err(BrainError::Auth)?;
+        }
+        if let Some((name, id)) = session {
+            header(&mut headers, name, id, false).map_err(BrainError::Other)?;
         }
         if body.is_some() {
             header(&mut headers, "content-type", "application/json", false).map_err(BrainError::Other)?;
@@ -362,7 +379,7 @@ impl OpenAiCompatBrain {
             let at = &at;
             async move {
                 let answer = async {
-                    let response = self.send(at, Method::Get, &path, None).await.ok()?;
+                    let response = self.send(at, Method::Get, &path, None, None).await.ok()?;
                     if response.status != 200 {
                         return None;
                     }
@@ -471,7 +488,7 @@ impl Brain for OpenAiCompatBrain {
                     BrainError::Provider(format!(
                         "`{model}` isn't loaded on the server, so the context it will get isn't known; load it \
                          (LM Studio: load the model; Ollama: run it once), or set its context window in its \
-                         profile (ctrl-a, then e) to what the server loads it at"
+                         profile (/connect, then e) to what the server loads it at"
                     ))
                 })?
         } else {
@@ -480,10 +497,46 @@ impl Brain for OpenAiCompatBrain {
         let (body, map) = self.body(&context, &model, window)?;
         let body = serde_json::to_vec(&body)
             .map_err(|err| BrainError::Other(format!("could not encode the request: {err}")))?;
-        let response = self.send(&endpoint, Method::Post, "chat/completions", Some(body)).await?;
-        if response.status != 200 {
-            return Err(errors::explain_no_tools(error_response(response, &endpoint).await, &model));
-        }
+        // No session yet (the controller builds one with an empty id): no header, since Go
+        // answers an empty `x-opencode-session` with 400.
+        let session = self
+            .config
+            .session_header
+            .filter(|_| !context.session.as_str().is_empty())
+            .map(|name| (name, context.session.as_str()));
+        // A rate limit that clears in seconds (OpenRouter's free models upstream, a burst) is
+        // waited out a few times before the step fails; a used-up quota is not.
+        let mut tries = 0;
+        let mut waited = Duration::ZERO;
+        let response = loop {
+            let response = self.send(&endpoint, Method::Post, "chat/completions", Some(body.clone()), session).await?;
+            if response.status == 200 {
+                break response;
+            }
+            let status = response.status;
+            let asked = response.retry_after.as_deref().and_then(errors::parse_retry_after);
+            let err = errors::explain_no_tools(error_response(response, &endpoint).await, &model);
+            let wait = RATE_WAITS.get(tries).copied().map(|backoff| asked.map_or(backoff, Duration::from_millis));
+            match wait {
+                Some(wait) if status == 429 && !errors::is_quota(&err) && waited + wait <= MAX_RATE_WAIT => {
+                    tokio::time::sleep(wait).await;
+                    waited += wait;
+                    tries += 1;
+                }
+                _ if status == 429 && tries > 0 => {
+                    let tried = tries + 1;
+                    return Err(match err {
+                        BrainError::Provider(why) => BrainError::Provider(format!("{why} (tried {tried} times)")),
+                        BrainError::RateLimited { .. } => BrainError::Provider(format!(
+                            "rate limited (HTTP 429), tried {tried} times; try again in a moment, or pick another \
+                             model with /model"
+                        )),
+                        other => other,
+                    });
+                }
+                _ => return Err(err),
+            }
+        };
         let key = endpoint.key.clone().unwrap_or_default();
         Ok(decode(
             response,
@@ -527,19 +580,16 @@ fn parse_models(value: &Value) -> Vec<ModelInfo> {
             } else {
                 supports_tools
             };
-            // OpenCode Go: a model outside the plan's usage (`go.monthly_usage` null: the free
-            // tier, served only to OpenCode itself, 403 for other harnesses) or one that trains on
-            // the request (`go.training`, blocked by default, and it would get the user's code)
-            // is never offered to act.
+            // OpenCode Go: a model that trains on the request (`go.training`, blocked by default,
+            // and it would get the user's code) is never offered to act. A model outside the
+            // plan's usage (`go.monthly_usage` null) is Go's free tier: offered and marked free,
+            // though requests to it are retained (docs/accounts-and-providers.md says so).
             let go = &model["go"];
+            let go_free = go.is_object() && go["monthly_usage"].is_null();
             let supports_tools =
-                if go.is_object() && (go["monthly_usage"].is_null() || go["training"] == Value::Bool(true)) {
-                    Some(false)
-                } else {
-                    supports_tools
-                };
+                if go.is_object() && go["training"] == Value::Bool(true) { Some(false) } else { supports_tools };
             let price = |field: &str| model["pricing"][field].as_str().and_then(|p| p.parse::<f64>().ok());
-            let free = if id.ends_with(":free") {
+            let free = if id.ends_with(":free") || go_free {
                 Some(true)
             } else {
                 match (price("prompt"), price("completion")) {

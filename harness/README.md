@@ -151,7 +151,7 @@ fragments and the sandbox's unified diff. The editor watches the real files on d
   with a default account, in the order Anthropic, Gemini, OpenAI, Mistral, Groq, custom, OpenCode Go, local,
   OpenRouter (a stored key or an environment key). A local account without a
   model reopens setup on its server.
-- **Accounts screen (`accounts_view.rs`, D-106):** `ctrl-a`. Rows come from `Models::overview`
+- **Accounts screen (`accounts_view.rs`, D-106):** `/connect`; `/model` opens its model picker alone. Rows come from `Models::overview`
   (accounts, models, `Store::usage_by_account`, default, pin); `enter` switches the open session
   (`Command::Switch`, D-104), `d` default, `p` pin (`pins.rs`, `<data dir>/nixxa/pins.json`,
   D-105), `m` changes the account's model (the provider's own list; a cloud account has none,

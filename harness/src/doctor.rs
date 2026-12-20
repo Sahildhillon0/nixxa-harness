@@ -241,7 +241,7 @@ fn accounts_before_start(settings: &Settings) -> Check {
         return Check::warn(
             "accounts",
             "none yet (Nixxa hasn't been started here)",
-            "start nixxa and press ctrl-a, then a, to add one (or set ANTHROPIC_API_KEY or another provider's key)",
+            "start nixxa and type /connect, then a, to add one (or set ANTHROPIC_API_KEY or another provider's key)",
         );
     }
     Check::ok("accounts", format!("not checked before the first start{}", from_env(settings)))
@@ -282,7 +282,7 @@ async fn accounts(settings: &Settings) -> Check {
         Ok(list) if list.is_empty() => Check::warn(
             "accounts",
             "none yet",
-            "start nixxa and press ctrl-a, then a, to add one (or set ANTHROPIC_API_KEY or another provider's key)",
+            "start nixxa and type /connect, then a, to add one (or set ANTHROPIC_API_KEY or another provider's key)",
         ),
         Ok(list) => {
             let names: Vec<String> = list.iter().map(|info| info.account.to_string()).collect();

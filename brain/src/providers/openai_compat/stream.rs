@@ -210,7 +210,7 @@ impl Decoder {
                 items.push(Err(BrainError::Provider(
                     "the model ended its answer with no text and no JSON tool call. A model with a \
                      tool-call format of its own (gpt-oss, for one) loses its calls when its tools are \
-                     prompted: set Tool calls to native in its profile (ctrl-a, then e)"
+                     prompted: set Tool calls to native in its profile (/connect, then e)"
                         .into(),
                 )));
                 return items;

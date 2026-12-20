@@ -1,4 +1,4 @@
-//! The accounts screen (`ctrl-a`, D-106): every account with its model, what it has used and
+//! The accounts screen (`/connect`, D-106; `/model` opens its model picker alone): every account with its model, what it has used and
 //! whether sessions start with it; from here the user switches the session to another account,
 //! makes one the default, pins one to this directory, renames or removes one, or adds one
 //! (the setup screen). No I/O here: the TUI loop reads and changes the accounts, and feeds the
@@ -68,11 +68,19 @@ pub(crate) struct AccountsView {
     pub(crate) mode: Mode,
     /// What the last change did, or why it failed (`false`).
     pub(crate) message: Option<(String, bool)>,
+    /// Opened by `/model` for the account in use: leaving or finishing the picker closes the
+    /// screen instead of going back to the list.
+    pub(crate) only_model: bool,
 }
 
 impl AccountsView {
     pub(crate) fn new(in_use: Option<AccountRef>) -> Self {
-        Self { overview: None, selected: 0, in_use, pending: None, mode: Mode::List, message: None }
+        Self { overview: None, selected: 0, in_use, pending: None, mode: Mode::List, message: None, only_model: false }
+    }
+
+    /// The model picker for `account` alone (`/model`), waiting for its models.
+    pub(crate) fn model_for(account: AccountRef) -> Self {
+        Self { mode: Mode::LoadingModel(account.clone()), only_model: true, ..Self::new(Some(account)) }
     }
 
     /// The accounts arrived, or why not. The selection stays on the same account if it can.
@@ -188,12 +196,16 @@ impl AccountsView {
             // The listing is quick; esc leaves it while it runs.
             Mode::LoadingModel(_) => {
                 if key.code == KeyCode::Esc {
+                    if self.only_model {
+                        return AccountsKey::Close;
+                    }
                     self.mode = Mode::List;
                 }
                 return AccountsKey::Nothing;
             }
             Mode::ChoosingModel(picker) => {
                 match key.code {
+                    KeyCode::Esc if self.only_model => return AccountsKey::Close,
                     KeyCode::Esc => self.mode = Mode::List,
                     KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
                     KeyCode::Down => {

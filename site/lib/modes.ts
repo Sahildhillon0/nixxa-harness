@@ -36,7 +36,7 @@ export const keyMap: [string, string][] = [
   ["m", "Cycle the mode, including LOCKED"],
   ["ctrl-o", "Show or fold an action's output"],
   ["ctrl-z / /undo", "Preview, then restore a checkpoint"],
-  ["ctrl-a", "Accounts and setup"],
+  ["/connect · /model", "Accounts and setup · the model"],
   ["ctrl-s", "List and search sessions"],
   ["ctrl-n", "Network for this run"],
   ["ctrl-t", "Full-screen terminal of your own"],

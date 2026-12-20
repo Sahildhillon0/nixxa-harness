@@ -4,7 +4,7 @@ Every model provider and every integration key goes through one place. You can k
 
 ## Add an account
 
-Press `ctrl-a`, then `a`, to open the setup screen. It opens on its own the first time.
+Type `/connect`, then press `a`, to open the setup screen. It opens on its own the first time.
 
 | Kind | Providers | What you give Nixxa |
 |---|---|---|
@@ -34,7 +34,7 @@ Choose a Claude subscription or a Console account, approve in the browser, and p
 
 ### OpenCode Go
 
-Choose **OpenCode Go API key** and paste the key from your Go subscription ([opencode.ai/console/go](https://opencode.ai/console/go)). Nixxa lists Go's models (decision and embedding models are left out, since they can't act, and so are free-tier models, which OpenCode serves only to its own app, and models that train on your requests) and talks to the one you pick through Go's OpenAI-compatible API, `https://opencode.ai/inference/go/openai/v1`. Requests count against your plan's limits; Nixxa doesn't estimate a cost. A pay-as-you-go OpenCode key is served from another address and won't work here, so `OPENCODE_API_KEY` isn't read from the environment.
+Choose **OpenCode Go API key** and paste the key from your Go subscription ([opencode.ai/console/go](https://opencode.ai/console/go)). Nixxa lists Go's models (decision and embedding models are left out, since they can't act, and so are models that train on your requests) and talks to the one you pick through Go's OpenAI-compatible API, `https://opencode.ai/inference/go/openai/v1`. The free-tier models (outside your plan's usage) are listed and marked free, but your requests to them are retained and may be reviewed by the provider, so don't send them anything private. Requests count against your plan's limits; Nixxa doesn't estimate a cost. A pay-as-you-go OpenCode key is served from another address and won't work here, so `OPENCODE_API_KEY` isn't read from the environment.
 
 ### Cloud routes
 
@@ -66,7 +66,7 @@ nixxa
 
 ## The account switcher
 
-`ctrl-a` lists every account with its model and what it has used across sessions.
+`/connect` lists every account with its model and what it has used across sessions.
 
 | Key | Action |
 |---|---|

@@ -1984,7 +1984,7 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                                 ));
                             }
                         }
-                        _ => tab.app.note("Set up a model first (ctrl-a); then the session can be resumed."),
+                        _ => tab.app.note("Set up a model first (/connect); then the session can be resumed."),
                     }
                 }
                 Effect::SetNetwork(policy) => match &tab.workplace {
