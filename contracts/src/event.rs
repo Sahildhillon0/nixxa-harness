@@ -41,8 +41,9 @@ pub enum Event {
     AccountChanged {
         /// The account now in use.
         account: AccountRef,
-        /// Its model.
-        model: String,
+        /// The brain now thinking for it: its model, and the context window it sizes requests
+        /// against (the left pane's percentage).
+        brain: BrainInfo,
     },
     /// A turn began.
     TurnStarted {

@@ -16,8 +16,14 @@ pub enum BrainError {
     #[error("authentication failed: {0}")]
     Auth(String),
     /// The context does not fit the model's window even after trimming.
-    #[error("context too large for the model")]
-    ContextTooLarge,
+    #[error(
+        "context too large for the model{}; raise the model's context window or start a new conversation",
+        .window.map(|window| format!(" (Nixxa trimmed to a {window}-token window)")).unwrap_or_default()
+    )]
+    ContextTooLarge {
+        /// The context window Nixxa sized the request for, when it chose one.
+        window: Option<u64>,
+    },
     /// The provider returned an error.
     #[error("provider error: {0}")]
     Provider(String),

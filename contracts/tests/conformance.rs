@@ -1415,7 +1415,7 @@ struct EchoBrain;
 #[async_trait]
 impl Brain for EchoBrain {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: "echo".into(), model: "echo-1".into() }
+        BrainInfo { provider: "echo".into(), model: "echo-1".into(), context_window: None }
     }
     async fn think(&self, _: Context) -> Result<BrainStream, BrainError> {
         Ok(Box::pin(futures::stream::iter([
@@ -1437,7 +1437,7 @@ struct AlwaysPlans;
 #[async_trait]
 impl Brain for AlwaysPlans {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: "planner".into(), model: "planner-1".into() }
+        BrainInfo { provider: "planner".into(), model: "planner-1".into(), context_window: None }
     }
     async fn think(&self, _: Context) -> Result<BrainStream, BrainError> {
         let plan = Plan {
@@ -1467,7 +1467,7 @@ struct ActsAnyway;
 #[async_trait]
 impl Brain for ActsAnyway {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: "actor".into(), model: "actor-1".into() }
+        BrainInfo { provider: "actor".into(), model: "actor-1".into(), context_window: None }
     }
     async fn think(&self, _: Context) -> Result<BrainStream, BrainError> {
         let request = ActionRequest {
