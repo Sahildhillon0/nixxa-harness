@@ -14,6 +14,7 @@
 //!
 //! Only a newest message that can't fit even alone is an error.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use nixxa_contracts::{BrainError, Content, Message, Outcome, Role};
@@ -26,8 +27,9 @@ const BYTES_PER_TOKEN: u64 = 3;
 /// sit at one end, not in the middle.
 const CLIP_HEAD: usize = 1_000;
 const CLIP_TAIL: usize = 500;
-/// An old output this short isn't worth clipping.
-const CLIP_MIN: usize = CLIP_HEAD + CLIP_TAIL;
+/// The note a clipped output gets, and the room kept for it: an output shorter than both ends
+/// and the note together would grow when clipped, so it isn't.
+const CLIP_NOTE: usize = 64;
 
 /// A conservative token estimate for anything that will be sent as JSON.
 pub(crate) fn estimate(value: &Value) -> u64 {
@@ -42,30 +44,36 @@ fn total(conversation: &[Message]) -> u64 {
     conversation.iter().map(estimate_message).sum()
 }
 
-/// The messages to send, and whether anything was left out or clipped, for the note the model
-/// gets about it.
+/// The messages to send (the conversation itself when nothing had to go), and whether anything
+/// was left out or clipped, for the note the model gets about it.
 #[derive(Debug)]
-pub(crate) struct Fitted {
-    pub(crate) messages: Vec<Message>,
+pub(crate) struct Fitted<'a> {
+    pub(crate) messages: Cow<'a, [Message]>,
     pub(crate) trimmed: bool,
 }
 
 /// The conversation fitted into `budget` tokens (see the module's ladder), for a request sized
 /// against a `window`-token context. `Err` only when the newest message can't fit, which no
 /// trimming can fix; the error carries the window it was sized for.
-pub(crate) fn fit(conversation: &[Message], budget: u64, window: u64) -> Result<Fitted, BrainError> {
+pub(crate) fn fit<'a>(conversation: &'a [Message], budget: u64, window: u64) -> Result<Fitted<'a>, BrainError> {
+    let mut left = total(conversation);
+    if left <= budget {
+        return Ok(Fitted { messages: Cow::Borrowed(conversation), trimmed: false });
+    }
     let mut messages = conversation.to_vec();
     let mut clipped = false;
 
     // 1. The oldest exchanges' outputs, clipped: everything before the newest exchange stays
-    // as it is, since the model is working with it now.
-    if total(&messages) > budget {
-        let newest = starts(&messages).last().copied().unwrap_or(0);
-        for message in messages.iter_mut().take(newest) {
-            if let Some(shorter) = clip(message) {
-                *message = shorter;
-                clipped = true;
-            }
+    // as it is, since the model is working with it now. Stops as soon as the estimate fits.
+    let newest = starts(&messages).last().copied().unwrap_or(0);
+    for message in messages.iter_mut().take(newest) {
+        if left <= budget {
+            break;
+        }
+        if let Some(shorter) = clip(message) {
+            left -= estimate_message(message) - estimate_message(&shorter);
+            *message = shorter;
+            clipped = true;
         }
     }
 
@@ -81,7 +89,7 @@ pub(crate) fn fit(conversation: &[Message], budget: u64, window: u64) -> Result<
     }
     if left <= budget {
         messages.drain(..starts[kept]);
-        return Ok(Fitted { messages, trimmed: clipped || kept > 0 });
+        return Ok(Fitted { messages: Cow::Owned(messages), trimmed: clipped || kept > 0 });
     }
 
     // 3. The newest exchange is still too large: keep its longest tail that fits, beginning
@@ -100,7 +108,7 @@ pub(crate) fn fit(conversation: &[Message], budget: u64, window: u64) -> Result<
             && suffix[i] <= budget
         {
             messages.drain(..i);
-            return Ok(Fitted { messages, trimmed: true });
+            return Ok(Fitted { messages: Cow::Owned(messages), trimmed: true });
         }
         match &message.content {
             Content::Action { request } => {
@@ -159,11 +167,11 @@ fn clip(message: &Message) -> Option<Message> {
     Some(Message { content: Content::Observation { observation }, ..message.clone() })
 }
 
-/// `text` shortened to its start and end, when it is longer than both; the middle is a note
-/// saying how much went.
+/// `text` shortened to its start and end, when that and the note are shorter than the whole;
+/// the middle is a note saying how much went.
 fn cut_text(text: &str) -> Option<String> {
     let length = text.chars().count();
-    if length <= CLIP_MIN {
+    if length <= CLIP_HEAD + CLIP_TAIL + CLIP_NOTE {
         return None;
     }
     let head: String = text.chars().take(CLIP_HEAD).collect();
@@ -204,16 +212,17 @@ mod tests {
         Message { role: Role::Observation, content: Content::Observation { observation }, at: Timestamp(0) }
     }
 
-    fn sent(fitted: &Fitted) -> Vec<Message> {
-        fitted.messages.clone()
+    fn sent<'a>(fitted: &'a Fitted) -> &'a [Message] {
+        fitted.messages.as_ref()
     }
 
     #[test]
     fn nothing_is_trimmed_when_it_fits() {
         let conversation = vec![user("a"), agent("b"), user("c")];
         let fitted = fit(&conversation, total(&conversation), WINDOW).unwrap();
-        assert_eq!(sent(&fitted), conversation);
+        assert_eq!(sent(&fitted), conversation.as_slice());
         assert!(!fitted.trimmed);
+        assert!(matches!(fitted.messages, Cow::Borrowed(_)), "fits: nothing is copied");
     }
 
     #[test]
@@ -228,7 +237,7 @@ mod tests {
         ];
         let newest = total(&conversation[4..]);
         let fitted = fit(&conversation, newest, WINDOW).unwrap();
-        assert_eq!(sent(&fitted), conversation[4..]);
+        assert_eq!(sent(&fitted), &conversation[4..]);
         assert!(fitted.trimmed);
         let fitted = fit(&conversation, newest + total(&conversation[2..4]), WINDOW).unwrap();
         // The second exchange is kept (its output clipped, since clipping comes first), and
@@ -257,7 +266,7 @@ mod tests {
     fn a_tool_result_is_never_kept_without_its_exchange() {
         let conversation = vec![user("go"), agent("calling"), result("t1", 9000), user("next")];
         let fitted = fit(&conversation, total(&conversation[3..]), WINDOW).unwrap();
-        assert_eq!(sent(&fitted), conversation[3..], "the call and its result go together");
+        assert_eq!(sent(&fitted), &conversation[3..], "the call and its result go together");
     }
 
     #[test]
@@ -265,9 +274,9 @@ mod tests {
         // One turn with two steps; only the second step fits.
         let conversation = vec![user("go"), agent("first"), result("t1", 9000), agent("second"), result("t2", 300)];
         let only_the_second = total(&conversation[3..]);
-        assert_eq!(sent(&fit(&conversation, only_the_second, WINDOW).unwrap()), conversation[3..]);
+        assert_eq!(sent(&fit(&conversation, only_the_second, WINDOW).unwrap()), &conversation[3..]);
         // A cut before the first result would leave it without its call.
-        assert_eq!(sent(&fit(&conversation, total(&conversation[2..]), WINDOW).unwrap()), conversation[3..]);
+        assert_eq!(sent(&fit(&conversation, total(&conversation[2..]), WINDOW).unwrap()), &conversation[3..]);
     }
 
     #[test]
@@ -277,11 +286,11 @@ mod tests {
         let from_c3 = total(&conversation[5..]);
         assert_eq!(
             sent(&fit(&conversation, from_c3, WINDOW).unwrap()),
-            conversation[5..],
+            &conversation[5..],
             "c2's result is before c3's call"
         );
         // Between the parallel calls nothing fits a cut: c1 would lose its result.
-        assert_eq!(sent(&fit(&conversation, total(&conversation[4..]), WINDOW).unwrap()), conversation[5..]);
+        assert_eq!(sent(&fit(&conversation, total(&conversation[4..]), WINDOW).unwrap()), &conversation[5..]);
     }
 
     #[test]
