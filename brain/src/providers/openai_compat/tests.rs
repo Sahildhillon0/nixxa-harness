@@ -779,14 +779,14 @@ async fn opencode_go_lists_its_chat_models_with_tools_and_thinks_at_its_go_url()
     let fixtures = Fixtures::with(vec![fixture("models_opencode_go.json"), fixture("text.sse")]);
     let (brain, account) = keyed("opencode-go", OpenAiCompatConfig::opencode_go("kimi-k3"), &fixtures);
     let models = brain.list_models(&account).await.unwrap();
-    // Decision and embedding models are listed by Go but can't act for the agent, nor can the
-    // free tier (outside the plan, 403 for other harnesses) or a model that trains on requests.
+    // Decision and embedding models are listed by Go but can't act for the agent, nor can
+    // a model that trains on requests; the free tier (outside the plan) is offered.
     assert_eq!(
         models.iter().map(|m| (m.id.as_str(), m.supports_tools)).collect::<Vec<_>>(),
         [
             ("kimi-k3", Some(true)),
             ("minimax-m3", Some(true)),
-            ("subq-savant-1.4-free", Some(false)),
+            ("subq-savant-1.4-free", Some(true)),
             ("beam-contributor", Some(false)),
             ("trainer-paid", Some(false)),
             ("jev-1.14", Some(false)),
@@ -804,6 +804,10 @@ async fn opencode_go_lists_its_chat_models_with_tools_and_thinks_at_its_go_url()
     assert_eq!(sent[0].url, "https://opencode.ai/inference/go/openai/v1/models");
     assert_eq!(sent[1].url, "https://opencode.ai/inference/go/openai/v1/chat/completions");
     assert_eq!(sent[1].authorization.as_deref(), Some(format!("Bearer {KEY}").as_str()), "the Go key, as a bearer");
+    let session =
+        |sent: &Sent| sent.headers.iter().find(|(name, _)| name == "x-opencode-session").map(|(_, v)| v.clone());
+    assert_eq!(session(&sent[1]).as_deref(), Some("s1"), "Go routes each conversation by its session id");
+    assert_eq!(session(&sent[0]), None, "listing the models needs none");
 }
 
 #[test]
@@ -820,7 +824,7 @@ fn a_model_that_is_not_for_chat_never_counts_as_able_to_act() {
 }
 
 #[test]
-fn an_opencode_model_outside_the_plan_or_training_on_requests_never_counts_as_able_to_act() {
+fn an_opencode_model_training_on_requests_never_counts_as_able_to_act_and_the_free_tier_is_marked_free() {
     let tools = json!({ "tools": { "supported": true } });
     let plan = json!({ "go": 15 });
     let models = super::parse_models(&json!({ "data": [
@@ -830,8 +834,13 @@ fn an_opencode_model_outside_the_plan_or_training_on_requests_never_counts_as_ab
         { "id": "not-opencode", "capabilities": tools },
     ]}));
     assert_eq!(
-        models.iter().map(|m| (m.id.as_str(), m.supports_tools)).collect::<Vec<_>>(),
-        [("planned", Some(true)), ("free-tier", Some(false)), ("trains", Some(false)), ("not-opencode", Some(true))]
+        models.iter().map(|m| (m.id.as_str(), m.supports_tools, m.free)).collect::<Vec<_>>(),
+        [
+            ("planned", Some(true), None),
+            ("free-tier", Some(true), Some(true)),
+            ("trains", Some(false), None),
+            ("not-opencode", Some(true), None)
+        ]
     );
 }
 
@@ -890,7 +899,7 @@ async fn a_model_not_loaded_runs_at_the_profiles_window_or_says_it_isnt_loaded()
     let Err(BrainError::Provider(why)) = profiled(&fixtures, small_output()).think(hello()).await else {
         panic!("a model not loaded, with no window set, isn't sized by a guess")
     };
-    assert!(why.contains("isn't loaded") && why.contains("ctrl-a, then e"), "{why}");
+    assert!(why.contains("isn't loaded") && why.contains("/connect, then e"), "{why}");
     assert_eq!(fixtures.sent().len(), 1, "no chat request");
 }
 
@@ -1074,4 +1083,39 @@ async fn a_prompted_answer_with_nothing_in_it_is_said_never_done() {
     assert!(why.contains("no JSON tool call") && why.contains("native"), "{why}");
     assert!(events.iter().any(|e| matches!(e, Ok(BrainEvent::Usage { .. }))), "its usage is still counted");
     assert!(!events.iter().any(|e| matches!(e, Ok(BrainEvent::Intent { intent: Intent::Done { .. } }))));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rate limits
+// ---------------------------------------------------------------------------------------------
+
+/// OpenRouter's answer for a free model its upstream provider is limiting (the shape it sends).
+const UPSTREAM_LIMITED: &str = r#"{"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"qwen/qwen3-coder:free is temporarily rate-limited upstream. Please retry shortly.","provider_name":"Chutes"}}}"#;
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limit_that_clears_is_waited_out_and_the_step_goes_on() {
+    let limited = || Ok(Canned { status: 429, body: UPSTREAM_LIMITED.as_bytes().to_vec() });
+    let fixtures = Fixtures::with(vec![limited(), limited(), fixture("openrouter_text.sse")]);
+    let items = collect(&openrouter_brain(&fixtures), openrouter_context()).await;
+    assert!(items.iter().all(Result::is_ok), "{items:?}");
+    assert_eq!(fixtures.sent().len(), 3, "two retries, then the answer");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_limit_that_lasts_fails_with_the_upstream_reason_after_a_few_tries() {
+    let limited = || Ok(Canned { status: 429, body: UPSTREAM_LIMITED.as_bytes().to_vec() });
+    let fixtures = Fixtures::with((0..4).map(|_| limited()).collect());
+    let Err(err) = openrouter_brain(&fixtures).think(openrouter_context()).await else { panic!("limited") };
+    let text = err.to_string();
+    assert!(text.contains("temporarily rate-limited upstream") && text.contains("tried 4 times"), "{text}");
+    assert_eq!(fixtures.sent().len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_used_up_daily_quota_is_not_retried() {
+    let body = br#"{"error":{"message":"Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day","code":429}}"#;
+    let fixtures = Fixtures::with(vec![Ok(Canned { status: 429, body: body.to_vec() })]);
+    let Err(err) = openrouter_brain(&fixtures).think(openrouter_context()).await else { panic!("limited") };
+    assert!(err.to_string().contains("free-models-per-day"), "{err}");
+    assert_eq!(fixtures.sent().len(), 1, "waiting won't bring the quota back");
 }
