@@ -871,6 +871,12 @@ impl App {
         }
     }
 
+    /// Whether an approval waits for the user: the spinner rests then, since the turn isn't
+    /// moving on its own.
+    pub(crate) fn awaiting_approval(&mut self) -> bool {
+        self.approval().is_some()
+    }
+
     /// The approval prompt on screen, if any.
     pub(crate) fn approval(&mut self) -> Option<&PendingApproval> {
         self.approvals.retain(|prompt| !prompt.is_abandoned());
@@ -978,9 +984,11 @@ impl App {
         self.worktrees = None;
         self.auto_again = false;
         self.busy = false;
-        // The tokens are the session's: a new one counts from zero (the last step's input
-        // included), and its MCP servers come with its own sources.
+        // The tokens and the cost are the session's: a new one counts from zero (the last
+        // step's input included), and its MCP servers come with its own sources.
         self.tokens = TokenMeter::default();
+        self.cost_micro_usd = 0;
+        self.cost_unknown = false;
         self.mcp.clear();
         self.ended = false;
     }
@@ -1002,15 +1010,14 @@ impl App {
 
     /// Whether this session is still new: nothing said or being written, nothing running, no
     /// action yet. Notes (startup warnings, errors) don't count - they are shown on the landing
-    /// itself. The landing view takes the transcript's place until the first message, then
-    /// gives way to it.
+    /// itself - and neither does what is being typed: the landing gives way to the first
+    /// message, not the first key.
     pub(crate) fn landing(&self) -> bool {
         self.conversation.iter().all(|entry| entry.speaker == Speaker::System)
             && self.streaming.is_none()
             && self.queued.is_empty()
             && self.activity.is_empty()
             && self.happenings.is_empty()
-            && self.input.is_empty()
             && !self.busy
             && !self.ended
     }
@@ -1040,9 +1047,10 @@ impl App {
         }
     }
 
-    /// Queues an approval prompt.
+    /// Queues an approval prompt, its choice starting on deny: a reflexive Enter never allows
+    /// an action, only a deliberate `y` or an arrow then Enter does.
     pub(crate) fn ask(&mut self, prompt: PendingApproval) {
-        self.approval_choice = 0;
+        self.approval_choice = 1;
         self.approvals.push_back(prompt);
     }
 
@@ -2544,10 +2552,9 @@ pub(crate) mod tests {
     fn the_landing_shows_only_while_the_session_is_new() {
         let mut app = App::new(false);
         assert!(app.landing());
-        // Typing the first message starts the session: the landing gives way, and clearing the
-        // message brings it back.
+        // Typing doesn't end it: the landing gives way to the first message, not the first key.
         type_text(&mut app, "hello");
-        assert!(!app.landing());
+        assert!(app.landing());
         app.input.clear();
         assert!(app.landing());
         // A turn in flight leaves it, and so does its first message.
@@ -2754,8 +2761,7 @@ pub(crate) mod tests {
         let mut app = App::new(true);
         let (prompt, mut answer) = PendingApproval::for_test(request("a1"), "exec asks first");
         app.ask(prompt);
-        // The arrows move the choice and enter takes it: deny is the second option.
-        app.handle_key(key(KeyCode::Down));
+        // The choice starts on deny, so a reflexive enter refuses; an arrow moves it to allow.
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(answer.try_recv(), Ok(Verdict::Deny("denied by the user".into())));
         // A key that answers nothing is held back; the shortcuts answer directly.
@@ -2765,12 +2771,12 @@ pub(crate) mod tests {
         assert!(answer.try_recv().is_err(), "not answered by a key that isn't one");
         app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(answer.try_recv(), Ok(Verdict::Allow));
-        // Up wraps from allow to deny and round again.
+        // Up moves from deny to allow.
         let (prompt, mut answer) = PendingApproval::for_test(request("a3"), "exec asks first");
         app.ask(prompt);
         app.handle_key(key(KeyCode::Up));
         app.handle_key(key(KeyCode::Enter));
-        assert_eq!(answer.try_recv(), Ok(Verdict::Deny("denied by the user".into())));
+        assert_eq!(answer.try_recv(), Ok(Verdict::Allow));
         assert!(app.input.is_empty(), "answering never types");
     }
 

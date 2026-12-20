@@ -395,7 +395,8 @@ fn landing_lines(app: &App, theme: Theme, width: u16) -> Vec<Line<'static>> {
     if !app.conversation.is_empty() {
         lines.push(Line::default());
         for entry in &app.conversation {
-            for row in wrap(&safe::lines(&entry.text).join("\n"), width) {
+            // The label column the note takes, then the text: a row never passes the width.
+            for row in wrap(&safe::lines(&entry.text).join("\n"), width.saturating_sub(6)) {
                 lines.push(Line::from(vec![
                     Span::styled("note  ", theme.dim().add_modifier(Modifier::BOLD)),
                     Span::styled(row, theme.dim()),
@@ -2470,11 +2471,11 @@ pub(crate) mod tests {
         let mut app = started();
         app.directory = "/home/me/project".into();
         assert!(screen(&mut app, 100, 30).contains("type a message to start"));
-        // Typing starts the first message: the landing gives way at once.
+        // Typing composes the first message: the landing stays until it is sent.
         for c in "hello there".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
-        assert!(!screen(&mut app, 100, 30).contains("type a message to start"));
+        assert!(screen(&mut app, 100, 30).contains("type a message to start"));
         // Its message arrives: the transcript shows it.
         app.apply(Event::Message {
             turn: TurnId::new("t"),
@@ -3103,12 +3104,12 @@ pub(crate) mod tests {
         app.ask(prompt);
         let shown = screen(&mut app, 120, 20);
         assert!(shown.contains("Approve action?"), "{shown}");
-        // The options are a list to choose from, the first chosen until an arrow moves it.
-        assert!(shown.contains("› [y] allow") && shown.contains("[n] deny"), "{shown}");
+        // The options are a list to choose from, starting on deny so enter can't allow by habit.
+        assert!(shown.contains("› [n] deny") && shown.contains("[y] allow"), "{shown}");
         assert!(shown.contains("↑/↓ choose · enter confirm"), "{shown}");
-        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Up));
         let shown = screen(&mut app, 120, 20);
-        assert!(shown.contains("› [n] deny") && !shown.contains("› [y] allow"), "{shown}");
+        assert!(shown.contains("› [y] allow") && !shown.contains("› [n] deny"), "{shown}");
         for (width, height) in [(1, 1), (10, 5), (30, 8), (99, 12)] {
             screen(&mut app, width, height);
             app.focus = Focus::Conversation;

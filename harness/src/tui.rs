@@ -1128,8 +1128,10 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
     let mut notifier = crate::notify::SystemNotifier;
     // While a turn runs, a short tick moves the spinner by the message box and the loop
     // redraws, so a model that is still working looks different from one that is stuck (#4).
-    // Idle, the branch is off and nothing redraws.
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    // Four frames a second is enough to read as motion, and each draw of a served screen is a
+    // whole frame over the wire. Idle, or waiting on the user, the branch is off and nothing
+    // redraws.
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let result = loop {
         let titles: Vec<String> = tabs.tabs.iter().map(tab_title).collect();
@@ -1454,8 +1456,8 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                 produced
             }
             // A turn runs: one tick moves its spinner. The redraw at the top of the loop is
-            // the point; no effects follow.
-            _ = tick.tick(), if tabs.active().app.busy => {
+            // the point; no effects follow. A prompt waiting on the user isn't a turn moving.
+            _ = tick.tick(), if tabs.active().app.busy && !tabs.active_mut().app.awaiting_approval() => {
                 tabs.active_mut().app.spin();
                 Vec::new()
             }

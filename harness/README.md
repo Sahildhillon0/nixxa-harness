@@ -251,7 +251,7 @@ message box, a key line only when something needs keys, and one status line (iso
 working directory, account · model, network, policy, budget, checks, the `● N new` badge,
 terminal, knowledge sources, cost). Sessions start in the mode `default_mode` in `config.toml`
 gives (Auto unless it says `ask` or `plan`, D-165); the controller gets the same mode as its
-first command. Approval prompts take `y` / `n`. `NO_COLOR` is honoured. A message sent while a
+first command. Approval prompts take `y` / `n`, or the arrows and `enter`. `NO_COLOR` is honoured. A message sent while a
 turn is running is shown dimmed as "(queued)" until its turn starts.
 
 **Untrusted text:** everything drawn that Nixxa did not write goes through `safe::line` /
