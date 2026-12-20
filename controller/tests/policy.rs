@@ -35,7 +35,7 @@ struct ScriptedBrain {
 #[async_trait]
 impl Brain for ScriptedBrain {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into() }
+        BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into(), context_window: None }
     }
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {

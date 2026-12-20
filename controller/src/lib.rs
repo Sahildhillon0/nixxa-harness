@@ -1313,7 +1313,7 @@ impl Controller {
         let after = switch.brain.describe();
         self.brain = switch.brain;
         self.config.account = switch.account.clone();
-        self.emit(Event::AccountChanged { account: switch.account, model: after.model.clone() });
+        self.emit(Event::AccountChanged { account: switch.account, brain: after.clone() });
         if before != after {
             self.note(format!(
                 "The user switched this session to the model `{}` ({}). Earlier replies in this conversation may \

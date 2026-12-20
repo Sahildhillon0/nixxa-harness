@@ -51,7 +51,7 @@ impl ScriptedBrain {
 #[async_trait]
 impl Brain for ScriptedBrain {
     fn describe(&self) -> BrainInfo {
-        BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into() }
+        BrainInfo { provider: ProviderId::new("scripted"), model: "scripted-1".into(), context_window: None }
     }
 
     async fn think(&self, context: Context) -> Result<BrainStream, BrainError> {
@@ -60,7 +60,7 @@ impl Brain for ScriptedBrain {
             self.steps.lock().unwrap().pop_front().unwrap_or_else(|| vec![Intent::Done { summary: "done".into() }]);
         let mut events: Vec<Result<BrainEvent, BrainError>> =
             intents.into_iter().map(|intent| Ok(BrainEvent::Intent { intent })).collect();
-        let usage = Usage { input_tokens: self.tokens, output_tokens: 0, cost_micro_usd: self.cost };
+        let usage = Usage { input_tokens: self.tokens, output_tokens: 0, cached_tokens: 0, cost_micro_usd: self.cost };
         events.push(Ok(BrainEvent::Usage { usage }));
         Ok(Box::pin(futures::stream::iter(events)))
     }
