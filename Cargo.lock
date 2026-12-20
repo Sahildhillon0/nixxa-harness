@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "nixxa-accounts"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "nixxa-brain"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1458,7 +1458,7 @@ dependencies = [
 
 [[package]]
 name = "nixxa-contracts"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "nixxa-controller"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "nixxa-db"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -1501,7 +1501,7 @@ dependencies = [
 
 [[package]]
 name = "nixxa-harness"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "crossterm",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "nixxa-knowledge"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "nixxa-sandbox"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "futures",
