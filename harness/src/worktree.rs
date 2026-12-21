@@ -36,14 +36,27 @@ impl Worktrees {
         Some(Self { repo, dir })
     }
 
+    /// The same, with the repository and directory given: tests keep their worktrees in a
+    /// throwaway folder instead of the user's data directory.
+    #[cfg(test)]
+    pub(crate) fn at(repo: PathBuf, dir: PathBuf) -> Self {
+        Self { repo: real(&repo), dir: real(&dir) }
+    }
+
     /// Makes a worktree on a new branch from `HEAD`. Blocking (git runs).
     pub(crate) fn create(&self) -> Result<Worktree, String> {
+        self.create_named("work")
+    }
+
+    /// Makes a worktree on a new `nixxa/<kind>-N` branch from `HEAD`, in `<kind>-N` under the
+    /// worktrees directory: `work` for a tab, `worker` for a subagent (D-201). Blocking.
+    pub(crate) fn create_named(&self, kind: &str) -> Result<Worktree, String> {
         std::fs::create_dir_all(&self.dir).map_err(|err| format!("{} can't be made: {err}", self.dir.display()))?;
         let dir = real(&self.dir);
         for number in 1..=999 {
-            let branch = format!("nixxa/work-{number}");
+            let branch = format!("nixxa/{kind}-{number}");
             let taken = git(&self.repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
-            let path = dir.join(format!("work-{number}"));
+            let path = dir.join(format!("{kind}-{number}"));
             if taken || path.exists() {
                 continue;
             }
@@ -202,7 +215,7 @@ const DIFF_CAP: usize = 200 * 1024;
 
 /// `path` with its existing part resolved through links, so paths git prints later compare
 /// equal (git prints canonical paths).
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
     let mut at = path;
     loop {

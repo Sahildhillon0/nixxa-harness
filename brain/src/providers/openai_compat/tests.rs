@@ -335,7 +335,8 @@ async fn a_local_request_goes_to_the_account_url_without_auth() {
             "find_references",
             "hover",
             "repo_map",
-            "notes__search"
+            "notes__search",
+            "spawn_agent"
         ]
     );
     assert_eq!(body["tools"][0]["type"], "function");
@@ -1166,6 +1167,10 @@ async fn a_prompted_answer_with_nothing_in_it_is_said_never_done() {
     let events = collect(&profiled(&fixtures, prompted), hello()).await;
     let Some(Err(BrainError::Provider(why))) = events.last() else { panic!("{events:?}") };
     assert!(why.contains("no JSON tool call") && why.contains("native"), "{why}");
+    assert!(
+        events.contains(&Ok(BrainEvent::ReasoningDelta { text: "Use read_file.".into() })),
+        "the reasoning is shown as it streams: {events:?}"
+    );
     assert!(events.iter().any(|e| matches!(e, Ok(BrainEvent::Usage { .. }))), "its usage is still counted");
     assert!(!events.iter().any(|e| matches!(e, Ok(BrainEvent::Intent { intent: Intent::Done { .. } }))));
 }

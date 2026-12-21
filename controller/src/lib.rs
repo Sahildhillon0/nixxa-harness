@@ -34,6 +34,8 @@ pub mod scrub;
 mod sensitive;
 
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,7 +47,7 @@ use nixxa_contracts::{
     BrainEvent, CheckpointId, ChecksOutcome, Content, Context, Event, EventSink, Intent, JobId, Knowledge,
     KnowledgeAction, Limits, Message, NewSession, Observation, Outcome, Plan, PlanOutcome, PlanVerdict, Primer,
     ProjectPolicy, RedactionSource, Role, Sandbox, SandboxAction, SandboxError, SandboxEvent, SessionId, SessionInfo,
-    SourceId, Store, StoreError, Timestamp, TurnId, Usage, UsageRecord, Verdict, WorkspaceDiff, WorkspaceInfo,
+    SourceId, Store, StoreError, Timestamp, TurnId, Usage, UsageRecord, Verdict, Workers, WorkspaceDiff, WorkspaceInfo,
 };
 
 pub use checks::CheckBudget;
@@ -61,6 +63,12 @@ pub const DEFAULT_WAKE_DELAY: Duration = Duration::from_secs(1);
 /// How long the controller waits for the language server to report on a file the agent edited
 /// before it goes on without (#8).
 pub const DEFAULT_DIAGNOSTICS_WAIT: Duration = Duration::from_secs(10);
+/// The most workers one step runs at once (D-200); the rest wait in order.
+const WORKERS_AT_ONCE: usize = 4;
+/// A worker's turn is capped at this many steps when the lead's turn has no cap.
+const WORKER_STEPS: u32 = 40;
+/// What a spawn is told when this Nixxa has no [`Workers`]: nowhere to put a worker.
+const NO_WORKERS: &str = "this Nixxa has no subagent runner wired: there is no place to give a worker";
 
 /// What opens a turn the controller starts itself (D-068). The job notes follow it.
 const WAKE: &str = "This turn started without a message from the user: background jobs you started have ended \
@@ -238,6 +246,9 @@ pub struct ControllerConfig {
     /// call's arguments are scrubbed before the source sees them, so a secret is never written.
     /// LOCKED, Plan mode and the project policy apply to them as to any source.
     pub own_sources: Vec<SourceId>,
+    /// Where subagents work (D-199, D-201), when this embedder has places to give them: the
+    /// harness does. None: the `spawn_agent` tool is not offered, and a call is refused.
+    pub workers: Option<Arc<dyn Workers>>,
 }
 
 impl ControllerConfig {
@@ -264,6 +275,7 @@ impl ControllerConfig {
             checks_still_confirmed: None,
             diagnostics_wait: DEFAULT_DIAGNOSTICS_WAIT,
             own_sources: Vec::new(),
+            workers: None,
         }
     }
 }
@@ -1462,6 +1474,10 @@ impl Controller {
                 }
                 Ok(_) if done => {}
                 Ok(BrainEvent::TextDelta { text }) => self.emit(Event::TextDelta { turn: turn.clone(), text }),
+                // Shown while the model thinks; the provider-owned form is recorded below.
+                Ok(BrainEvent::ReasoningDelta { text }) => {
+                    self.emit(Event::ReasoningDelta { turn: turn.clone(), text })
+                }
                 Ok(BrainEvent::Reasoning { provider, data }) => {
                     // Kept for the brain, in stream order; never shown.
                     let content = Content::Reasoning { provider, data };
@@ -1532,6 +1548,28 @@ impl Controller {
             return self.run_plan(turn, plan).await;
         }
         while let Some(request) = pending.pop_front() {
+            // Consecutive workers are one group (D-200): never the lead's sandbox, and their
+            // futures run together. A non-worker stops the group.
+            if matches!(&request.action, Action::Subagent { .. }) {
+                let mut group = vec![request];
+                while matches!(pending.front().map(|request| &request.action), Some(Action::Subagent { .. })) {
+                    if let Some(next) = pending.pop_front() {
+                        group.push(next);
+                    }
+                }
+                match self.run_workers(turn, group).await {
+                    Flow::Continue => {}
+                    Flow::Finish => {
+                        self.close_unrun(turn, pending, NOT_RUN).await;
+                        return Flow::Finish;
+                    }
+                    Flow::Cancelled => {
+                        self.close_unrun(turn, pending, INTERRUPTED).await;
+                        return Flow::Cancelled;
+                    }
+                }
+                continue;
+            }
             match self.act(turn, request).await {
                 Flow::Continue => {}
                 Flow::Finish => {
@@ -1701,6 +1739,150 @@ impl Controller {
         (flow, outcome)
     }
 
+    /// Runs a group of consecutive subagent requests (D-199, D-200). Each is gated and
+    /// announced in order first, then the workers that may run start together, at most
+    /// [`WORKERS_AT_ONCE`] at a time, and every observation is finished in the original order.
+    ///
+    /// A worker never runs in the lead's sandbox: it gets a place from
+    /// [`ControllerConfig::workers`], and no place (or none configured) is a failed observation,
+    /// not an infrastructure error: the turn goes on. An interrupt closes every request of the
+    /// group with a result and drops the workers with the turn.
+    async fn run_workers(&mut self, turn: &TurnId, group: Vec<ActionRequest>) -> Flow {
+        let mut items: Vec<GatedItem> = Vec::with_capacity(group.len());
+        let mut interrupted = false;
+        for request in group {
+            if interrupted {
+                items.push(GatedItem::interrupted(request));
+                continue;
+            }
+            match self.gate_worker(turn, &request).await {
+                Gated::Run { approved_by } => {
+                    items.push(GatedItem { request, verdict: Verdict::Allow, approved_by, observation: None });
+                }
+                Gated::Denied { verdict } => {
+                    let reason = match &verdict {
+                        Verdict::Ask(reason) | Verdict::Deny(reason) => reason.clone(),
+                        Verdict::Allow => String::new(),
+                    };
+                    let observation = Observation::denied(request.id.clone(), reason);
+                    items.push(GatedItem { request, verdict, approved_by: None, observation: Some(observation) });
+                }
+                Gated::Interrupted => {
+                    interrupted = true;
+                    items.push(GatedItem::interrupted(request));
+                }
+            }
+        }
+        if !interrupted {
+            interrupted = self.run_worker_group(&mut items).await;
+        }
+        for mut item in items {
+            let observation = match item.observation {
+                Some(observation) => observation,
+                None => {
+                    // Gated but never run: the turn was interrupted first.
+                    item.verdict = Verdict::Deny(INTERRUPTED.into());
+                    item.approved_by = None;
+                    Observation::denied(item.request.id.clone(), INTERRUPTED)
+                }
+            };
+            self.finish_action(turn, item.request, item.verdict, item.approved_by, observation, None).await;
+        }
+        if interrupted { Flow::Cancelled } else { Flow::Continue }
+    }
+
+    /// Runs the workers of a group that passed the gate: at most [`WORKERS_AT_ONCE`] futures
+    /// together (inline, never spawned, so an interrupt drops them with the turn), filling in
+    /// their observations. Returns whether the turn was interrupted, in which case the rest of
+    /// the group is left for [`Self::run_workers`] to close.
+    async fn run_worker_group(&mut self, items: &mut [GatedItem]) -> bool {
+        let tools = WorkerTools {
+            workers: self.config.workers.clone(),
+            brain: self.brain.clone(),
+            store: self.store.clone(),
+            knowledge: self.knowledge.clone(),
+            events: self.events.clone(),
+            config: self.config.clone(),
+            mode: self.mode(),
+            steps: self.max_steps().unwrap_or(WORKER_STEPS),
+        };
+        let cancel = self.cancel.clone();
+        let mut waiting: Vec<usize> =
+            items.iter().enumerate().filter(|(_, item)| item.observation.is_none()).map(|(index, _)| index).collect();
+        while !waiting.is_empty() {
+            let indices: Vec<usize> = waiting.drain(..waiting.len().min(WORKERS_AT_ONCE)).collect();
+            let chunk: Vec<(usize, ActionRequest)> =
+                indices.iter().map(|&index| (index, items[index].request.clone())).collect();
+            let futures = chunk.into_iter().map(|(index, request)| {
+                let tools = tools.clone();
+                async move { (index, tools.run(request).await) }
+            });
+            match cancellable(&cancel, futures::future::join_all(futures)).await {
+                Some(done) => {
+                    for (index, observation) in done {
+                        items[index].observation = Some(observation);
+                    }
+                }
+                None => {
+                    for index in indices.into_iter().chain(waiting.drain(..)) {
+                        items[index].verdict = Verdict::Deny(INTERRUPTED.into());
+                        items[index].approved_by = None;
+                        items[index].observation =
+                            Some(Observation::denied(items[index].request.id.clone(), INTERRUPTED));
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The gate and approval of one subagent request, as [`Self::run_action`] does before it
+    /// routes an action, with its [`Event::ActionStarted`] once it may run.
+    async fn gate_worker(&mut self, turn: &TurnId, request: &ActionRequest) -> Gated {
+        let (verdict, asking) = policy::gate(request, &self.config.policy, &self.config.workspace.root);
+        let (verdict, asking) = self.mode_rule(request, verdict, asking).await;
+        let mode_asked = self.mode();
+        let mut asked = false;
+        let verdict = match verdict {
+            Verdict::Ask(reason) => {
+                asked = true;
+                self.emit(Event::ApprovalNeeded {
+                    turn: turn.clone(),
+                    request: request.clone(),
+                    reason: reason.clone(),
+                });
+                match cancellable(&self.cancel, self.approvals.ask(request, &reason, asking)).await {
+                    Some(Verdict::Allow) => Verdict::Allow,
+                    // The port must answer Allow or Deny; anything else counts as a denial.
+                    Some(Verdict::Deny(reason) | Verdict::Ask(reason)) => Verdict::Deny(reason),
+                    None => return Gated::Interrupted,
+                }
+            }
+            verdict => verdict,
+        };
+        match verdict {
+            Verdict::Allow => {
+                let approved_by = if asked {
+                    Some(
+                        if asking == Asking::ByMode
+                            && (mode_asked == ApprovalMode::Auto || self.mode() == ApprovalMode::Auto)
+                        {
+                            ApprovedBy::Auto
+                        } else {
+                            ApprovedBy::User
+                        },
+                    )
+                } else {
+                    Some(ApprovedBy::Policy(free_rule(request, self.mode())))
+                };
+                self.emit(Event::ActionStarted { turn: turn.clone(), action_id: request.id.clone() });
+                Gated::Run { approved_by }
+            }
+            Verdict::Deny(reason) | Verdict::Ask(reason) => Gated::Denied { verdict: Verdict::Deny(reason) },
+        }
+    }
+
     /// The approval mode's say on an action the gate would ask about (D-083, D-084). While
     /// planning, reading needs no approval and anything else is refused, to be put in a plan; once
     /// a plan has run in this turn, anything else asks, even in Auto.
@@ -1780,6 +1962,9 @@ impl Controller {
             Action::Knowledge { action: KnowledgeAction::Record { source, entry } } => {
                 self.knowledge.record(id, source, entry.clone()).await.map_err(|e| e.to_string())
             }
+            // Workers run in their own place, before routing (D-199): one that reaches here
+            // (a plan step can't hold one) is refused without ending the turn.
+            Action::Subagent { .. } => Ok(Observation::failed(id, NO_WORKERS)),
             // The gate refuses these, so they never get here; if one did, it still doesn't run.
             Action::Unavailable { why, .. } => Ok(Observation::denied(id, why.clone())),
         }
@@ -2076,6 +2261,170 @@ impl Controller {
     }
 }
 
+/// The gate's answer for one subagent request of a group.
+enum Gated {
+    /// It may run; this says who or what approved it.
+    Run { approved_by: Option<ApprovedBy> },
+    /// The gate, or the human, refused it.
+    Denied { verdict: Verdict },
+    /// The turn was interrupted while it was being gated.
+    Interrupted,
+}
+
+/// One subagent request of a group, from its gate to its observation.
+struct GatedItem {
+    request: ActionRequest,
+    verdict: Verdict,
+    approved_by: Option<ApprovedBy>,
+    /// Filled once it ran, or right away when it was denied.
+    observation: Option<Observation>,
+}
+
+impl GatedItem {
+    /// A request closed without running because the turn was interrupted.
+    fn interrupted(request: ActionRequest) -> Self {
+        let observation = Observation::denied(request.id.clone(), INTERRUPTED);
+        Self { request, verdict: Verdict::Deny(INTERRUPTED.into()), approved_by: None, observation: Some(observation) }
+    }
+}
+
+/// What one group of workers shares: the lead's modules and config, cloned into each worker.
+#[derive(Clone)]
+struct WorkerTools {
+    workers: Option<Arc<dyn Workers>>,
+    brain: Arc<dyn Brain>,
+    store: Arc<dyn Store>,
+    knowledge: Arc<dyn Knowledge>,
+    events: Arc<dyn EventSink>,
+    config: ControllerConfig,
+    /// The lead's approval mode when the group started.
+    mode: ApprovalMode,
+    /// The worker turn's step cap.
+    steps: u32,
+}
+
+impl WorkerTools {
+    /// One worker: a place from the [`Workers`] (or a failed observation), its own session and
+    /// exactly one turn for the request's task.
+    async fn run(&self, request: ActionRequest) -> Observation {
+        let id = request.id.clone();
+        let Action::Subagent { task } = request.action else {
+            return Observation::failed(id, "not a subagent");
+        };
+        let Some(workers) = &self.workers else {
+            return Observation::failed(id, NO_WORKERS);
+        };
+        let place = match workers.worker().await {
+            Ok(place) => place,
+            Err(err) => return Observation::failed(id, format!("no place for the worker: {err}")),
+        };
+        let mut config = self.config.clone();
+        config.workspace = place.workspace;
+        // Workers don't spawn workers.
+        config.workers = None;
+        config.max_steps = Some(self.steps);
+        let answer: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let error: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let events = Arc::new(WorkerEvents { lead: self.events.clone(), answer: answer.clone(), error: error.clone() });
+        let mut worker = Controller::new(
+            self.brain.clone(),
+            place.sandbox,
+            self.store.clone(),
+            self.knowledge.clone(),
+            Arc::new(WorkerApprovals),
+            events,
+            config,
+        );
+        // The lead's mode: Plan and LOCKED still narrow what it may do. Whatever it asks,
+        // `WorkerApprovals` refuses: the user is never interrupted by a worker.
+        worker.set_mode(self.mode);
+        let info = match worker.start_session().await {
+            Ok(info) => info,
+            Err(err) => return Observation::failed(id, format!("the worker's session couldn't start: {err}")),
+        };
+        // As `run` does: the turn reads a cancel watch. The lead's interrupt drops this whole
+        // future instead of signalling it, so a worker never outlives the turn.
+        let (_cancel, cancel) = watch::channel(false);
+        worker.cancel = cancel;
+        worker.run_turn(Opening::User(UserMessage::from(task)), &TurnId::new("turn-0")).await;
+        let answer = answer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(answer) = answer {
+            return Observation::new(id, Outcome::Text { content: format!("Worker {}: {answer}", info.id) });
+        }
+        let error = error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Observation::failed(
+            id,
+            error.map_or_else(
+                || "the worker answered nothing".to_string(),
+                |error| format!("the worker failed: {error}"),
+            ),
+        )
+    }
+}
+
+/// A worker's events: only its usage reaches the lead's sink (the cost is real); the rest is
+/// swallowed, its last answer and last error kept for the observation.
+struct WorkerEvents {
+    lead: Arc<dyn EventSink>,
+    answer: Arc<std::sync::Mutex<Option<String>>>,
+    error: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl EventSink for WorkerEvents {
+    fn emit(&self, event: Event) {
+        match event {
+            Event::Usage { .. } | Event::UsageUnknown { .. } => self.lead.emit(event),
+            Event::Message { message, .. } => {
+                if let (Role::Agent, Content::Text { text }) = (message.role, message.content) {
+                    *self.answer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+                }
+            }
+            Event::Error { message, .. } => {
+                *self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A worker's approvals: it can't ask the user, so every prompt is refused with the reason.
+struct WorkerApprovals;
+
+impl ApprovalPort for WorkerApprovals {
+    fn ask<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _request: &'life1 ActionRequest,
+        reason: &'life2 str,
+        _asking: Asking,
+    ) -> Pin<Box<dyn Future<Output = Verdict> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let reason = reason.to_string();
+        Box::pin(async move {
+            Verdict::Deny(format!(
+                "a worker can't ask the user for approval, so this was refused: {reason}. Do what you can without \
+                 it, or answer with what you couldn't do"
+            ))
+        })
+    }
+
+    fn ask_plan<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _plan: &'life1 Plan,
+    ) -> Pin<Box<dyn Future<Output = PlanVerdict> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { PlanVerdict::Rejected })
+    }
+}
+
 /// The next sandbox event, or never once the stream has ended.
 async fn next_event(sandbox: &mut Option<futures::stream::BoxStream<'static, SandboxEvent>>) -> Option<SandboxEvent> {
     match sandbox.as_mut() {
@@ -2144,7 +2493,9 @@ fn observation_source(request: &ActionRequest) -> RedactionSource {
         Action::Knowledge { action: KnowledgeAction::Call { source, .. } | KnowledgeAction::Record { source, .. } } => {
             RedactionSource::Knowledge { source: source.clone() }
         }
-        Action::Sandbox { .. } | Action::Unavailable { .. } => RedactionSource::ActionResult { action },
+        Action::Sandbox { .. } | Action::Unavailable { .. } | Action::Subagent { .. } => {
+            RedactionSource::ActionResult { action }
+        }
     }
 }
 

@@ -128,7 +128,10 @@ pub(crate) fn event(event: &Event) {
             tracing::info!(turn, kind = %safe::line(kind), from, sent, "secret redacted");
         }
         // Message text and streamed tokens are content, not metadata.
-        Event::Message { .. } | Event::TextDelta { .. } | Event::ApprovalNeeded { .. } => {}
+        Event::Message { .. }
+        | Event::TextDelta { .. }
+        | Event::ReasoningDelta { .. }
+        | Event::ApprovalNeeded { .. } => {}
         // How many steps and how it ended; never a command, a path or the agent's words.
         Event::PlanProposed { turn, plan } => tracing::info!(%turn, steps = plan.steps.len(), "plan proposed"),
         Event::PlanStepStarted { turn, step } => tracing::debug!(%turn, step = %safe::line(step), "plan step"),
@@ -170,6 +173,7 @@ pub(crate) fn approval(action: &nixxa_contracts::ActionId, verdict: &Verdict) {
 
 fn action_kind(action: &Action) -> &'static str {
     match action {
+        Action::Subagent { .. } => "subagent",
         Action::Sandbox { action } => match action.kind() {
             nixxa_contracts::SandboxActionKind::Exec => "exec",
             nixxa_contracts::SandboxActionKind::ReadFile => "read",

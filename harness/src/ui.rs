@@ -1,6 +1,7 @@
 //! Draws [`App`] with ratatui. Layout and visual language follow DESIGN.md §4.
 
 use std::path::{Component, Path};
+use std::time::Instant;
 
 use nixxa_contracts::{
     AccountUsage, Action, ActionRequest, ApprovalMode, AuthMethod, BudgetLeft, KnowledgeAction, NetResult,
@@ -137,6 +138,7 @@ pub(crate) fn draw_with_tabs(frame: &mut Frame, app: &mut App, titles: &[String]
     draw_network(frame, app, theme, body);
     draw_policy(frame, app, theme, body);
     draw_knowledge(frame, app, theme, body);
+    draw_mcp(frame, app, theme, body);
     draw_worktrees(frame, app, theme, body);
     draw_undo(frame, app, theme, body);
     draw_place(frame, app, theme, body);
@@ -339,6 +341,20 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     for text in &app.queued {
         message_lines(&mut lines, Speaker::User, &format!("{text} (queued)"), true, theme, text_width);
     }
+    // Waiting on the model: a collapsed line under the chat, dimmed, its dots moving with the
+    // spinner and the seconds counting from the turn's start (D-197). The first answer text,
+    // an approval or the turn's end takes it away. Expanded (`ctrl+x`, or a click on it,
+    // D-198), the reasoning streamed so far is shown under it.
+    let mut thinking_at = None;
+    if let Some(thinking) = app.thinking_line(Instant::now()) {
+        thinking_at = Some(lines.len());
+        lines.push(Line::from(Span::styled(thinking, theme.dim())));
+        if app.thinking_open && !app.reasoning.is_empty() {
+            for row in wrap(&safe::lines(&app.reasoning).join("\n"), text_width) {
+                lines.push(Line::from(Span::styled(row, theme.dim())));
+            }
+        }
+    }
 
     let height = usize::from(area.height);
     let max_back = lines.len().saturating_sub(height);
@@ -358,6 +374,11 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     }
     app.scroll_back = app.scroll_back.min(max_back);
     let top = max_back - app.scroll_back;
+    // Where the thinking line is on screen, for a click on it (D-198).
+    app.thinking_row = thinking_at
+        .filter(|at| *at >= top && *at < top + height)
+        .and_then(|at| u16::try_from(at - top).ok())
+        .map(|row| area.y + row);
     let visible: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(Paragraph::new(visible), area);
 }
@@ -678,6 +699,7 @@ fn diff_lines(diff: &str, theme: Theme) -> Vec<Line<'static>> {
 /// Both are safe to draw.
 pub(crate) fn describe(request: &ActionRequest) -> (String, String) {
     let (kind, target) = match &request.action {
+        Action::Subagent { task } => ("worker".into(), task.clone()),
         Action::Sandbox { action } => match action {
             SandboxAction::Exec { command, .. } => ("exec".into(), command.clone()),
             SandboxAction::ReadFile { path } => ("read".into(), path.clone()),
@@ -950,7 +972,7 @@ fn cell_width(c: char) -> usize {
 fn idle_keys(app: &App) -> String {
     let accounts = if app.setup_available { " · /connect accounts · /model" } else { "" };
     format!(
-        "enter send · tab transcript · ctrl-o output · shift-tab mode · ctrl-t terminal · ctrl-s sessions{accounts} · ctrl-z undo · ctrl-p policy · ctrl-n network · ctrl-k knowledge · ctrl-r worktrees · alt-enter newline · ctrl-c interrupt"
+        "enter send · tab transcript · ctrl-o output · shift-tab mode · ctrl-t terminal · ctrl-s sessions{accounts} · ctrl-z undo · ctrl-p policy · ctrl-n network · ctrl-k knowledge · /mcp MCPs · ctrl-r worktrees · alt-enter newline · ctrl-c interrupt"
     )
 }
 
@@ -2222,6 +2244,23 @@ fn draw_knowledge(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
 }
 
+/// The MCP servers panel (`/mcp`, D-196), over the panes. Every string goes through
+/// `safe::line`.
+fn draw_mcp(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
+    let Some(view) = &app.mcp_view else { return };
+    let width = over.width.min(110);
+    let inner = usize::from(width.saturating_sub(2));
+    let lines: Vec<Line> = view
+        .lines()
+        .into_iter()
+        .map(|(tone, text)| Line::styled(truncate(&safe::line(&text), inner), tone_style(tone, theme)))
+        .collect();
+    let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height: over.height };
+    let block = Block::bordered().title(" MCP servers ").border_style(theme.accent());
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+}
+
 /// The worktree review (`ctrl-r`, D-150), over the panes. Every string goes through
 /// `safe::line`.
 fn draw_worktrees(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
@@ -2431,6 +2470,7 @@ pub(crate) mod tests {
     use crate::app::tests::key;
     use crate::place::Place;
     use crossterm::event::KeyCode;
+    use std::time::{Duration, Instant};
 
     pub(crate) fn screen(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -2598,6 +2638,57 @@ pub(crate) mod tests {
         assert!(screen(&mut app, 100, 20).contains("Message ⠋"), "it wraps around");
         app.busy = false;
         assert!(!screen(&mut app, 100, 20).contains("Message ⠋"), "a finished turn rests");
+    }
+
+    /// While the model reasons, a dimmed thinking line sits under the chat with moving dots and
+    /// the seconds so far; the first text or the turn's end takes it away (D-197).
+    #[test]
+    fn the_thinking_line_shows_while_the_model_reasons() {
+        let mut app = started();
+        app.busy = true;
+        app.turn_started = Some(Instant::now() - Duration::from_secs(12));
+        app.spinner = 2;
+        let shown = screen(&mut app, 100, 20);
+        assert!(shown.contains("+ Thinking... 12s"), "{shown}");
+        // In the transcript's place, above the message box: it never covers the input.
+        let thinking = shown.lines().position(|line| line.contains("Thinking")).expect("the line");
+        let input = shown.lines().position(|line| line.contains("Message")).expect("the input");
+        assert!(thinking < input, "the thinking line stays in the transcript:\n{shown}");
+        // Its dots move with the spinner.
+        app.spinner = 0;
+        assert!(screen(&mut app, 100, 20).contains("+ Thinking. 12s"));
+        // The first answer text takes its place.
+        app.streaming = Some("Here it comes".into());
+        let shown = screen(&mut app, 100, 20);
+        assert!(!shown.contains("Thinking"), "{shown}");
+        assert!(shown.contains("Here it comes"), "{shown}");
+        // And so does the turn's end.
+        app.streaming = None;
+        app.apply(Event::TurnDone { turn: TurnId::new("t") });
+        assert!(!screen(&mut app, 100, 20).contains("Thinking"));
+    }
+
+    /// A click on the thinking line (or `ctrl+x`) expands it, showing the reasoning streamed so
+    /// far; the row is the one it was drawn on (D-198).
+    #[test]
+    fn the_thinking_line_expands_to_show_the_reasoning() {
+        let mut app = started();
+        app.busy = true;
+        app.turn_started = Some(Instant::now() - Duration::from_secs(3));
+        app.spinner = 2;
+        app.reasoning = "weighing the options".into();
+        let shown = screen(&mut app, 100, 20);
+        assert!(shown.contains("+ Thinking... 3s") && !shown.contains("weighing the options"), "{shown}");
+        let row = app.thinking_row.expect("the line was drawn");
+        app.click(row + 1);
+        assert!(!app.thinking_open, "a click off the line does nothing");
+        app.click(row);
+        let shown = screen(&mut app, 100, 20);
+        assert!(shown.contains("- Thinking... 3s"), "{shown}");
+        assert!(shown.contains("weighing the options"), "{shown}");
+        app.handle_key(ctrl('x'));
+        assert!(!app.thinking_open, "the key folds it again");
+        assert!(!screen(&mut app, 100, 20).contains("weighing the options"));
     }
 
     #[test]
@@ -2836,6 +2927,40 @@ pub(crate) mod tests {
         let screen = screen(&mut app, 140, 24);
         for part in ["Knowledge", "notes", "vault", "space turn"] {
             assert!(screen.contains(part), "missing {part:?}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn slash_mcp_opens_the_mcp_panel_with_statuses_or_the_hint() {
+        let mut app = started();
+        app.mcp = vec!["zeta".into(), "github".into()];
+        app.apply(Event::SourceStatus {
+            source: SourceInfo { id: SourceId::new("github"), name: "GitHub".into(), status: SourceStatus::Ready },
+        });
+        app.apply(Event::SourceStatus {
+            source: SourceInfo {
+                id: SourceId::new("zeta"),
+                name: "Zeta".into(),
+                status: SourceStatus::Error("refused".into()),
+            },
+        });
+        for c in "/mcp".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        let shown = screen(&mut app, 140, 24);
+        for part in ["MCP servers", "● github", "✗ zeta", "type to filter", "esc close"] {
+            assert!(shown.contains(part), "missing {part:?}:\n{shown}");
+        }
+        // With no servers configured, the panel says how to add one.
+        let mut empty = started();
+        for c in "/mcp".chars() {
+            empty.handle_key(key(KeyCode::Char(c)));
+        }
+        empty.handle_key(key(KeyCode::Enter));
+        let shown = screen(&mut empty, 140, 24);
+        for part in ["MCP servers", "[mcp.<name>]", "config.toml", "url"] {
+            assert!(shown.contains(part), "missing {part:?}:\n{shown}");
         }
     }
 
@@ -3082,6 +3207,94 @@ pub(crate) mod tests {
         let chosen = screen(&mut app, 120, 20);
         assert!(chosen.contains("why  \"check\"") && chosen.contains("all good"), "{chosen}");
         assert!(chosen.contains("↑/↓ choose an action"), "the transcript's keys:\n{chosen}");
+    }
+
+    #[test]
+    fn a_subagent_is_a_worker_line_in_every_state_with_its_answer_under_ctrl_o() {
+        let mut app = started();
+        let turn = TurnId::new("turn-0");
+        let request = || ActionRequest {
+            id: ActionId::new("w1"),
+            action: Action::Subagent { task: "review the parser".into() },
+            reason: Some("a second pair of eyes".into()),
+        };
+        app.apply(Event::ActionProposed { turn: turn.clone(), request: request() });
+        let proposed = screen(&mut app, 120, 20);
+        assert!(proposed.contains("· worker review the parser  proposed"), "{proposed}");
+
+        app.apply(Event::ApprovalNeeded {
+            turn: turn.clone(),
+            request: request(),
+            reason: "start a worker on `review the parser`".into(),
+        });
+        let asking = screen(&mut app, 120, 20);
+        assert!(asking.contains("? worker review the parser  needs you"), "{asking}");
+
+        app.apply(Event::ActionStarted { turn: turn.clone(), action_id: ActionId::new("w1") });
+        let running = screen(&mut app, 120, 20);
+        assert!(running.contains("● worker review the parser  running…"), "{running}");
+
+        let mut observation =
+            Observation::new(ActionId::new("w1"), Outcome::Text { content: "the parser is fine".into() });
+        observation.duration_ms = 1_200;
+        app.apply(Event::ActionFinished { turn: turn.clone(), observation });
+        let done = screen(&mut app, 120, 20);
+        assert!(done.contains("✓ worker review the parser  1.2 s"), "{done}");
+        assert!(!done.contains("the parser is fine"), "the answer stays folded:\n{done}");
+
+        // ctrl+o shows the worker's answer under its line, as for any other action.
+        app.handle_key(ctrl('o'));
+        let shown = screen(&mut app, 120, 20);
+        let lines: Vec<&str> = shown.lines().collect();
+        let at = |part: &str| {
+            lines.iter().position(|line| line.contains(part)).unwrap_or_else(|| panic!("{part:?} missing:\n{shown}"))
+        };
+        assert!(at("✓ worker review the parser") < at("the parser is fine"), "{shown}");
+        assert!(shown.contains("why  \"a second pair of eyes\""), "{shown}");
+
+        // A worker that couldn't answer reads as failed.
+        app.apply(Event::ActionProposed {
+            turn: turn.clone(),
+            request: ActionRequest {
+                id: ActionId::new("w2"),
+                action: Action::Subagent { task: "write the fix".into() },
+                reason: None,
+            },
+        });
+        app.apply(Event::ActionFinished {
+            turn,
+            observation: Observation::new(
+                ActionId::new("w2"),
+                Outcome::Failed { message: "the worker ran out of budget".into() },
+            ),
+        });
+        let failed = screen(&mut app, 120, 20);
+        assert!(failed.contains("✗ worker write the fix  failed"), "{failed}");
+    }
+
+    #[test]
+    fn a_long_subagent_task_is_cut_to_the_width_safely() {
+        let mut app = started();
+        let task = format!("\u{202E}evil\u{1b}[2J {}", "look at every file ".repeat(40));
+        let request = ActionRequest { id: ActionId::new("w1"), action: Action::Subagent { task }, reason: None };
+        app.apply(Event::ActionProposed { turn: TurnId::new("turn-0"), request });
+        for width in [120u16, 80, 40] {
+            let shown = screen(&mut app, width, 20);
+            let line = shown
+                .lines()
+                .find(|line| line.contains("worker"))
+                .unwrap_or_else(|| panic!("no worker line at {width}:\n{shown}"));
+            assert!(line.contains('…'), "cut at width {width}: {line:?}");
+            assert!(
+                line.contains("<U+202E>") && !line.contains('\u{202E}'),
+                "the bidi override is shown, not obeyed: {line:?}"
+            );
+            assert!(!line.contains('\u{1b}'), "no raw escape at width {width}: {line:?}");
+        }
+        // A terminal too small for the line still draws without panicking.
+        for (width, height) in [(1, 1), (10, 5)] {
+            screen(&mut app, width, height);
+        }
     }
 
     #[test]

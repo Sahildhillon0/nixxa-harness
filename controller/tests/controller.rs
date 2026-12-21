@@ -12,7 +12,8 @@ use nixxa_contracts::{
     KnowledgeAction, KnowledgeEntry, KnowledgeError, Message, NetRequest, NetResult, NetworkAccess, NetworkPolicy,
     NewSession, Observation, Outcome, Primer, PrimerSection, ProviderId, Role, Sandbox, SandboxAction,
     SandboxActionKind, SandboxCapabilities, SandboxError, SearchHit, SessionId, SessionInfo, SessionRecord, SourceId,
-    SourceInfo, SourceStatus, Store, StoreError, Timestamp, ToolSpec, TurnId, Usage, Verdict, WorkspaceInfo,
+    SourceInfo, SourceStatus, Store, StoreError, Timestamp, ToolSpec, TurnId, Usage, Verdict, WorkerError, WorkerPlace,
+    Workers, WorkspaceInfo,
 };
 use nixxa_controller::scrub::Scrubber;
 use nixxa_controller::{Command, Controller, ControllerConfig};
@@ -144,6 +145,48 @@ impl Sandbox for EchoSandbox {
 
     async fn reset(&self) -> Result<(), SandboxError> {
         Ok(())
+    }
+}
+
+/// Hands out one worker place per spawn over `sandbox`, and keeps how many it made; `fail`
+/// stands for a place that can't be made (a full disk, a workspace that isn't a git repository).
+struct WorkerPlaces {
+    sandbox: Arc<dyn Sandbox>,
+    made: Mutex<usize>,
+    fail: bool,
+}
+
+impl WorkerPlaces {
+    fn new(sandbox: Arc<dyn Sandbox>) -> Arc<Self> {
+        Arc::new(Self { sandbox, made: Mutex::default(), fail: false })
+    }
+
+    fn failing() -> Arc<Self> {
+        Arc::new(Self { sandbox: Arc::new(EchoSandbox), made: Mutex::default(), fail: true })
+    }
+
+    fn made(&self) -> usize {
+        *self.made.lock().unwrap()
+    }
+}
+
+impl std::fmt::Debug for WorkerPlaces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerPlaces").field("made", &self.made).field("fail", &self.fail).finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Workers for WorkerPlaces {
+    async fn worker(&self) -> Result<WorkerPlace, WorkerError> {
+        *self.made.lock().unwrap() += 1;
+        if self.fail {
+            return Err(WorkerError("the disk is full".into()));
+        }
+        Ok(WorkerPlace {
+            sandbox: self.sandbox.clone(),
+            workspace: WorkspaceInfo { name: "worker".into(), root: std::env::temp_dir().join("nixxa-worker-test") },
+        })
     }
 }
 
@@ -603,7 +646,7 @@ impl Rig {
         store: Arc<MemoryStore>,
         resume: Option<SessionId>,
     ) -> Self {
-        Self::launch_with(brain, approvals, sandbox, max_steps, store, resume, Arc::new(FakeKnowledge)).await
+        Self::launch_with(brain, approvals, sandbox, max_steps, store, resume, Arc::new(FakeKnowledge), None).await
     }
 
     /// A rig whose knowledge is `knowledge`, not the default fake.
@@ -620,10 +663,32 @@ impl Rig {
             Arc::new(MemoryStore::default()),
             None,
             knowledge,
+            None,
         )
         .await
     }
 
+    /// A rig that can give subagents places.
+    async fn start_with_workers(
+        brain: Arc<ScriptedBrain>,
+        approvals: Arc<ScriptedApprovals>,
+        sandbox: Arc<dyn Sandbox>,
+        workers: Arc<dyn Workers>,
+    ) -> Self {
+        Self::launch_with(
+            brain,
+            approvals,
+            sandbox,
+            MAX_STEPS,
+            Arc::new(MemoryStore::default()),
+            None,
+            Arc::new(FakeKnowledge),
+            Some(workers),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn launch_with(
         brain: Arc<ScriptedBrain>,
         approvals: Arc<ScriptedApprovals>,
@@ -632,6 +697,7 @@ impl Rig {
         store: Arc<MemoryStore>,
         resume: Option<SessionId>,
         knowledge: Arc<dyn Knowledge>,
+        workers: Option<Arc<dyn Workers>>,
     ) -> Self {
         let sink = Arc::new(RecordingSink::default());
         let mut config = ControllerConfig::new(
@@ -641,6 +707,7 @@ impl Rig {
             Arc::new(Scrubber::with_key([7; 32])),
         );
         config.max_steps = Some(max_steps);
+        config.workers = workers;
         config.clock = || Timestamp(0);
         let mut controller =
             Controller::new(brain.clone(), sandbox, store.clone(), knowledge, approvals.clone(), sink.clone(), config);
@@ -710,6 +777,25 @@ fn record_request(id: &str) -> ActionRequest {
     }
 }
 
+fn spawn_request(id: &str, task: &str) -> ActionRequest {
+    ActionRequest {
+        id: ActionId::new(id),
+        action: Action::Subagent { task: task.into() },
+        reason: Some("split the work".into()),
+    }
+}
+
+/// The observations of one turn's `ActionFinished` events, in order.
+fn finished(events: &[Event]) -> Vec<Observation> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ActionFinished { observation, .. } => Some(observation.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn exec_observation(id: &str, stdout: &str) -> Observation {
     Observation::new(
         ActionId::new(id),
@@ -759,6 +845,7 @@ async fn happy_path_asks_runs_and_finishes() {
             Ok(BrainEvent::Usage { usage: Usage::default() }),
         ]),
         step(vec![
+            Ok(BrainEvent::ReasoningDelta { text: "weighing it".into() }),
             Ok(BrainEvent::TextDelta { text: "The command finished.".into() }),
             intent(Intent::Say { text: "The command finished.".into() }),
             intent(Intent::Done { summary: "ran the command".into() }),
@@ -782,6 +869,7 @@ async fn happy_path_asks_runs_and_finishes() {
             },
             Event::ActionStarted { turn: t0(), action_id: ActionId::new("act-1") },
             Event::ActionFinished { turn: t0(), observation: exec_observation("act-1", "echo hi") },
+            Event::ReasoningDelta { turn: t0(), text: "weighing it".into() },
             Event::TextDelta { turn: t0(), text: "The command finished.".into() },
             Event::Message { turn: t0(), message: text(Role::Agent, "The command finished.") },
             Event::Usage { account: AccountRef::new("scripted", "default"), usage: Usage::default() },
@@ -1226,6 +1314,177 @@ async fn parallel_actions_are_recorded_together_before_their_results() {
             observed(exec_observation("a2", "echo two")),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_spawn_without_workers_fails_and_the_turn_goes_on() {
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(Intent::Act { request: spawn_request("a1", "look around") })]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let rig = Rig::start(brain.clone(), ScriptedApprovals::allowing(), Arc::new(EchoSandbox), MAX_STEPS).await;
+    let events = rig.turn("go").await;
+
+    let observations = finished(&events);
+    assert_eq!(observations.len(), 1);
+    match &observations[0].outcome {
+        Outcome::Failed { message } => assert!(message.contains("no subagent runner"), "{message}"),
+        other => panic!("expected a failed observation, got {other:?}"),
+    }
+    // Not an infrastructure error: the turn went on to its next step.
+    assert_eq!(rig.brain.contexts().len(), 2);
+}
+
+#[tokio::test]
+async fn a_spawn_without_a_place_fails_and_the_turn_goes_on() {
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(Intent::Act { request: spawn_request("a1", "look around") })]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let rig = Rig::start_with_workers(
+        brain.clone(),
+        ScriptedApprovals::allowing(),
+        Arc::new(EchoSandbox),
+        WorkerPlaces::failing(),
+    )
+    .await;
+    let events = rig.turn("go").await;
+
+    let observations = finished(&events);
+    assert_eq!(observations.len(), 1);
+    match &observations[0].outcome {
+        Outcome::Failed { message } => assert!(message.contains("no place for the worker"), "{message}"),
+        other => panic!("expected a failed observation, got {other:?}"),
+    }
+    assert_eq!(rig.brain.contexts().len(), 2);
+}
+
+#[tokio::test]
+async fn a_spawn_runs_a_worker_and_its_answer_comes_back_with_its_session() {
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(Intent::Act { request: spawn_request("a1", "count the files") })]),
+        step(vec![
+            intent(Intent::Say { text: "there are three".into() }),
+            intent(Intent::Done { summary: "counted".into() }),
+        ]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let places = WorkerPlaces::new(Arc::new(EchoSandbox));
+    let rig =
+        Rig::start_with_workers(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), places.clone()).await;
+    let events = rig.turn("go").await;
+
+    let observations = finished(&events);
+    assert_eq!(observations.len(), 1);
+    assert_eq!(
+        observations[0].outcome,
+        Outcome::Text { content: "Worker s2: there are three".into() },
+        "the answer, with the session it can be replayed from"
+    );
+    assert_eq!(places.made(), 1);
+    // The worker's own session is in the store, with the task as its first message.
+    let worker = rig.store.record("s2");
+    assert!(worker.messages.iter().any(|m| m.content == Content::Text { text: "count the files".into() }));
+}
+
+#[tokio::test]
+async fn a_workers_usage_reaches_the_leads_sink() {
+    let usage = |tokens| {
+        Ok(BrainEvent::Usage {
+            usage: Usage { input_tokens: tokens, output_tokens: 0, cached_tokens: 0, cost_micro_usd: None },
+        })
+    };
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(Intent::Act { request: spawn_request("a1", "look") }), usage(1)]),
+        step(vec![
+            intent(Intent::Say { text: "seen".into() }),
+            intent(Intent::Done { summary: "done".into() }),
+            usage(7),
+        ]),
+        step(vec![intent(Intent::Done { summary: "done".into() }), usage(2)]),
+    ]);
+    let rig = Rig::start_with_workers(
+        brain,
+        ScriptedApprovals::allowing(),
+        Arc::new(EchoSandbox),
+        WorkerPlaces::new(Arc::new(EchoSandbox)),
+    )
+    .await;
+    rig.turn("go").await;
+
+    let used: Vec<u64> = rig
+        .sink
+        .all()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Usage { usage, .. } => Some(usage.input_tokens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(used, vec![1, 7, 2], "the worker's usage is the lead's too: the cost is real");
+}
+
+#[tokio::test]
+async fn two_spawns_in_one_step_finish_in_order() {
+    let brain = ScriptedBrain::new(vec![
+        step(vec![
+            intent(Intent::Act { request: spawn_request("a1", "first") }),
+            intent(Intent::Act { request: spawn_request("a2", "second") }),
+        ]),
+        step(vec![intent(Intent::Say { text: "one".into() }), intent(Intent::Done { summary: "done".into() })]),
+        step(vec![intent(Intent::Say { text: "two".into() }), intent(Intent::Done { summary: "done".into() })]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let places = WorkerPlaces::new(Arc::new(EchoSandbox));
+    let rig =
+        Rig::start_with_workers(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), places.clone()).await;
+    let events = rig.turn("go").await;
+
+    let observations = finished(&events);
+    assert_eq!(observations.len(), 2);
+    assert_eq!(observations[0].action_id, ActionId::new("a1"));
+    assert_eq!(observations[1].action_id, ActionId::new("a2"));
+    assert!(matches!(observations[0].outcome, Outcome::Text { .. }));
+    assert!(matches!(observations[1].outcome, Outcome::Text { .. }));
+    assert_eq!(places.made(), 2);
+}
+
+#[tokio::test]
+async fn an_interrupt_while_workers_run_closes_every_spawn() {
+    let hanging = || Step { events: Vec::new(), hang: true };
+    let brain = ScriptedBrain::new(vec![
+        step(vec![
+            intent(Intent::Act { request: spawn_request("a1", "first") }),
+            intent(Intent::Act { request: spawn_request("a2", "second") }),
+        ]),
+        hanging(),
+        hanging(),
+    ]);
+    let rig = Rig::start_with_workers(
+        brain.clone(),
+        ScriptedApprovals::allowing(),
+        Arc::new(EchoSandbox),
+        WorkerPlaces::new(Arc::new(EchoSandbox)),
+    )
+    .await;
+    rig.say("go").await;
+    // The lead's step and both workers' own sessions have reached their brain.
+    for _ in 0..600 {
+        if rig.brain.contexts().len() >= 3 {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(rig.brain.contexts().len(), 3, "both workers started");
+    rig.tx.send(Command::Interrupt).await.unwrap();
+    rig.sink.wait(1, turn_done).await;
+
+    let record = rig.store.record("s1");
+    assert_eq!(record.actions.len(), 2);
+    for action in &record.actions {
+        assert_eq!(action.verdict, Verdict::Deny("interrupted by the user".into()));
+        assert!(action.observation.is_some(), "every proposal has a result");
+    }
 }
 
 #[tokio::test]

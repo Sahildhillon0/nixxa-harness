@@ -77,6 +77,12 @@ pub enum BrainEvent {
         /// The provider's own representation.
         data: serde_json::Value,
     },
+    /// Reasoning text as it streams, for the thinking line. Providers send it when they have
+    /// readable reasoning; the provider-owned form above is still what is replayed.
+    ReasoningDelta {
+        /// The piece.
+        text: String,
+    },
     /// Usage for this step, usually last.
     Usage {
         /// The usage.

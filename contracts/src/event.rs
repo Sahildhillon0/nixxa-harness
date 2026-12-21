@@ -57,6 +57,14 @@ pub enum Event {
         /// The piece.
         text: String,
     },
+    /// Streamed reasoning from the brain, to show while the model thinks (its provider-owned
+    /// form is kept separately for replay).
+    ReasoningDelta {
+        /// The turn.
+        turn: TurnId,
+        /// The piece.
+        text: String,
+    },
     /// A complete message was recorded.
     Message {
         /// The turn.

@@ -17,13 +17,14 @@ pub(crate) struct Builtin {
 }
 
 /// The built-in commands, in the order they are suggested. `/agents` comes with its stage.
-pub(crate) const BUILTINS: [Builtin; 13] = [
+pub(crate) const BUILTINS: [Builtin; 14] = [
     Builtin { name: "ask", description: "Ask before every action (the default)." },
     Builtin { name: "plan", description: "Only read, then propose one plan to approve." },
     Builtin { name: "auto", description: "Run actions without asking." },
     Builtin { name: "connect", description: "Accounts: connect a provider, or switch, rename or remove one." },
     Builtin { name: "model", description: "Choose the model this session thinks with." },
     Builtin { name: "net", description: "Network settings: off, allow hosts, or open." },
+    Builtin { name: "mcp", description: "MCP servers: their status, where each runs, and on/off." },
     Builtin { name: "terminal", description: "Open or leave the terminal pane." },
     Builtin { name: "undo", description: "Go back to an earlier checkpoint." },
     Builtin { name: "replay", description: "Replay a stored session, read-only." },

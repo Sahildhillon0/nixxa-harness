@@ -119,6 +119,11 @@ impl Decoder {
             self.text.push_str(piece);
             items.push(Ok(BrainEvent::TextDelta { text: piece.to_string() }));
         }
+        // Reasoning is shown while it streams; the provider's own form isn't kept here.
+        let reasoning = delta["reasoning"].as_str().or_else(|| delta["reasoning_content"].as_str());
+        if let Some(piece) = reasoning.filter(|p| !p.is_empty()) {
+            items.push(Ok(BrainEvent::ReasoningDelta { text: piece.to_string() }));
+        }
         if let Some(pieces) = delta["tool_calls"].as_array() {
             for piece in pieces {
                 let Some(index) = piece["index"].as_u64() else {

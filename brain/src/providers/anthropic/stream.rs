@@ -141,7 +141,11 @@ impl Decoder {
                         }
                     }
                     (Block::Thinking { thinking, .. }, Some("thinking_delta")) => {
-                        thinking.push_str(delta["thinking"].as_str().unwrap_or_default());
+                        let piece = delta["thinking"].as_str().unwrap_or_default();
+                        thinking.push_str(piece);
+                        if !piece.is_empty() {
+                            return Ok(vec![Ok(BrainEvent::ReasoningDelta { text: piece.to_string() })]);
+                        }
                     }
                     (Block::Thinking { signature, .. }, Some("signature_delta")) => {
                         signature.push_str(delta["signature"].as_str().unwrap_or_default());

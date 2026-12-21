@@ -7,7 +7,7 @@
 //! The screen is sent whole (not as diffs): a client that attaches late gets the current screen
 //! in one message, and there is no state to resynchronise.
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
 use serde::{Deserialize, Serialize};
@@ -248,12 +248,24 @@ impl From<WireModifier> for Modifier {
 /// mouse wheel's direction (where the pointer is and the other mouse events are not used).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum WireInput {
-    Key { code: WireKeyCode, modifiers: Vec<WireKeyModifier> },
+    Key {
+        code: WireKeyCode,
+        modifiers: Vec<WireKeyModifier>,
+    },
     Paste(String),
     FocusGained,
     FocusLost,
-    Resize { columns: u16, rows: u16 },
-    Scroll { up: bool },
+    Resize {
+        columns: u16,
+        rows: u16,
+    },
+    Scroll {
+        up: bool,
+    },
+    /// A left click, with the row it landed on: the thinking line expands or folds when clicked.
+    Click {
+        row: u16,
+    },
 }
 
 impl WireInput {
@@ -271,6 +283,7 @@ impl WireInput {
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => Self::Scroll { up: true },
                 MouseEventKind::ScrollDown => Self::Scroll { up: false },
+                MouseEventKind::Down(MouseButton::Left) => Self::Click { row: mouse.row },
                 _ => return None,
             },
         })
@@ -292,6 +305,13 @@ impl WireInput {
                 kind: if *up { MouseEventKind::ScrollUp } else { MouseEventKind::ScrollDown },
                 column: 0,
                 row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            // Only the row matters: the thinking line is what a click acts on.
+            Self::Click { row } => Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 0,
+                row: *row,
                 modifiers: KeyModifiers::NONE,
             }),
         })
@@ -574,12 +594,23 @@ mod tests {
             let wire = WireInput::of(event.clone()).expect("an event");
             assert_eq!(wire.to_event(), Some(event));
         }
-        // The wheel goes over and comes back; a click or a move is not sent.
+        // The wheel goes over and comes back; a left click goes with its row; a move is not sent.
         for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
             let event = Event::Mouse(MouseEvent { kind, column: 0, row: 0, modifiers: KeyModifiers::NONE });
             let wire = WireInput::of(event.clone()).expect("the wheel");
             assert_eq!(wire.to_event(), Some(event));
         }
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        });
+        let wire = WireInput::of(click.clone()).expect("a click");
+        // Only the row matters on the way back: the thinking line is what a click acts on.
+        let back = wire.to_event().expect("a click");
+        let Event::Mouse(back) = back else { panic!("still a mouse event") };
+        assert_eq!((back.kind, back.row), (MouseEventKind::Down(MouseButton::Left), 7));
         assert_eq!(
             WireInput::of(Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Moved,

@@ -23,6 +23,7 @@ use nixxa_contracts::{AccountInfo, AuthMethod, NetworkAccess, NetworkPolicy, San
 
 use crate::accounts_view::{AccountsKey, AccountsView};
 use crate::knowledge_view::{KnowledgeKey, KnowledgeRow, KnowledgeView};
+use crate::mcp_view::{McpKey, McpRow, McpView};
 use crate::network::{self, Mode, NetworkPanel, PanelKey};
 use crate::notify::{Alert, Channels, Finished, Notifications};
 use crate::place::{Place, PlacePicker};
@@ -418,6 +419,14 @@ pub(crate) struct App {
     pub(crate) busy: bool,
     /// The spinner's step while a turn runs; the terminal loop's tick moves it (#4).
     pub(crate) spinner: usize,
+    /// When the running turn started: the thinking line counts its seconds from here (D-197).
+    pub(crate) turn_started: Option<Instant>,
+    /// The reasoning streamed this turn (D-198): the thinking line shows it when expanded.
+    pub(crate) reasoning: String,
+    /// Whether the thinking line is expanded to show the reasoning.
+    pub(crate) thinking_open: bool,
+    /// The row the thinking line was last drawn on: a click there expands or folds it.
+    pub(crate) thinking_row: Option<u16>,
     /// The left pane (`ctrl+l`) is shown: the title, the context, the skills and the MCP servers.
     pub(crate) sidebar: bool,
     /// Tokens this session sent, got back, had served from cache, and the last step's input.
@@ -457,6 +466,8 @@ pub(crate) struct App {
     pub(crate) policy: PolicyView,
     /// The knowledge panel (`ctrl-k`, D-148), when open.
     pub(crate) knowledge: Option<KnowledgeView>,
+    /// The MCP servers panel (`/mcp`, D-196), when open.
+    pub(crate) mcp_view: Option<McpView>,
     /// The worktree review (`ctrl-r`, Stage 13, D-150), when open.
     pub(crate) worktrees: Option<WorktreeView>,
     /// The session's sources as one set: the panel turns sources off here, and the
@@ -537,6 +548,10 @@ impl App {
             update: None,
             busy: false,
             spinner: 0,
+            turn_started: None,
+            reasoning: String::new(),
+            thinking_open: false,
+            thinking_row: None,
             sidebar: false,
             tokens: TokenMeter::default(),
             mcp: Vec::new(),
@@ -557,6 +572,7 @@ impl App {
             network: NetworkPanel::default(),
             policy: PolicyView::default(),
             knowledge: None,
+            mcp_view: None,
             worktrees: None,
             knowledge_sources: None,
             knowledge_details: std::collections::HashMap::new(),
@@ -608,6 +624,55 @@ impl App {
     /// a turn runs, and the draw shows the step (#4).
     pub(crate) fn spin(&mut self) {
         self.spinner = self.spinner.wrapping_add(1);
+    }
+
+    /// The collapsed thinking line under the chat while a turn waits on the model - no answer
+    /// text yet, no approval waiting - as `+ Thinking... 12s` (D-197): the dots move with the
+    /// spinner and the seconds count from the turn's start. None when there is nothing to show.
+    pub(crate) fn thinking_line(&self, now: Instant) -> Option<String> {
+        let waiting = self.approvals.front().is_some_and(|prompt| !prompt.is_abandoned());
+        // A running action isn't the model thinking: the activity line is the sign then.
+        let running = self.activity.iter().any(|activity| activity.state == ActivityState::Running);
+        if !self.busy || waiting || running || self.streaming.as_ref().is_some_and(|text| !text.is_empty()) {
+            return None;
+        }
+        let started = self.turn_started?;
+        let seconds = now.saturating_duration_since(started).as_secs();
+        let sign = if self.thinking_open { "-" } else { "+" };
+        Some(format!("{sign} Thinking{} {seconds}s", thinking_dots(self.spinner)))
+    }
+
+    /// Expands or folds the thinking line, to read the reasoning streamed so far (`ctrl+x`, or
+    /// a click on its row, D-198).
+    pub(crate) fn fold_thinking(&mut self) {
+        self.thinking_open = !self.thinking_open;
+    }
+
+    /// A left click at `row`: on the thinking line it expands or folds it; anywhere else, or
+    /// under a view or the terminal, it is not acted on.
+    pub(crate) fn click(&mut self, row: u16) {
+        if self.covered() || self.thinking_row != Some(row) {
+            return;
+        }
+        self.fold_thinking();
+    }
+
+    /// Whether a view or the terminal covers the transcript.
+    fn covered(&self) -> bool {
+        self.terminal.shown
+            || self.plan.is_some()
+            || self.replay.is_some()
+            || self.sessions.is_some()
+            || self.profile.is_some()
+            || self.accounts.is_some()
+            || self.network.open
+            || self.policy.open
+            || self.knowledge.is_some()
+            || self.mcp_view.is_some()
+            || self.worktrees.is_some()
+            || self.undo.is_some()
+            || self.setup.is_some()
+            || self.place.is_some()
     }
 
     /// Whether `ctrl-w` may close this tab now: a busy tab needs a second press within
@@ -979,11 +1044,16 @@ impl App {
         // reports its own.
         self.sources.clear();
         self.knowledge = None;
+        self.mcp_view = None;
         self.knowledge_sources = None;
         self.knowledge_details.clear();
         self.worktrees = None;
         self.auto_again = false;
         self.busy = false;
+        self.turn_started = None;
+        self.reasoning.clear();
+        self.thinking_open = false;
+        self.thinking_row = None;
         // The tokens and the cost are the session's: a new one counts from zero (the last
         // step's input included), and its MCP servers come with its own sources.
         self.tokens = TokenMeter::default();
@@ -1112,10 +1182,16 @@ impl App {
                 self.close_undo("a turn started while /undo was open: open it again once it is over");
                 self.busy = true;
                 self.spinner = 0;
+                self.turn_started = Some(Instant::now());
+                self.reasoning.clear();
+                self.thinking_open = false;
+                self.thinking_row = None;
                 self.streaming = None;
                 self.scroll_back = 0;
             }
             Event::TextDelta { text, .. } => self.streaming.get_or_insert_with(String::new).push_str(&text),
+            // The model's reasoning, shown on the thinking line while it works (D-198).
+            Event::ReasoningDelta { text, .. } => self.reasoning.push_str(&text),
             // A stored plan, shown when a session is resumed (a live one comes as PlanProposed).
             Event::Message { message: nixxa_contracts::Message { content: Content::Plan { plan }, .. }, .. } => {
                 let steps = plan.steps.len();
@@ -1182,6 +1258,10 @@ impl App {
                 // A turn that failed (or was refused) leaves no half-written answer behind.
                 if turn.is_some() {
                     self.streaming = None;
+                    self.turn_started = None;
+                    self.reasoning.clear();
+                    self.thinking_open = false;
+                    self.thinking_row = None;
                 }
                 self.conversation.push(Entry { speaker: Speaker::Error, text: message });
             }
@@ -1198,6 +1278,10 @@ impl App {
                 let woken = std::mem::take(&mut self.woken);
                 self.finished(Finished::Turn { woken });
                 self.busy = false;
+                self.turn_started = None;
+                self.reasoning.clear();
+                self.thinking_open = false;
+                self.thinking_row = None;
                 // Text streamed by a turn that never finished its message (interrupt, error).
                 if let Some(text) = self.streaming.take().filter(|t| !t.is_empty()) {
                     self.conversation.push(Entry { speaker: Speaker::Agent, text });
@@ -1453,6 +1537,9 @@ impl App {
         if self.knowledge.is_some() {
             return self.knowledge_key(key);
         }
+        if self.mcp_view.is_some() {
+            return self.mcp_key(key);
+        }
         if self.worktrees.is_some() {
             return self.worktrees_key(key);
         }
@@ -1496,6 +1583,11 @@ impl App {
         // Over an approval prompt too: an earlier action's output may be the answer.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
             self.toggle_output();
+            return Vec::new();
+        }
+        // Over an approval prompt too: it only expands or folds the model's reasoning (D-198).
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
+            self.fold_thinking();
             return Vec::new();
         }
         if let Some((_, view)) = self.plan.as_mut() {
@@ -1809,6 +1901,23 @@ impl App {
         self.knowledge = Some(KnowledgeView::new(rows));
     }
 
+    /// Opens the MCP servers panel (`/mcp`, D-196) from the servers this session was configured
+    /// with, their statuses, where each runs, and whether it is on.
+    fn open_mcp(&mut self) {
+        let rows: Vec<McpRow> = self
+            .mcp
+            .iter()
+            .map(|name| {
+                let id = SourceId::new(name);
+                let status = self.sources.iter().find(|info| info.id == id).map(|info| info.status.clone());
+                let enabled = self.knowledge_sources.as_ref().is_none_or(|sources| sources.is_enabled(&id));
+                let detail = self.knowledge_details.get(&id).cloned().unwrap_or_default();
+                McpRow { name: name.clone(), status, detail, enabled }
+            })
+            .collect();
+        self.mcp_view = Some(McpView::new(rows, self.knowledge_sources.is_some()));
+    }
+
     fn worktrees_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let Some(view) = self.worktrees.as_mut() else { return Vec::new() };
         match view.key(key) {
@@ -1866,6 +1975,24 @@ impl App {
                 ));
             }
             KnowledgeKey::Nothing => {}
+        }
+        Vec::new()
+    }
+
+    fn mcp_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(view) = self.mcp_view.as_mut() else { return Vec::new() };
+        match view.key(key) {
+            McpKey::Close => self.mcp_view = None,
+            McpKey::Toggle(id, enabled) => {
+                if let Some(sources) = &self.knowledge_sources {
+                    sources.set_enabled(&id, enabled);
+                    self.note(format!(
+                        "MCP server {id} is {} for this session (its tools leave the agent's next step).",
+                        if enabled { "on" } else { "off" }
+                    ));
+                }
+            }
+            McpKey::Nothing => {}
         }
         Vec::new()
     }
@@ -2110,6 +2237,10 @@ impl App {
             "net" => {
                 self.network.open = true;
                 self.network.error = None;
+                return Some(Vec::new());
+            }
+            "mcp" => {
+                self.open_mcp();
                 return Some(Vec::new());
             }
             "terminal" => return Some(self.toggle_terminal()),
@@ -2524,6 +2655,15 @@ fn files_under(root: &Path) -> Vec<String> {
     files.sort();
     files.truncate(FILES_MAX);
     files
+}
+
+/// The dots of the thinking line, three frames moved by the spinner: `.`, `..`, `...` (D-197).
+fn thinking_dots(spinner: usize) -> &'static str {
+    match spinner % 3 {
+        0 => ".",
+        1 => "..",
+        _ => "...",
+    }
 }
 
 #[cfg(test)]
@@ -3389,6 +3529,48 @@ pub(crate) mod tests {
         assert_eq!(app.conversation, vec![Entry { speaker: Speaker::Agent, text: "Hold on".into() }]);
     }
 
+    /// The thinking line's dots cycle and its seconds count from the turn's start (D-197).
+    #[test]
+    fn the_thinking_line_counts_seconds_and_moves_its_dots() {
+        assert_eq!(thinking_dots(0), ".");
+        assert_eq!(thinking_dots(1), "..");
+        assert_eq!(thinking_dots(2), "...");
+        assert_eq!(thinking_dots(3), ".", "the dots wrap around");
+        let now = Instant::now();
+        let mut app = App::new(false);
+        assert_eq!(app.thinking_line(now), None, "nothing runs yet");
+        app.apply(Event::TurnStarted { turn: turn() });
+        app.turn_started = Some(now - Duration::from_secs(12));
+        assert_eq!(app.thinking_line(now).as_deref(), Some("+ Thinking. 12s"));
+        app.spinner = 2;
+        assert_eq!(app.thinking_line(now).as_deref(), Some("+ Thinking... 12s"));
+        // The reasoning streams into the line, which expands with its key or a click on its row.
+        app.apply(Event::ReasoningDelta { turn: turn(), text: "weighing ".into() });
+        app.apply(Event::ReasoningDelta { turn: turn(), text: "it".into() });
+        assert_eq!(app.reasoning, "weighing it");
+        assert!(app.thinking_line(now).is_some_and(|line| line.starts_with("+ Thinking")));
+        app.fold_thinking();
+        assert!(app.thinking_line(now).is_some_and(|line| line.starts_with("- Thinking")));
+        app.fold_thinking();
+        app.thinking_row = Some(5);
+        app.click(4);
+        assert!(!app.thinking_open, "a click elsewhere does nothing");
+        app.click(5);
+        assert!(app.thinking_open, "a click on the line expands it");
+        // The first answer text ends it.
+        app.apply(Event::TextDelta { turn: turn(), text: "Hi".into() });
+        assert_eq!(app.thinking_line(now), None);
+        // So does the turn's end, and a failed turn, and the reasoning goes with it.
+        app.streaming = None;
+        app.apply(Event::TurnDone { turn: turn() });
+        assert_eq!(app.thinking_line(now), None);
+        assert!(app.reasoning.is_empty() && !app.thinking_open);
+        app.apply(Event::TurnStarted { turn: turn() });
+        app.turn_started = Some(now - Duration::from_secs(3));
+        app.apply(Event::Error { turn: Some(turn()), message: "boom".into() });
+        assert_eq!(app.thinking_line(now), None);
+    }
+
     #[test]
     fn actions_move_through_their_states() {
         let mut app = App::new(true);
@@ -3695,6 +3877,38 @@ pub(crate) mod tests {
         assert!(sources.is_enabled(&SourceId::new("notes")), "and back on");
         app.handle_key(key(KeyCode::Esc));
         assert!(app.knowledge.is_none(), "esc closes the panel");
+    }
+
+    #[test]
+    fn slash_mcp_opens_the_mcp_panel_and_space_turns_a_server_off_for_the_session() {
+        let mut app = App::new(false);
+        app.mcp = vec!["vault-server".into(), "notes-server".into()];
+        for (id, status) in [
+            ("notes-server", nixxa_contracts::SourceStatus::Ready),
+            ("vault-server", nixxa_contracts::SourceStatus::Error("down".into())),
+        ] {
+            app.apply(Event::SourceStatus { source: SourceInfo { id: SourceId::new(id), name: id.into(), status } });
+        }
+        let sources = Arc::new(nixxa_knowledge::Sources::new(vec![
+            Arc::new(nixxa_knowledge::fake::FakeKnowledge) as Arc<dyn nixxa_contracts::Knowledge>
+        ]));
+        app.knowledge_sources = Some(Arc::clone(&sources));
+        type_text(&mut app, "/mcp");
+        assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+        let view = app.mcp_view.as_ref().expect("/mcp opens the panel");
+        assert_eq!(
+            view.rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["notes-server", "vault-server"],
+            "sorted by name"
+        );
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(
+            !sources.is_enabled(&SourceId::new("notes-server")),
+            "space turned the chosen server off in the shared set"
+        );
+        assert!(sources.is_enabled(&SourceId::new("vault-server")), "the other one is untouched");
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.mcp_view.is_none(), "esc closes the panel");
     }
 
     #[test]

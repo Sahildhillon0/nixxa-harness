@@ -304,6 +304,11 @@ pub enum Action {
         /// The action.
         action: KnowledgeAction,
     },
+    /// A subagent: one task run by a worker of its own, in its own place (D-199, D-201).
+    Subagent {
+        /// What the worker is asked to do, and what to answer with.
+        task: String,
+    },
     /// A tool call that can't become an action: a tool that wasn't offered in that request
     /// (e.g. `exec` while planning), or input that doesn't fit the tool. Never routed and never
     /// asked about: the controller refuses it with `why`, so the model gets its error as the

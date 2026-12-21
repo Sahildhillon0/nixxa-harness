@@ -27,12 +27,16 @@ enum Target {
         tool: String,
         schema: Value,
     },
+    /// `spawn_agent`: one task for a worker of its own (D-199).
+    Subagent,
     /// `propose_plan`, offered only while planning (#2).
     Plan,
 }
 
 /// The plan tool's name.
 pub(crate) const PROPOSE_PLAN: &str = "propose_plan";
+/// The subagent tool's name.
+pub(crate) const SPAWN_AGENT: &str = "spawn_agent";
 
 /// The tools offered in one request, by name.
 #[derive(Debug, Default)]
@@ -106,6 +110,10 @@ pub(crate) fn build(context: &Context) -> (Vec<Value>, ToolMap) {
             },
         );
     }
+    // A subagent (D-199): always offered. The controller refuses it when no worker runner is
+    // wired, so the brain needs no context flag for it.
+    definitions.push(spawn_agent_definition());
+    map.by_name.insert(SPAWN_AGENT.to_string(), Target::Subagent);
     // Plan mode (#2): a plan is proposed only while planning, never alongside the tools that
     // change things (the controller offers only read tools then).
     if context.planning {
@@ -287,6 +295,29 @@ fn knowledge_definition(name: &str, spec: &ToolSpec) -> Value {
     })
 }
 
+/// The `spawn_agent` tool (D-199): one self-contained task for a worker agent.
+fn spawn_agent_definition() -> Value {
+    json!({
+        "name": SPAWN_AGENT,
+        "description": "Hand one self-contained task to a worker agent. The worker runs in its own copy of the \
+                        workspace and returns only its final answer. It does not see this conversation, so the \
+                        task must carry every file, path and requirement it needs. Use it to split independent \
+                        work: several calls in one answer run in parallel. Don't use it for a small task you can \
+                        do yourself, and make each task unambiguous: a worker cannot ask questions.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "The whole task, in your own words: what to do, where, and what to answer with."
+                }
+            },
+            "required": ["task"],
+            "additionalProperties": false
+        }
+    })
+}
+
 /// Turns a tool call into an action, validating its input strictly.
 pub(crate) fn to_action(map: &ToolMap, name: &str, input: Value) -> Result<Action, BrainError> {
     let target = map.by_name.get(name).ok_or_else(|| {
@@ -297,6 +328,7 @@ pub(crate) fn to_action(map: &ToolMap, name: &str, input: Value) -> Result<Actio
     };
     match target {
         Target::Sandbox(kind) => sandbox_action(*kind, name, input, map.jobs).map(|action| Action::Sandbox { action }),
+        Target::Subagent => subagent_action(name, &input),
         Target::Plan => Err(invalid(name, "a plan is not an action")),
         Target::Knowledge { source, tool, schema } => {
             check_against_schema(name, &input, schema)?;
@@ -451,6 +483,19 @@ fn sandbox_action(
             SandboxAction::References { path: string("path")?, position: position()?, include_declaration }
         }
     })
+}
+
+/// A `spawn_agent` call's input, checked strictly: one non-empty `task`, and nothing else.
+fn subagent_action(name: &str, input: &Map<String, Value>) -> Result<Action, BrainError> {
+    if let Some(extra) = input.keys().find(|key| key.as_str() != "task") {
+        return Err(invalid(name, &format!("unexpected field `{}`", printable(extra))));
+    }
+    match input.get("task") {
+        Some(Value::String(task)) if !task.trim().is_empty() => Ok(Action::Subagent { task: task.clone() }),
+        Some(Value::String(_)) => Err(invalid(name, "`task` is empty")),
+        Some(_) => Err(invalid(name, "`task` must be a string")),
+        None => Err(invalid(name, "`task` is required")),
+    }
 }
 
 /// The `propose_plan` tool (plan mode, #2).
@@ -742,6 +787,7 @@ fn printable(text: &str) -> String {
 pub(crate) fn tool_use_for(action: &Action) -> (String, Value) {
     match action {
         Action::Unavailable { tool, input, .. } => (tool.clone(), input.clone()),
+        Action::Subagent { task } => (SPAWN_AGENT.to_string(), json!({ "task": task })),
         Action::Sandbox { action } => {
             let input = match action {
                 SandboxAction::Exec { command, cwd, timeout_ms, background } => {
@@ -920,8 +966,10 @@ mod tests {
     fn only_tools_in_the_context_are_offered() {
         let (definitions, _) = build(&context(vec![SandboxActionKind::Exec, SandboxActionKind::ReadFile], vec![]));
         let names: Vec<_> = definitions.iter().map(|d| d["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["exec", "read_file"], "no plan outside plan mode");
-        assert!(build(&context(vec![], vec![])).0.is_empty());
+        assert_eq!(names, vec!["exec", "read_file", SPAWN_AGENT], "no plan outside plan mode");
+        let (definitions, _) = build(&context(vec![], vec![]));
+        let names: Vec<_> = definitions.iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec![SPAWN_AGENT], "the worker tool needs no context flag");
     }
 
     #[test]
@@ -950,6 +998,50 @@ mod tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn spawn_agent_is_offered_with_one_task() {
+        let (definitions, map) = build(&context(vec![], vec![]));
+        let tool = definitions.iter().find(|d| d["name"] == SPAWN_AGENT).expect("offered");
+        let schema = &tool["input_schema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], json!(["task"]));
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 1);
+        assert_eq!(schema["properties"]["task"]["type"], "string");
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("does not see this conversation"), "{description}");
+        assert!(description.contains("cannot ask questions"), "{description}");
+
+        let task = "Read src/a.rs and say what it does.";
+        let Intent::Act { request } = to_intent(&map, SPAWN_AGENT, "w1".into(), json!({ "task": task })).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(request.action, Action::Subagent { task: task.into() });
+        assert_eq!(tool_use_for(&request.action), (SPAWN_AGENT.to_string(), json!({ "task": task })));
+    }
+
+    #[test]
+    fn a_bad_spawn_agent_call_goes_back_to_the_model() {
+        let (_, map) = build(&context(vec![], vec![]));
+        for (bad, why) in [
+            (json!({}), "`task` is required"),
+            (json!({ "task": "" }), "`task` is empty"),
+            (json!({ "task": "  " }), "`task` is empty"),
+            (json!({ "task": 3 }), "`task` must be a string"),
+            (json!({ "task": "do it", "model": "x" }), "unexpected field `model`"),
+        ] {
+            let err = to_action(&map, SPAWN_AGENT, bad.clone()).unwrap_err();
+            assert!(err.to_string().contains(why), "{bad}: {err}");
+            // A call the model can fix comes back as the call's error, and the turn goes on.
+            let Intent::Act { request } = to_intent(&map, SPAWN_AGENT, "w2".into(), bad.clone()).unwrap() else {
+                panic!("{bad}")
+            };
+            let Action::Unavailable { why: shown, .. } = &request.action else { panic!("{bad}: {request:?}") };
+            assert!(shown.contains(why), "{bad}: {shown}");
+        }
     }
 
     #[test]
@@ -1102,6 +1194,7 @@ mod tests {
                     args: json!({ "query": "q" }),
                 },
             },
+            Action::Subagent { task: "summarise the README".into() },
         ] {
             let (name, input) = tool_use_for(&action);
             assert_eq!(to_action(&map, &name, input).unwrap(), action);
@@ -1114,7 +1207,7 @@ mod tests {
         assert!(definitions.iter().all(|d| d["name"] != "diagnostics"), "not offered without the capability");
         let (definitions, map) = build(&context(SandboxActionKind::LSP.to_vec(), vec![]));
         let names: Vec<_> = definitions.iter().map(|d| d["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["diagnostics", "find_definition", "find_references", "hover"]);
+        assert_eq!(names, ["diagnostics", "find_definition", "find_references", "hover", SPAWN_AGENT]);
 
         let references = json!({ "path": "src/a.rs", "line": 3, "column": 9, "include_declaration": true });
         let Action::Sandbox { action } = to_action(&map, "find_references", references.clone()).unwrap() else {
