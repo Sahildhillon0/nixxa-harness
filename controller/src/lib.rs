@@ -45,7 +45,7 @@ use nixxa_contracts::{
     BrainEvent, CheckpointId, ChecksOutcome, Content, Context, Event, EventSink, Intent, JobId, Knowledge,
     KnowledgeAction, Limits, Message, NewSession, Observation, Outcome, Plan, PlanOutcome, PlanVerdict, Primer,
     ProjectPolicy, RedactionSource, Role, Sandbox, SandboxAction, SandboxError, SandboxEvent, SessionId, SessionInfo,
-    SourceId, Store, StoreError, Timestamp, TurnId, Usage, UsageRecord, Verdict, WorkspaceDiff, WorkspaceInfo,
+    SourceId, Store, StoreError, Timestamp, TurnId, Usage, UsageRecord, Verdict, Workers, WorkspaceDiff, WorkspaceInfo,
 };
 
 pub use checks::CheckBudget;
@@ -238,6 +238,9 @@ pub struct ControllerConfig {
     /// call's arguments are scrubbed before the source sees them, so a secret is never written.
     /// LOCKED, Plan mode and the project policy apply to them as to any source.
     pub own_sources: Vec<SourceId>,
+    /// Where subagents work (D-199, D-201), when this embedder has places to give them: the
+    /// harness does. None: the `spawn_agent` tool is not offered, and a call is refused.
+    pub workers: Option<Arc<dyn Workers>>,
 }
 
 impl ControllerConfig {
@@ -264,6 +267,7 @@ impl ControllerConfig {
             checks_still_confirmed: None,
             diagnostics_wait: DEFAULT_DIAGNOSTICS_WAIT,
             own_sources: Vec::new(),
+            workers: None,
         }
     }
 }
