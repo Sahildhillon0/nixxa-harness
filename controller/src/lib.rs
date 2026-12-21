@@ -393,6 +393,9 @@ pub struct Controller {
     map: repomap::Freshness,
     /// What this session has spent, for the budgets (Stage 14).
     spent: budget::Spent,
+    /// The limits of its requests: a worker gets more room for an answer than a provider's
+    /// small default, since it writes its whole report in one turn (D-203).
+    limits: Limits,
 }
 
 impl Controller {
@@ -433,6 +436,7 @@ impl Controller {
             edited: Vec::new(),
             map: repomap::Freshness::default(),
             spent: budget::Spent::default(),
+            limits: Limits::default(),
         }
     }
 
@@ -2232,7 +2236,7 @@ impl Controller {
             sandbox_actions,
             knowledge_tools,
             planning,
-            limits: Limits::default(),
+            limits: self.limits.clone(),
         }
     }
 
@@ -2347,9 +2351,17 @@ impl WorkerTools {
             events,
             config,
         );
-        // The lead's mode: Plan and LOCKED still narrow what it may do. Whatever it asks,
-        // `WorkerApprovals` refuses: the user is never interrupted by a worker.
-        worker.set_mode(self.mode);
+        // A worker never asks, so Ask would leave it unable to do anything (every write and
+        // command refused): inside its own place it works as Auto does. LOCKED and Plan keep it
+        // read-only - Plan's proposed plan would wait for an approval a worker never gets.
+        // Whatever it would ask, `WorkerApprovals` refuses: the user is never interrupted.
+        worker.set_mode(worker_mode(self.mode));
+        // Room for a whole report: half the window (the most the brain leaves for an answer
+        // anyway), up to 64k, instead of a provider's small default. It is only this worker's
+        // request: the lead's stays the provider's.
+        let window = self.brain.describe().context_window;
+        let room = window.map_or(65_536, |window| u32::try_from(window / 2).unwrap_or(u32::MAX).min(65_536));
+        worker.limits = Limits { max_output_tokens: Some(room) };
         let info = match worker.start_session().await {
             Ok(info) => info,
             Err(err) => return Observation::failed(id, format!("the worker's session couldn't start: {err}")),
@@ -2363,14 +2375,36 @@ impl WorkerTools {
         if let Some(answer) = answer.filter(|answer| !answer.trim().is_empty()) {
             return Observation::new(id, Outcome::Text { content: format!("Worker {}: {}", info.id, capped(&answer)) });
         }
+        // Why the turn ended without an answer: the provider's stop (the output limit is the
+        // common one) is a summary in the worker's own conversation.
+        let stopped = worker.session.as_ref().and_then(|session| {
+            session.conversation.iter().rev().find_map(|message| match &message.content {
+                Content::Summary { text } => Some(text.clone()),
+                _ => None,
+            })
+        });
         let error = error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         Observation::failed(
             id,
             error.map_or_else(
-                || "the worker answered nothing".to_string(),
+                || match stopped {
+                    Some(stopped) => format!("the worker stopped before answering: {}", capped(&stopped)),
+                    None => "the worker answered nothing".to_string(),
+                },
                 |error| format!("the worker failed: {}", capped(&error)),
             ),
         )
+    }
+}
+
+/// The mode a worker runs in: Auto, so it can do the work it was given inside its own place -
+/// a worker can't ask, and in Ask or Plan every write and command would otherwise be refused.
+/// A LOCKED lead still gets a locked worker (LOCKED says the agent may only read, whatever it
+/// starts).
+fn worker_mode(lead: ApprovalMode) -> ApprovalMode {
+    match lead {
+        ApprovalMode::Locked => ApprovalMode::Locked,
+        ApprovalMode::Ask | ApprovalMode::Auto | ApprovalMode::Plan => ApprovalMode::Auto,
     }
 }
 
@@ -2621,6 +2655,18 @@ fn undo_note(undone: &WorkspaceDiff, stopped: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_never_runs_in_ask_or_plan() {
+        assert_eq!(
+            worker_mode(ApprovalMode::Ask),
+            ApprovalMode::Auto,
+            "it can't ask, so it works as Auto in its own place"
+        );
+        assert_eq!(worker_mode(ApprovalMode::Auto), ApprovalMode::Auto);
+        assert_eq!(worker_mode(ApprovalMode::Plan), ApprovalMode::Auto, "a plan would wait forever");
+        assert_eq!(worker_mode(ApprovalMode::Locked), ApprovalMode::Locked, "a locked lead stays locked");
+    }
 
     #[test]
     fn a_long_answer_is_capped_at_a_line_break_with_its_fence_closed() {
