@@ -1166,6 +1166,10 @@ async fn a_prompted_answer_with_nothing_in_it_is_said_never_done() {
     let events = collect(&profiled(&fixtures, prompted), hello()).await;
     let Some(Err(BrainError::Provider(why))) = events.last() else { panic!("{events:?}") };
     assert!(why.contains("no JSON tool call") && why.contains("native"), "{why}");
+    assert!(
+        events.contains(&Ok(BrainEvent::ReasoningDelta { text: "Use read_file.".into() })),
+        "the reasoning is shown as it streams: {events:?}"
+    );
     assert!(events.iter().any(|e| matches!(e, Ok(BrainEvent::Usage { .. }))), "its usage is still counted");
     assert!(!events.iter().any(|e| matches!(e, Ok(BrainEvent::Intent { intent: Intent::Done { .. } }))));
 }

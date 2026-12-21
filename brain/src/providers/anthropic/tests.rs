@@ -250,6 +250,21 @@ async fn plain_text_streams_deltas_then_the_final_intents() {
 }
 
 #[tokio::test]
+async fn thinking_streams_as_reasoning_for_the_line_and_is_kept_for_replay() {
+    let fixtures = Fixtures::with(vec![sse("thinking.sse")]);
+    let events = ok(collect(&brain(&fixtures), hello()).await);
+    assert!(
+        events.contains(&BrainEvent::ReasoningDelta { text: "Look first.".into() }),
+        "the thinking text is shown as it streams: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(event, BrainEvent::Reasoning { data, .. }
+            if data["thinking"] == "Look first." && data["signature"] == "EqQBsig-think")),
+        "and the provider's own form is kept for replay: {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_oauth_token_is_a_bearer_with_claude_codes_beta_and_no_api_key() {
     let fixtures = Fixtures::with(vec![sse("text.sse")]);
     let credential = Credential::BearerToken {
