@@ -75,6 +75,7 @@ Tracked in [ISSUES.md](ISSUES.md).
 
 ## Later
 
+- **Select and copy inside Nixxa**: mouse reporting is on (D-195), so the terminal's own selection needs shift held; a drag inside Nixxa should select text itself (highlighted), and on release put it in the user's clipboard (OSC 52 where the terminal takes it, else the platform's clipboard command), with the whole screen selectable from any pane.
 - **Browser use**: a tool that drives a real browser inside the sandbox (Chromium first, over the
   Chrome DevTools Protocol): open a page, read it, click, type, screenshot, so the agent can check a
   site or a web UI instead of only fetching text. The network allowlist still decides which hosts it

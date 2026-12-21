@@ -1360,6 +1360,24 @@ async fn a_spawn_without_a_place_fails_and_the_turn_goes_on() {
 }
 
 #[tokio::test]
+async fn a_workers_long_answer_is_cut_in_the_leads_observation() {
+    let long = "x".repeat(10_000);
+    let brain = ScriptedBrain::new(vec![
+        step(vec![intent(Intent::Act { request: spawn_request("a1", "write it all out") })]),
+        step(vec![intent(Intent::Say { text: long.clone() }), intent(Intent::Done { summary: "written".into() })]),
+        step(vec![intent(Intent::Done { summary: "done".into() })]),
+    ]);
+    let places = WorkerPlaces::new(Arc::new(EchoSandbox));
+    let rig = Rig::start_with_workers(brain, ScriptedApprovals::allowing(), Arc::new(EchoSandbox), places).await;
+    let events = rig.turn("go").await;
+
+    let observations = finished(&events);
+    let Outcome::Text { content } = &observations[0].outcome else { panic!("{:?}", observations[0].outcome) };
+    assert!(content.contains("answer cut"), "the cut is said: {}", &content[content.len() - 80..]);
+    assert!(content.len() < long.len(), "the lead's conversation keeps a capped answer, not all {} bytes", long.len());
+}
+
+#[tokio::test]
 async fn a_spawn_runs_a_worker_and_its_answer_comes_back_with_its_session() {
     let brain = ScriptedBrain::new(vec![
         step(vec![intent(Intent::Act { request: spawn_request("a1", "count the files") })]),

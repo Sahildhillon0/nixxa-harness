@@ -2288,6 +2288,12 @@ impl GatedItem {
     }
 }
 
+/// The most of a worker's answer the lead's conversation keeps, in characters (about two
+/// thousand tokens): a worker can write up to its output limit, and four such answers in one
+/// step would spend the session's budget on one message. The whole answer stays in the
+/// worker's session, whose id the observation carries.
+const WORKER_ANSWER_CAP: usize = 6_000;
+
 /// What one group of workers shares: the lead's modules and config, cloned into each worker.
 #[derive(Clone)]
 struct WorkerTools {
@@ -2323,6 +2329,12 @@ impl WorkerTools {
         // Workers don't spawn workers.
         config.workers = None;
         config.max_steps = Some(self.steps);
+        // A worker's answer is all the lead sees, and the lead's conversation cuts it: it is
+        // told to be brief. Its task message stays exactly what the lead asked.
+        config.instructions.push_str(
+            "\n\nYou are a worker subagent: the lead sees only your final answer, cut at a few thousand \
+             characters. Answer briefly: what you did, what you found, and what is left.",
+        );
         let answer: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
         let error: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
         let events = Arc::new(WorkerEvents { lead: self.events.clone(), answer: answer.clone(), error: error.clone() });
@@ -2349,6 +2361,12 @@ impl WorkerTools {
         worker.run_turn(Opening::User(UserMessage::from(task)), &TurnId::new("turn-0")).await;
         let answer = answer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(answer) = answer {
+            let answer = if answer.chars().count() > WORKER_ANSWER_CAP {
+                let head: String = answer.chars().take(WORKER_ANSWER_CAP).collect();
+                format!("{head}\n…[answer cut: the whole of it is in the worker's session]")
+            } else {
+                answer
+            };
             return Observation::new(id, Outcome::Text { content: format!("Worker {}: {answer}", info.id) });
         }
         let error = error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
