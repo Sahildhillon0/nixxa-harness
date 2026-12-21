@@ -48,12 +48,19 @@ What Nixxa can do, and what is still to come. New features are added here as the
 - **Editor and CI**: an Agent Client Protocol agent (`nixxa acp`) and headless CI mode
   (`nixxa run --ci --task …`) wrapped as a GitHub Action.
 - **Agent memory**: the agent's own notes kept as layered git repositories (user and project).
+- **`/mcp` panel**: lists the session's MCP servers with their status, filters by name, turns one
+  on or off for the session, and shows where each runs; adding one is still `config.toml`. Connect,
+  disconnect, retry and sign-in wait on a lifecycle API in the MCP client.
+- **Thinking line**: while the model reasons, a `+ Thinking… 12s` line with moving dots and the
+  seconds so far, expandable with `ctrl+x` or a click to show the reasoning as it streams (from the
+  providers that send it: Anthropic's thinking, OpenAI-compatible `reasoning` deltas). Gemini's
+  thought summaries stay hidden.
 
 ## In progress
 
 - **Agent swarming**: one task spread across a swarm of subagents that run in parallel - a lead
   agent splits the work, hands out pieces, and workers run in their own sessions (each in its own
-  worktree when it edits files), with results coming back to the lead for review and merge. The
+  worktree), with results coming back to the lead for review and merge. The
   first slice is in: the `spawn_agent` tool, workers in their own sandboxed worktrees, up to four
   at once, their answers as observations. Still to come: workers shown live (a tab or a tree),
   and their cost counted per swarm.
@@ -68,10 +75,6 @@ Tracked in [ISSUES.md](ISSUES.md).
 
 ## Later
 
-- **An `/mcp` command, like opencode's**: a searchable dialog over the session's MCP servers,
-  each with its status - connected, connecting, failed with the reason, needs a sign-in, or
-  disabled - where one connects, disconnects, retries or reads a failure, instead of editing
-  `config.toml` and restarting. The left pane's MCP section and `ctrl+k` show the same states.
 - **Browser use**: a tool that drives a real browser inside the sandbox (Chromium first, over the
   Chrome DevTools Protocol): open a page, read it, click, type, screenshot, so the agent can check a
   site or a web UI instead of only fetching text. The network allowlist still decides which hosts it
@@ -79,8 +82,4 @@ Tracked in [ISSUES.md](ISSUES.md).
 - **Built-in mouse and keyboard MCP**: a prebuilt MCP server shipped with Nixxa that gives the agent
   mouse and keyboard control (move, click, type, hotkeys, screen capture) for desktop apps and
   anything without a CLI. Off unless enabled, and subject to the project policy like any tool.
-- **Thinking display**: while the model reasons, a collapsed line sits under the chat - `+
-  Thinking... 12s` - with the dots animating and the elapsed time counting; expanding the `+` shows
-  the reasoning as it streams. (Reasoning is already kept per provider for replay; today the UI
-  doesn't show it.)
 - **Teams** (Stage 18): shared policy and budgets, org-wide audit logs, session sharing.
