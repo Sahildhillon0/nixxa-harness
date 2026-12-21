@@ -215,7 +215,7 @@ const DIFF_CAP: usize = 200 * 1024;
 
 /// `path` with its existing part resolved through links, so paths git prints later compare
 /// equal (git prints canonical paths).
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
     let mut at = path;
     loop {

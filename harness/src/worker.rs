@@ -174,7 +174,16 @@ mod tests {
         assert_eq!(first.workspace.root, made[0].path);
         assert_eq!(second.workspace.root, made[1].path);
         assert_ne!(first.workspace.root, second.workspace.root);
-        assert!(first.workspace.root.starts_with(repo.worktrees_dir()), "{}", first.workspace.root.display());
+        // The worker's root is the worktree under the worktrees directory, both as git and the
+        // harness print them (canonical: a runner's temp folder is a link on macOS, a short
+        // name on Windows).
+        let under = crate::worktree::real(&repo.worktrees_dir());
+        assert!(
+            first.workspace.root.starts_with(&under),
+            "{} is not under {}",
+            first.workspace.root.display(),
+            under.display()
+        );
         assert_eq!(first.workspace.name, base.name, "the worker keeps the project's name");
         // The place is a sandbox: in this test the harness's in-memory one.
         assert_eq!(first.sandbox.capabilities().backend, "fake");
