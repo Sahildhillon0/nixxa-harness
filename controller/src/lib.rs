@@ -2288,6 +2288,12 @@ impl GatedItem {
     }
 }
 
+/// The most of a worker's answer the lead's conversation keeps, in characters (about two
+/// thousand tokens): a worker can write up to its output limit, and four such answers in one
+/// step would spend the session's budget on one message. The whole answer stays in the
+/// worker's session, whose id the observation carries.
+const WORKER_ANSWER_CAP: usize = 6_000;
+
 /// What one group of workers shares: the lead's modules and config, cloned into each worker.
 #[derive(Clone)]
 struct WorkerTools {
@@ -2323,6 +2329,12 @@ impl WorkerTools {
         // Workers don't spawn workers.
         config.workers = None;
         config.max_steps = Some(self.steps);
+        // A worker's answer is all the lead sees, and the lead's conversation cuts it: it is
+        // told to be brief. Its task message stays exactly what the lead asked.
+        config.instructions.push_str(&format!(
+            "\n\nYou are a worker subagent: the lead sees only your final answer, cut at {WORKER_ANSWER_CAP} \
+             characters. Answer briefly: what you did, what you found, and what is left."
+        ));
         let answer: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
         let error: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
         let events = Arc::new(WorkerEvents { lead: self.events.clone(), answer: answer.clone(), error: error.clone() });
@@ -2348,18 +2360,35 @@ impl WorkerTools {
         worker.cancel = cancel;
         worker.run_turn(Opening::User(UserMessage::from(task)), &TurnId::new("turn-0")).await;
         let answer = answer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        if let Some(answer) = answer {
-            return Observation::new(id, Outcome::Text { content: format!("Worker {}: {answer}", info.id) });
+        if let Some(answer) = answer.filter(|answer| !answer.trim().is_empty()) {
+            return Observation::new(id, Outcome::Text { content: format!("Worker {}: {}", info.id, capped(&answer)) });
         }
         let error = error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         Observation::failed(
             id,
             error.map_or_else(
                 || "the worker answered nothing".to_string(),
-                |error| format!("the worker failed: {error}"),
+                |error| format!("the worker failed: {}", capped(&error)),
             ),
         )
     }
+}
+
+/// `text`, cut to [`WORKER_ANSWER_CAP`] characters when it is longer: at the last line break of
+/// the kept part when there is one, with an open code fence closed, and a note saying where the
+/// rest is. The failure messages are cut too - a provider's error body can be long.
+fn capped(text: &str) -> String {
+    if text.chars().count() <= WORKER_ANSWER_CAP {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(WORKER_ANSWER_CAP).collect();
+    // Half a line reads worse than none: end on a line break when one is not near the start.
+    let head = match head.rfind('\n') {
+        Some(at) if at > WORKER_ANSWER_CAP / 2 => head[..at].to_string(),
+        _ => head,
+    };
+    let fence = if head.matches("```").count() % 2 == 1 { "\n```" } else { "" };
+    format!("{head}{fence}\n…[answer cut: the whole of it is in the worker's session]")
 }
 
 /// A worker's events: only its usage reaches the lead's sink (the cost is real); the rest is
@@ -2587,4 +2616,27 @@ fn undo_note(undone: &WorkspaceDiff, stopped: &[String]) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_answer_is_capped_at_a_line_break_with_its_fence_closed() {
+        assert_eq!(capped("one line"), "one line", "short text is untouched");
+        let exact = "x".repeat(WORKER_ANSWER_CAP);
+        assert_eq!(capped(&exact), exact, "at the cap nothing is cut");
+        let long = "x".repeat(WORKER_ANSWER_CAP + 10);
+        let cut = capped(&long);
+        assert!(cut.starts_with(&"x".repeat(WORKER_ANSWER_CAP)), "the whole cap is kept");
+        assert!(cut.ends_with("…[answer cut: the whole of it is in the worker's session]"), "{cut}");
+        // A line break near the end of the kept part is where the cut lands.
+        let at = format!("{}\n{}", "x".repeat(WORKER_ANSWER_CAP - 10), "the rest ".repeat(10));
+        let cut = capped(&at);
+        assert!(cut.starts_with(&"x".repeat(WORKER_ANSWER_CAP - 10)) && !cut.contains("the rest"), "{cut}");
+        // An open code fence is closed, so what follows doesn't read as code.
+        let fenced = format!("```rust\n{}", "z".repeat(WORKER_ANSWER_CAP));
+        assert!(capped(&fenced).contains("\n```\n…[answer cut"), "{}", capped(&fenced));
+    }
 }

@@ -1,8 +1,9 @@
 //! Worker places (D-201): where a subagent that may edit works. Each worker gets a git
 //! worktree of the lead's repository on its own `nixxa/worker-N` branch, under the data
-//! directory, and a sandboxed place rooted there - the same machinery a worktree tab uses
-//! ([`crate::worktree`], [`crate::workplace`]). The lead reviews and merges the branch like any
-//! worktree (`ctrl-r`, [`crate::worktree_view`]).
+//! directory, and a place rooted there like the lead's - sandboxed when the lead is, on the
+//! host when it isn't - the same machinery a worktree tab uses ([`crate::worktree`],
+//! [`crate::workplace`]). The lead reviews and merges the branch like any worktree (`ctrl-r`,
+//! [`crate::worktree_view`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -28,18 +29,22 @@ pub(crate) struct WorkerPlaces {
     /// Held while a worker picks and takes its branch name, so two workers started together
     /// never race for the same `nixxa/worker-N`.
     making: Arc<Mutex<()>>,
+    /// Whether the lead is isolated: a worker is then sandboxed too, and one working beside the
+    /// user's files without isolation gives its workers no sandbox either.
+    sandboxed: bool,
     /// The in-memory sandbox, for tests that need no real isolation.
     #[cfg(test)]
     fake: bool,
 }
 
 impl WorkerPlaces {
-    /// The workers of a session launched in `base`.
-    pub(crate) fn discover(base: &WorkspaceInfo) -> Self {
+    /// The workers of a session launched in `base`, isolated as the lead is.
+    pub(crate) fn discover(base: &WorkspaceInfo, sandboxed: bool) -> Self {
         Self {
             base: base.clone(),
             trees: Worktrees::discover(&base.root),
             making: Arc::default(),
+            sandboxed,
             #[cfg(test)]
             fake: false,
         }
@@ -48,7 +53,12 @@ impl WorkerPlaces {
     /// The same with chosen worktrees and the in-memory sandbox, for tests.
     #[cfg(test)]
     fn for_tests(base: &WorkspaceInfo, trees: Option<Worktrees>) -> Self {
-        Self { base: base.clone(), trees, making: Arc::default(), fake: true }
+        Self { base: base.clone(), trees, making: Arc::default(), sandboxed: true, fake: true }
+    }
+
+    /// The place one worker works in: the lead's kind of place, rooted at the worker's worktree.
+    fn place(&self) -> Place {
+        if self.sandboxed { Place::SandboxHere } else { Place::Here }
     }
 }
 
@@ -63,6 +73,8 @@ impl Workers for WorkerPlaces {
         };
         let base = self.base.clone();
         let making = Arc::clone(&self.making);
+        // The lead's kind of place: sandboxed when it is, beside the files when it isn't.
+        let self_place = self.place();
         #[cfg(test)]
         let fake = self.fake;
         let (worktree, place) = tokio::task::spawn_blocking(move || {
@@ -77,7 +89,7 @@ impl Workers for WorkerPlaces {
                     WorkerPlace { sandbox: Arc::new(nixxa_sandbox::fake::FakeSandbox::default()), workspace },
                 ));
             }
-            let place = match Workplace::new(Place::SandboxHere, &workspace) {
+            let place = match Workplace::new(self_place, &workspace) {
                 Ok(place) => place,
                 Err(why) => {
                     // A worktree is no use without its sandbox: take it and its branch back.
@@ -205,7 +217,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nixxa-worker-plain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let workers = WorkerPlaces::discover(&crate::wiring::workspace(&dir));
+        let workers = WorkerPlaces::discover(&crate::wiring::workspace(&dir), true);
+        assert_eq!(workers.place(), Place::SandboxHere, "an isolated lead gives isolated workers");
+        assert_eq!(
+            WorkerPlaces::discover(&crate::wiring::workspace(&dir), false).place(),
+            Place::Here,
+            "and a lead beside the files gives workers beside them"
+        );
         let err = workers.worker().await.expect_err("no worktree without a repository");
         assert!(err.to_string().contains("git repository"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
