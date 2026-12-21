@@ -1462,6 +1462,10 @@ impl Controller {
                 }
                 Ok(_) if done => {}
                 Ok(BrainEvent::TextDelta { text }) => self.emit(Event::TextDelta { turn: turn.clone(), text }),
+                // Shown while the model thinks; the provider-owned form is recorded below.
+                Ok(BrainEvent::ReasoningDelta { text }) => {
+                    self.emit(Event::ReasoningDelta { turn: turn.clone(), text })
+                }
                 Ok(BrainEvent::Reasoning { provider, data }) => {
                     // Kept for the brain, in stream order; never shown.
                     let content = Content::Reasoning { provider, data };

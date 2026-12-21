@@ -759,6 +759,7 @@ async fn happy_path_asks_runs_and_finishes() {
             Ok(BrainEvent::Usage { usage: Usage::default() }),
         ]),
         step(vec![
+            Ok(BrainEvent::ReasoningDelta { text: "weighing it".into() }),
             Ok(BrainEvent::TextDelta { text: "The command finished.".into() }),
             intent(Intent::Say { text: "The command finished.".into() }),
             intent(Intent::Done { summary: "ran the command".into() }),
@@ -782,6 +783,7 @@ async fn happy_path_asks_runs_and_finishes() {
             },
             Event::ActionStarted { turn: t0(), action_id: ActionId::new("act-1") },
             Event::ActionFinished { turn: t0(), observation: exec_observation("act-1", "echo hi") },
+            Event::ReasoningDelta { turn: t0(), text: "weighing it".into() },
             Event::TextDelta { turn: t0(), text: "The command finished.".into() },
             Event::Message { turn: t0(), message: text(Role::Agent, "The command finished.") },
             Event::Usage { account: AccountRef::new("scripted", "default"), usage: Usage::default() },
