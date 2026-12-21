@@ -62,4 +62,24 @@ Tracked in [ISSUES.md](ISSUES.md).
 
 ## Later
 
+- **An `/mcp` command, like opencode's**: a searchable dialog over the session's MCP servers,
+  each with its status - connected, connecting, failed with the reason, needs a sign-in, or
+  disabled - where one connects, disconnects, retries or reads a failure, instead of editing
+  `config.toml` and restarting. The left pane's MCP section and `ctrl+k` show the same states.
+- **Browser use**: a tool that drives a real browser inside the sandbox (Chromium first, over the
+  Chrome DevTools Protocol): open a page, read it, click, type, screenshot, so the agent can check a
+  site or a web UI instead of only fetching text. The network allowlist still decides which hosts it
+  can reach.
+- **Built-in mouse and keyboard MCP**: a prebuilt MCP server shipped with Nixxa that gives the agent
+  mouse and keyboard control (move, click, type, hotkeys, screen capture) for desktop apps and
+  anything without a CLI. Off unless enabled, and subject to the project policy like any tool.
+- **Thinking display**: while the model reasons, a collapsed line sits under the chat - `+
+  Thinking... 12s` - with the dots animating and the elapsed time counting; expanding the `+` shows
+  the reasoning as it streams. (Reasoning is already kept per provider for replay; today the UI
+  doesn't show it.)
+- **Agent swarming**: one task spread across a swarm of subagents that run in parallel - a lead
+  agent splits the work, hands out pieces, and workers run in their own sessions (each in its own
+  worktree when it edits files), with results coming back to the lead for review and merge. Today
+  agents run in parallel only as separate tabs, worktrees or background jobs that you start
+  yourself.
 - **Teams** (Stage 18): shared policy and budgets, org-wide audit logs, session sharing.
