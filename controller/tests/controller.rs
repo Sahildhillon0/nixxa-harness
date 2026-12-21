@@ -1406,6 +1406,10 @@ async fn a_spawn_runs_a_worker_and_its_answer_comes_back_with_its_session() {
         "the answer, with the session it can be replayed from"
     );
     assert_eq!(places.made(), 1);
+    // The worker's request has room for a whole report; the lead's keeps the provider default.
+    let limits: Vec<_> = rig.brain.contexts().iter().map(|context| context.limits.max_output_tokens).collect();
+    assert!(limits[1].is_some(), "the worker gets output room: {limits:?}");
+    assert!(limits[0].is_none() && limits[2].is_none(), "the lead's stays the provider's: {limits:?}");
     // The worker's own session is in the store, with the task as its first message.
     let worker = rig.store.record("s2");
     assert!(worker.messages.iter().any(|m| m.content == Content::Text { text: "count the files".into() }));
