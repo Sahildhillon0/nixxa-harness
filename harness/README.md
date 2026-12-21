@@ -285,7 +285,9 @@ fourth choice checks the agent out a fresh git worktree on a `nixxa/work-N` bran
 one directory. `ctrl-r` reviews them: each branch's diffstat since it branched, the checks of
 the tab working there, `d` for the whole diff, `m` to merge (the worktree's changes committed
 there first, then merged into your checked-out branch; a conflict is aborted and reported),
-`x` to remove it and its branch. You are asked before either.
+`x` to remove it and its branch. You are asked before either. A subagent that may edit gets the
+same kind of place: a worktree on a `nixxa/worker-N` branch, sandboxed there, reviewed and merged
+with `ctrl-r` like any other (D-201).
 
 **Background sessions (Stage 13, D-151, `serve.rs`, `wire.rs`):** `nixxa --serve` runs the whole
 engine headless in this terminal (it never takes the terminal), listening on

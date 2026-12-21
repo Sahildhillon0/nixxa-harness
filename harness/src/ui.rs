@@ -699,7 +699,7 @@ fn diff_lines(diff: &str, theme: Theme) -> Vec<Line<'static>> {
 /// Both are safe to draw.
 pub(crate) fn describe(request: &ActionRequest) -> (String, String) {
     let (kind, target) = match &request.action {
-        Action::Subagent { task } => ("spawn".into(), task.clone()),
+        Action::Subagent { task } => ("worker".into(), task.clone()),
         Action::Sandbox { action } => match action {
             SandboxAction::Exec { command, .. } => ("exec".into(), command.clone()),
             SandboxAction::ReadFile { path } => ("read".into(), path.clone()),
@@ -3207,6 +3207,94 @@ pub(crate) mod tests {
         let chosen = screen(&mut app, 120, 20);
         assert!(chosen.contains("why  \"check\"") && chosen.contains("all good"), "{chosen}");
         assert!(chosen.contains("↑/↓ choose an action"), "the transcript's keys:\n{chosen}");
+    }
+
+    #[test]
+    fn a_subagent_is_a_worker_line_in_every_state_with_its_answer_under_ctrl_o() {
+        let mut app = started();
+        let turn = TurnId::new("turn-0");
+        let request = || ActionRequest {
+            id: ActionId::new("w1"),
+            action: Action::Subagent { task: "review the parser".into() },
+            reason: Some("a second pair of eyes".into()),
+        };
+        app.apply(Event::ActionProposed { turn: turn.clone(), request: request() });
+        let proposed = screen(&mut app, 120, 20);
+        assert!(proposed.contains("· worker review the parser  proposed"), "{proposed}");
+
+        app.apply(Event::ApprovalNeeded {
+            turn: turn.clone(),
+            request: request(),
+            reason: "start a worker on `review the parser`".into(),
+        });
+        let asking = screen(&mut app, 120, 20);
+        assert!(asking.contains("? worker review the parser  needs you"), "{asking}");
+
+        app.apply(Event::ActionStarted { turn: turn.clone(), action_id: ActionId::new("w1") });
+        let running = screen(&mut app, 120, 20);
+        assert!(running.contains("● worker review the parser  running…"), "{running}");
+
+        let mut observation =
+            Observation::new(ActionId::new("w1"), Outcome::Text { content: "the parser is fine".into() });
+        observation.duration_ms = 1_200;
+        app.apply(Event::ActionFinished { turn: turn.clone(), observation });
+        let done = screen(&mut app, 120, 20);
+        assert!(done.contains("✓ worker review the parser  1.2 s"), "{done}");
+        assert!(!done.contains("the parser is fine"), "the answer stays folded:\n{done}");
+
+        // ctrl+o shows the worker's answer under its line, as for any other action.
+        app.handle_key(ctrl('o'));
+        let shown = screen(&mut app, 120, 20);
+        let lines: Vec<&str> = shown.lines().collect();
+        let at = |part: &str| {
+            lines.iter().position(|line| line.contains(part)).unwrap_or_else(|| panic!("{part:?} missing:\n{shown}"))
+        };
+        assert!(at("✓ worker review the parser") < at("the parser is fine"), "{shown}");
+        assert!(shown.contains("why  \"a second pair of eyes\""), "{shown}");
+
+        // A worker that couldn't answer reads as failed.
+        app.apply(Event::ActionProposed {
+            turn: turn.clone(),
+            request: ActionRequest {
+                id: ActionId::new("w2"),
+                action: Action::Subagent { task: "write the fix".into() },
+                reason: None,
+            },
+        });
+        app.apply(Event::ActionFinished {
+            turn,
+            observation: Observation::new(
+                ActionId::new("w2"),
+                Outcome::Failed { message: "the worker ran out of budget".into() },
+            ),
+        });
+        let failed = screen(&mut app, 120, 20);
+        assert!(failed.contains("✗ worker write the fix  failed"), "{failed}");
+    }
+
+    #[test]
+    fn a_long_subagent_task_is_cut_to_the_width_safely() {
+        let mut app = started();
+        let task = format!("\u{202E}evil\u{1b}[2J {}", "look at every file ".repeat(40));
+        let request = ActionRequest { id: ActionId::new("w1"), action: Action::Subagent { task }, reason: None };
+        app.apply(Event::ActionProposed { turn: TurnId::new("turn-0"), request });
+        for width in [120u16, 80, 40] {
+            let shown = screen(&mut app, width, 20);
+            let line = shown
+                .lines()
+                .find(|line| line.contains("worker"))
+                .unwrap_or_else(|| panic!("no worker line at {width}:\n{shown}"));
+            assert!(line.contains('…'), "cut at width {width}: {line:?}");
+            assert!(
+                line.contains("<U+202E>") && !line.contains('\u{202E}'),
+                "the bidi override is shown, not obeyed: {line:?}"
+            );
+            assert!(!line.contains('\u{1b}'), "no raw escape at width {width}: {line:?}");
+        }
+        // A terminal too small for the line still draws without panicking.
+        for (width, height) in [(1, 1), (10, 5)] {
+            screen(&mut app, width, height);
+        }
     }
 
     #[test]

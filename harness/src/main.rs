@@ -44,6 +44,7 @@ mod undo;
 mod update;
 mod wire;
 mod wiring;
+mod worker;
 mod workplace;
 mod worktree;
 mod worktree_view;
