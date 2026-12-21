@@ -18,6 +18,7 @@ mod copy;
 mod doctor;
 mod knowledge_view;
 mod logging;
+mod mcp_view;
 mod network;
 mod notify;
 mod paste;

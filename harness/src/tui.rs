@@ -676,6 +676,7 @@ async fn session_services(
     app.knowledge_sources = Some(Arc::clone(&sources));
     app.knowledge_details = details;
     app.knowledge = None;
+    app.mcp_view = None;
     Some(Services { scrubber, sources, personal, instructions, mode: app.mode })
 }
 

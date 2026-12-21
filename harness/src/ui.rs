@@ -1,6 +1,7 @@
 //! Draws [`App`] with ratatui. Layout and visual language follow DESIGN.md §4.
 
 use std::path::{Component, Path};
+use std::time::Instant;
 
 use nixxa_contracts::{
     AccountUsage, Action, ActionRequest, ApprovalMode, AuthMethod, BudgetLeft, KnowledgeAction, NetResult,
@@ -137,6 +138,7 @@ pub(crate) fn draw_with_tabs(frame: &mut Frame, app: &mut App, titles: &[String]
     draw_network(frame, app, theme, body);
     draw_policy(frame, app, theme, body);
     draw_knowledge(frame, app, theme, body);
+    draw_mcp(frame, app, theme, body);
     draw_worktrees(frame, app, theme, body);
     draw_undo(frame, app, theme, body);
     draw_place(frame, app, theme, body);
@@ -338,6 +340,12 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     }
     for text in &app.queued {
         message_lines(&mut lines, Speaker::User, &format!("{text} (queued)"), true, theme, text_width);
+    }
+    // Waiting on the model: a collapsed line under the chat, dimmed, its dots moving with the
+    // spinner and the seconds counting from the turn's start (D-197). The first answer text,
+    // an approval or the turn's end takes it away.
+    if let Some(thinking) = app.thinking_line(Instant::now()) {
+        lines.push(Line::from(Span::styled(thinking, theme.dim())));
     }
 
     let height = usize::from(area.height);
@@ -950,7 +958,7 @@ fn cell_width(c: char) -> usize {
 fn idle_keys(app: &App) -> String {
     let accounts = if app.setup_available { " · /connect accounts · /model" } else { "" };
     format!(
-        "enter send · tab transcript · ctrl-o output · shift-tab mode · ctrl-t terminal · ctrl-s sessions{accounts} · ctrl-z undo · ctrl-p policy · ctrl-n network · ctrl-k knowledge · ctrl-r worktrees · alt-enter newline · ctrl-c interrupt"
+        "enter send · tab transcript · ctrl-o output · shift-tab mode · ctrl-t terminal · ctrl-s sessions{accounts} · ctrl-z undo · ctrl-p policy · ctrl-n network · ctrl-k knowledge · /mcp MCPs · ctrl-r worktrees · alt-enter newline · ctrl-c interrupt"
     )
 }
 
@@ -2222,6 +2230,23 @@ fn draw_knowledge(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
 }
 
+/// The MCP servers panel (`/mcp`, D-196), over the panes. Every string goes through
+/// `safe::line`.
+fn draw_mcp(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
+    let Some(view) = &app.mcp_view else { return };
+    let width = over.width.min(110);
+    let inner = usize::from(width.saturating_sub(2));
+    let lines: Vec<Line> = view
+        .lines()
+        .into_iter()
+        .map(|(tone, text)| Line::styled(truncate(&safe::line(&text), inner), tone_style(tone, theme)))
+        .collect();
+    let area = Rect { x: over.x + (over.width - width) / 2, y: over.y, width, height: over.height };
+    let block = Block::bordered().title(" MCP servers ").border_style(theme.accent());
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+}
+
 /// The worktree review (`ctrl-r`, D-150), over the panes. Every string goes through
 /// `safe::line`.
 fn draw_worktrees(frame: &mut Frame, app: &App, theme: Theme, over: Rect) {
@@ -2431,6 +2456,7 @@ pub(crate) mod tests {
     use crate::app::tests::key;
     use crate::place::Place;
     use crossterm::event::KeyCode;
+    use std::time::{Duration, Instant};
 
     pub(crate) fn screen(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -2598,6 +2624,34 @@ pub(crate) mod tests {
         assert!(screen(&mut app, 100, 20).contains("Message ⠋"), "it wraps around");
         app.busy = false;
         assert!(!screen(&mut app, 100, 20).contains("Message ⠋"), "a finished turn rests");
+    }
+
+    /// While the model reasons, a dimmed thinking line sits under the chat with moving dots and
+    /// the seconds so far; the first text or the turn's end takes it away (D-197).
+    #[test]
+    fn the_thinking_line_shows_while_the_model_reasons() {
+        let mut app = started();
+        app.busy = true;
+        app.turn_started = Some(Instant::now() - Duration::from_secs(12));
+        app.spinner = 2;
+        let shown = screen(&mut app, 100, 20);
+        assert!(shown.contains("+ Thinking... 12s"), "{shown}");
+        // In the transcript's place, above the message box: it never covers the input.
+        let thinking = shown.lines().position(|line| line.contains("Thinking")).expect("the line");
+        let input = shown.lines().position(|line| line.contains("Message")).expect("the input");
+        assert!(thinking < input, "the thinking line stays in the transcript:\n{shown}");
+        // Its dots move with the spinner.
+        app.spinner = 0;
+        assert!(screen(&mut app, 100, 20).contains("+ Thinking. 12s"));
+        // The first answer text takes its place.
+        app.streaming = Some("Here it comes".into());
+        let shown = screen(&mut app, 100, 20);
+        assert!(!shown.contains("Thinking"), "{shown}");
+        assert!(shown.contains("Here it comes"), "{shown}");
+        // And so does the turn's end.
+        app.streaming = None;
+        app.apply(Event::TurnDone { turn: TurnId::new("t") });
+        assert!(!screen(&mut app, 100, 20).contains("Thinking"));
     }
 
     #[test]
@@ -2836,6 +2890,40 @@ pub(crate) mod tests {
         let screen = screen(&mut app, 140, 24);
         for part in ["Knowledge", "notes", "vault", "space turn"] {
             assert!(screen.contains(part), "missing {part:?}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn slash_mcp_opens_the_mcp_panel_with_statuses_or_the_hint() {
+        let mut app = started();
+        app.mcp = vec!["zeta".into(), "github".into()];
+        app.apply(Event::SourceStatus {
+            source: SourceInfo { id: SourceId::new("github"), name: "GitHub".into(), status: SourceStatus::Ready },
+        });
+        app.apply(Event::SourceStatus {
+            source: SourceInfo {
+                id: SourceId::new("zeta"),
+                name: "Zeta".into(),
+                status: SourceStatus::Error("refused".into()),
+            },
+        });
+        for c in "/mcp".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        let shown = screen(&mut app, 140, 24);
+        for part in ["MCP servers", "● github", "✗ zeta", "type to filter", "esc close"] {
+            assert!(shown.contains(part), "missing {part:?}:\n{shown}");
+        }
+        // With no servers configured, the panel says how to add one.
+        let mut empty = started();
+        for c in "/mcp".chars() {
+            empty.handle_key(key(KeyCode::Char(c)));
+        }
+        empty.handle_key(key(KeyCode::Enter));
+        let shown = screen(&mut empty, 140, 24);
+        for part in ["MCP servers", "[mcp.<name>]", "config.toml", "url"] {
+            assert!(shown.contains(part), "missing {part:?}:\n{shown}");
         }
     }
 
