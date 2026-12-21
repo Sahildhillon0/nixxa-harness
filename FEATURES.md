@@ -51,6 +51,12 @@ What Nixxa can do, and what is still to come. New features are added here as the
 
 ## In progress
 
+- **Agent swarming**: one task spread across a swarm of subagents that run in parallel - a lead
+  agent splits the work, hands out pieces, and workers run in their own sessions (each in its own
+  worktree when it edits files), with results coming back to the lead for review and merge. The
+  first slice is in: the `spawn_agent` tool, workers in their own sandboxed worktrees, up to four
+  at once, their answers as observations. Still to come: workers shown live (a tab or a tree),
+  and their cost counted per swarm.
 - **Live provider checks**: the full checklist against the real APIs (Stage 3).
 - **macOS and Windows sandboxes**: the backends exist but are unverified on real machines (Stage 16).
 - **Cloud provider routes**: not yet run against the real clouds (issues #37, #38, #39).
@@ -77,9 +83,4 @@ Tracked in [ISSUES.md](ISSUES.md).
   Thinking... 12s` - with the dots animating and the elapsed time counting; expanding the `+` shows
   the reasoning as it streams. (Reasoning is already kept per provider for replay; today the UI
   doesn't show it.)
-- **Agent swarming**: one task spread across a swarm of subagents that run in parallel - a lead
-  agent splits the work, hands out pieces, and workers run in their own sessions (each in its own
-  worktree when it edits files), with results coming back to the lead for review and merge. Today
-  agents run in parallel only as separate tabs, worktrees or background jobs that you start
-  yourself.
 - **Teams** (Stage 18): shared policy and budgets, org-wide audit logs, session sharing.

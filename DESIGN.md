@@ -93,8 +93,10 @@ nixxa I'll look at the layout first.
   denied or failed), what it did (`Ran`, `Read`, `Edited`, `Wrote`, `Listed`, or the kind:
   `diagnostics`, a knowledge source…), a short target, and how it went (`14 ms`, `1.2 s`,
   `running…`, `+2 -1` for a patch, `auto` when Auto approved it). Knowledge calls are entries like
-  any other action. Job ends, wake-ups, plans, the project's checks and a missing checkpoint are
-  lines of their own; a redacted secret and an undo are notes (`note`).
+  any other action, and a subagent is a `worker` entry: its task on the line, its state (`needs
+  you` while its spawn waits for approval), and its answer under `ctrl+o`. Job ends, wake-ups,
+  plans, the project's checks and a missing checkpoint are lines of their own; a redacted secret
+  and an undo are notes (`note`).
 - **Output inline:** `ctrl+o` shows the full output under the chosen entry's line (why it ran,
   the exit code, stdout and stderr, the diff of a patch…) and folds it again. With nothing chosen
   it takes the latest entry; `tab` moves to the transcript, where `↑`/`↓` choose an entry,
