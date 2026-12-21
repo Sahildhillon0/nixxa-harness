@@ -1375,6 +1375,12 @@ async fn a_workers_long_answer_is_cut_in_the_leads_observation() {
     let Outcome::Text { content } = &observations[0].outcome else { panic!("{:?}", observations[0].outcome) };
     assert!(content.contains("answer cut"), "the cut is said: {}", &content[content.len() - 80..]);
     assert!(content.len() < long.len(), "the lead's conversation keeps a capped answer, not all {} bytes", long.len());
+    // The whole answer is in the worker's session, which the observation names.
+    let worker = rig.store.record("s2");
+    assert!(
+        worker.messages.iter().any(|message| message.content == Content::Text { text: long.clone() }),
+        "the whole answer is kept in the worker's session"
+    );
 }
 
 #[tokio::test]
