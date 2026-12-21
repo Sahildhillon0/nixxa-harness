@@ -112,10 +112,12 @@ pub(crate) fn controller(
             config.policy = workplace.policy();
             config.checks = workplace.checks();
             config.own_sources = nixxa_knowledge::Memory::source_ids();
-            // Subagents that may edit get a worktree of their own, sandboxed there (D-201).
-            // The demo makes nothing on the user's machine, so it gives them none.
+            // Subagents that may edit get a worktree of their own, in a place like the lead's
+            // (sandboxed when it is, D-201). The demo makes nothing on the user's machine, so
+            // it gives them none.
             if !place.is_fake() {
-                config.workers = Some(Arc::new(crate::worker::WorkerPlaces::discover(&launch)));
+                config.workers =
+                    Some(Arc::new(crate::worker::WorkerPlaces::discover(&launch, place.place.sandboxed())));
             }
             // Read again right before they run: an agent that rewrote the script behind
             // `npm test` in this turn must not have it run as confirmed (D-085).
