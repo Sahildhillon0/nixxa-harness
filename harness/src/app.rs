@@ -421,6 +421,12 @@ pub(crate) struct App {
     pub(crate) spinner: usize,
     /// When the running turn started: the thinking line counts its seconds from here (D-197).
     pub(crate) turn_started: Option<Instant>,
+    /// The reasoning streamed this turn (D-198): the thinking line shows it when expanded.
+    pub(crate) reasoning: String,
+    /// Whether the thinking line is expanded to show the reasoning.
+    pub(crate) thinking_open: bool,
+    /// The row the thinking line was last drawn on: a click there expands or folds it.
+    pub(crate) thinking_row: Option<u16>,
     /// The left pane (`ctrl+l`) is shown: the title, the context, the skills and the MCP servers.
     pub(crate) sidebar: bool,
     /// Tokens this session sent, got back, had served from cache, and the last step's input.
@@ -543,6 +549,9 @@ impl App {
             busy: false,
             spinner: 0,
             turn_started: None,
+            reasoning: String::new(),
+            thinking_open: false,
+            thinking_row: None,
             sidebar: false,
             tokens: TokenMeter::default(),
             mcp: Vec::new(),
@@ -627,7 +636,22 @@ impl App {
         }
         let started = self.turn_started?;
         let seconds = now.saturating_duration_since(started).as_secs();
-        Some(format!("+ Thinking{} {seconds}s", thinking_dots(self.spinner)))
+        let sign = if self.thinking_open { "-" } else { "+" };
+        Some(format!("{sign} Thinking{} {seconds}s", thinking_dots(self.spinner)))
+    }
+
+    /// Expands or folds the thinking line, to read the reasoning streamed so far (`ctrl+x`, or
+    /// a click on its row, D-198).
+    pub(crate) fn fold_thinking(&mut self) {
+        self.thinking_open = !self.thinking_open;
+    }
+
+    /// A left click at `row`: on the thinking line it expands or folds it; anywhere else it is
+    /// not acted on.
+    pub(crate) fn click(&mut self, row: u16) {
+        if self.thinking_row == Some(row) {
+            self.fold_thinking();
+        }
     }
 
     /// Whether `ctrl-w` may close this tab now: a busy tab needs a second press within
@@ -1006,6 +1030,9 @@ impl App {
         self.auto_again = false;
         self.busy = false;
         self.turn_started = None;
+        self.reasoning.clear();
+        self.thinking_open = false;
+        self.thinking_row = None;
         // The tokens and the cost are the session's: a new one counts from zero (the last
         // step's input included), and its MCP servers come with its own sources.
         self.tokens = TokenMeter::default();
@@ -1135,10 +1162,15 @@ impl App {
                 self.busy = true;
                 self.spinner = 0;
                 self.turn_started = Some(Instant::now());
+                self.reasoning.clear();
+                self.thinking_open = false;
+                self.thinking_row = None;
                 self.streaming = None;
                 self.scroll_back = 0;
             }
             Event::TextDelta { text, .. } => self.streaming.get_or_insert_with(String::new).push_str(&text),
+            // The model's reasoning, shown on the thinking line while it works (D-198).
+            Event::ReasoningDelta { text, .. } => self.reasoning.push_str(&text),
             // A stored plan, shown when a session is resumed (a live one comes as PlanProposed).
             Event::Message { message: nixxa_contracts::Message { content: Content::Plan { plan }, .. }, .. } => {
                 let steps = plan.steps.len();
@@ -1206,6 +1238,9 @@ impl App {
                 if turn.is_some() {
                     self.streaming = None;
                     self.turn_started = None;
+                    self.reasoning.clear();
+                    self.thinking_open = false;
+                    self.thinking_row = None;
                 }
                 self.conversation.push(Entry { speaker: Speaker::Error, text: message });
             }
@@ -1223,6 +1258,9 @@ impl App {
                 self.finished(Finished::Turn { woken });
                 self.busy = false;
                 self.turn_started = None;
+                self.reasoning.clear();
+                self.thinking_open = false;
+                self.thinking_row = None;
                 // Text streamed by a turn that never finished its message (interrupt, error).
                 if let Some(text) = self.streaming.take().filter(|t| !t.is_empty()) {
                     self.conversation.push(Entry { speaker: Speaker::Agent, text });
@@ -1524,6 +1562,11 @@ impl App {
         // Over an approval prompt too: an earlier action's output may be the answer.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
             self.toggle_output();
+            return Vec::new();
+        }
+        // Over an approval prompt too: it only expands or folds the model's reasoning (D-198).
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
+            self.fold_thinking();
             return Vec::new();
         }
         if let Some((_, view)) = self.plan.as_mut() {
@@ -3480,13 +3523,27 @@ pub(crate) mod tests {
         assert_eq!(app.thinking_line(now).as_deref(), Some("+ Thinking. 12s"));
         app.spinner = 2;
         assert_eq!(app.thinking_line(now).as_deref(), Some("+ Thinking... 12s"));
+        // The reasoning streams into the line, which expands with its key or a click on its row.
+        app.apply(Event::ReasoningDelta { turn: turn(), text: "weighing ".into() });
+        app.apply(Event::ReasoningDelta { turn: turn(), text: "it".into() });
+        assert_eq!(app.reasoning, "weighing it");
+        assert!(app.thinking_line(now).is_some_and(|line| line.starts_with("+ Thinking")));
+        app.fold_thinking();
+        assert!(app.thinking_line(now).is_some_and(|line| line.starts_with("- Thinking")));
+        app.fold_thinking();
+        app.thinking_row = Some(5);
+        app.click(4);
+        assert!(!app.thinking_open, "a click elsewhere does nothing");
+        app.click(5);
+        assert!(app.thinking_open, "a click on the line expands it");
         // The first answer text ends it.
         app.apply(Event::TextDelta { turn: turn(), text: "Hi".into() });
         assert_eq!(app.thinking_line(now), None);
-        // So does the turn's end, and a failed turn.
+        // So does the turn's end, and a failed turn, and the reasoning goes with it.
         app.streaming = None;
         app.apply(Event::TurnDone { turn: turn() });
         assert_eq!(app.thinking_line(now), None);
+        assert!(app.reasoning.is_empty() && !app.thinking_open);
         app.apply(Event::TurnStarted { turn: turn() });
         app.turn_started = Some(now - Duration::from_secs(3));
         app.apply(Event::Error { turn: Some(turn()), message: "boom".into() });

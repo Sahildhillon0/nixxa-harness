@@ -343,9 +343,17 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     }
     // Waiting on the model: a collapsed line under the chat, dimmed, its dots moving with the
     // spinner and the seconds counting from the turn's start (D-197). The first answer text,
-    // an approval or the turn's end takes it away.
+    // an approval or the turn's end takes it away. Expanded (`ctrl+x`, or a click on it,
+    // D-198), the reasoning streamed so far is shown under it.
+    let mut thinking_at = None;
     if let Some(thinking) = app.thinking_line(Instant::now()) {
+        thinking_at = Some(lines.len());
         lines.push(Line::from(Span::styled(thinking, theme.dim())));
+        if app.thinking_open && !app.reasoning.is_empty() {
+            for row in wrap(&safe::lines(&app.reasoning).join("\n"), text_width) {
+                lines.push(Line::from(Span::styled(row, theme.dim())));
+            }
+        }
     }
 
     let height = usize::from(area.height);
@@ -366,6 +374,11 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     }
     app.scroll_back = app.scroll_back.min(max_back);
     let top = max_back - app.scroll_back;
+    // Where the thinking line is on screen, for a click on it (D-198).
+    app.thinking_row = thinking_at
+        .filter(|at| *at >= top && *at < top + height)
+        .and_then(|at| u16::try_from(at - top).ok())
+        .map(|row| area.y + row);
     let visible: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
     frame.render_widget(Paragraph::new(visible), area);
 }
@@ -2652,6 +2665,29 @@ pub(crate) mod tests {
         app.streaming = None;
         app.apply(Event::TurnDone { turn: TurnId::new("t") });
         assert!(!screen(&mut app, 100, 20).contains("Thinking"));
+    }
+
+    /// A click on the thinking line (or `ctrl+x`) expands it, showing the reasoning streamed so
+    /// far; the row is the one it was drawn on (D-198).
+    #[test]
+    fn the_thinking_line_expands_to_show_the_reasoning() {
+        let mut app = started();
+        app.busy = true;
+        app.turn_started = Some(Instant::now() - Duration::from_secs(3));
+        app.spinner = 2;
+        app.reasoning = "weighing the options".into();
+        let shown = screen(&mut app, 100, 20);
+        assert!(shown.contains("+ Thinking... 3s") && !shown.contains("weighing the options"), "{shown}");
+        let row = app.thinking_row.expect("the line was drawn");
+        app.click(row + 1);
+        assert!(!app.thinking_open, "a click off the line does nothing");
+        app.click(row);
+        let shown = screen(&mut app, 100, 20);
+        assert!(shown.contains("- Thinking... 3s"), "{shown}");
+        assert!(shown.contains("weighing the options"), "{shown}");
+        app.handle_key(ctrl('x'));
+        assert!(!app.thinking_open, "the key folds it again");
+        assert!(!screen(&mut app, 100, 20).contains("weighing the options"));
     }
 
     #[test]

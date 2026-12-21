@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crossterm::event::{
     DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
-    EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers, MouseEventKind,
+    EnableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind,
 };
 use futures::StreamExt;
 use nixxa_contracts::Credentials;
@@ -1209,9 +1209,12 @@ pub(crate) async fn run_engine(settings: Settings, mut frontend: Frontend) -> io
                 }
                 Some(Ok(TermEvent::Mouse(mouse))) => {
                     // The wheel scrolls the chat, or the terminal's scrollback over it (D-195);
-                    // clicks and moves have nothing to act on yet.
+                    // a left click expands or folds the thinking line it lands on (D-198).
                     if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
                         tabs.active_mut().app.wheel(mouse.kind == MouseEventKind::ScrollUp);
+                    }
+                    if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                        tabs.active_mut().app.click(mouse.row);
                     }
                     Vec::new()
                 }
