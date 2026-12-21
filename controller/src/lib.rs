@@ -2376,13 +2376,9 @@ impl WorkerTools {
             return Observation::new(id, Outcome::Text { content: format!("Worker {}: {}", info.id, capped(&answer)) });
         }
         // Why the turn ended without an answer: the provider's stop (the output limit is the
-        // common one) is a summary in the worker's own conversation.
-        let stopped = worker.session.as_ref().and_then(|session| {
-            session.conversation.iter().rev().find_map(|message| match &message.content {
-                Content::Summary { text } => Some(text.clone()),
-                _ => None,
-            })
-        });
+        // common one) is a summary in the worker's own conversation, and the controller's own
+        // stops (a budget, the step cap) are system lines there.
+        let stopped = worker.session.as_ref().and_then(|session| stopped_reason(&session.conversation));
         let error = error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         Observation::failed(
             id,
@@ -2406,6 +2402,18 @@ fn worker_mode(lead: ApprovalMode) -> ApprovalMode {
         ApprovalMode::Locked => ApprovalMode::Locked,
         ApprovalMode::Ask | ApprovalMode::Auto | ApprovalMode::Plan => ApprovalMode::Auto,
     }
+}
+
+/// Why a worker's turn ended without an answer, from its own conversation: the provider's stop
+/// summary (`stopped: output limit`, `stopped`) or the controller's own stop line
+/// (`stopped: …`, for a budget or the step cap). A summary that isn't a stop (`done`) says
+/// nothing, so a turn that finished with no text still reads as "answered nothing".
+fn stopped_reason(conversation: &[Message]) -> Option<String> {
+    conversation.iter().rev().find_map(|message| match (&message.content, &message.role) {
+        (Content::Summary { text }, _) if text.starts_with("stopped") => Some(text.clone()),
+        (Content::Text { text }, Role::System) if text.starts_with("stopped: ") => Some(text.clone()),
+        _ => None,
+    })
 }
 
 /// `text`, cut to [`WORKER_ANSWER_CAP`] characters when it is longer: at the last line break of
@@ -2666,6 +2674,26 @@ mod tests {
         assert_eq!(worker_mode(ApprovalMode::Auto), ApprovalMode::Auto);
         assert_eq!(worker_mode(ApprovalMode::Plan), ApprovalMode::Auto, "a plan would wait forever");
         assert_eq!(worker_mode(ApprovalMode::Locked), ApprovalMode::Locked, "a locked lead stays locked");
+    }
+
+    #[test]
+    fn a_worker_stop_reason_is_the_providers_or_the_controllers() {
+        let summary = |text: &str| Message {
+            role: Role::Agent,
+            content: Content::Summary { text: text.into() },
+            at: Timestamp(0),
+        };
+        let system = |text: &str| Message::text(Role::System, text, Timestamp(0));
+        assert_eq!(stopped_reason(&[]), None);
+        assert_eq!(stopped_reason(&[system("a note from the harness")]), None);
+        assert_eq!(stopped_reason(&[summary("done")]), None, "a finished turn is not a stop");
+        assert_eq!(stopped_reason(&[summary("stopped: output limit")]).as_deref(), Some("stopped: output limit"));
+        assert_eq!(stopped_reason(&[summary("stopped")]).as_deref(), Some("stopped"));
+        // The controller's own stop is a system line, after the last summary.
+        assert_eq!(
+            stopped_reason(&[summary("done"), system("stopped: the token budget ran out")]).as_deref(),
+            Some("stopped: the token budget ran out")
+        );
     }
 
     #[test]
