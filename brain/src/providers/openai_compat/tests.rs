@@ -335,7 +335,8 @@ async fn a_local_request_goes_to_the_account_url_without_auth() {
             "find_references",
             "hover",
             "repo_map",
-            "notes__search"
+            "notes__search",
+            "spawn_agent"
         ]
     );
     assert_eq!(body["tools"][0]["type"], "function");

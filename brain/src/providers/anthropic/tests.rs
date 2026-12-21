@@ -444,7 +444,8 @@ async fn the_request_carries_key_version_tools_caching_and_fallback() {
             "find_references",
             "hover",
             "repo_map",
-            "notes__search"
+            "notes__search",
+            "spawn_agent"
         ]
     );
     assert!(body.get("thinking").is_none(), "Sonnet 5.5 thinks adaptively by default");
@@ -464,7 +465,8 @@ async fn the_context_can_change_model_and_output_cap() {
     let body = sent.body.unwrap();
     assert_eq!(body["model"], "claude-haiku-5-5");
     assert_eq!(body["max_tokens"], 64);
-    assert!(body.get("tools").is_none(), "no tools when the context offers none");
+    let tools: Vec<_> = body["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tools, ["spawn_agent"], "only the worker tool when the context offers no sandbox or knowledge tools");
     assert!(body.get("fallbacks").is_none() && sent.beta.is_none(), "Haiku 5.5 has no server-side fallback");
 }
 
