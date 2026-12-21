@@ -699,6 +699,7 @@ fn diff_lines(diff: &str, theme: Theme) -> Vec<Line<'static>> {
 /// Both are safe to draw.
 pub(crate) fn describe(request: &ActionRequest) -> (String, String) {
     let (kind, target) = match &request.action {
+        Action::Subagent { task } => ("spawn".into(), task.clone()),
         Action::Sandbox { action } => match action {
             SandboxAction::Exec { command, .. } => ("exec".into(), command.clone()),
             SandboxAction::ReadFile { path } => ("read".into(), path.clone()),

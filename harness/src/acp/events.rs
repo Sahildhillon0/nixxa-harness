@@ -93,6 +93,7 @@ fn text(s: &str) -> Value {
 
 fn describe(action: &Action) -> (&'static str, String) {
     match action {
+        Action::Subagent { task } => ("other", format!("Worker: {task}")),
         Action::Sandbox { action } => match action {
             SandboxAction::Exec { command, .. } => ("execute", command.clone()),
             SandboxAction::WriteFile { path, .. } => ("edit", format!("Write {path}")),

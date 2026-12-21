@@ -1275,6 +1275,7 @@ pub(crate) mod tests {
 
     fn ui_kind(activity: &crate::app::Activity) -> &'static str {
         match &activity.request.action {
+            nixxa_contracts::Action::Subagent { .. } => "spawn",
             nixxa_contracts::Action::Sandbox { .. } => "exec",
             nixxa_contracts::Action::Knowledge { .. } => "notes",
             nixxa_contracts::Action::Unavailable { .. } => "unavailable",

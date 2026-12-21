@@ -173,6 +173,7 @@ pub(crate) fn approval(action: &nixxa_contracts::ActionId, verdict: &Verdict) {
 
 fn action_kind(action: &Action) -> &'static str {
     match action {
+        Action::Subagent { .. } => "subagent",
         Action::Sandbox { action } => match action.kind() {
             nixxa_contracts::SandboxActionKind::Exec => "exec",
             nixxa_contracts::SandboxActionKind::ReadFile => "read",

@@ -29,6 +29,7 @@ pub mod service;
 pub mod store;
 pub mod terminal;
 pub mod types;
+pub mod worker;
 
 pub use accounts::*;
 pub use action::*;
@@ -53,3 +54,4 @@ pub use service::*;
 pub use store::*;
 pub use terminal::*;
 pub use types::*;
+pub use worker::*;

@@ -32,6 +32,8 @@ pub(crate) fn reads_only(action: &Action, tools: &[ToolSpec]) -> bool {
             tools.iter().any(|spec| &spec.source == source && &spec.name == tool && !spec.mutating)
         }
         Action::Knowledge { action: KnowledgeAction::Record { .. } } | Action::Unavailable { .. } => false,
+        // A worker writes only in its own worktree, never in this workspace.
+        Action::Subagent { .. } => true,
     }
 }
 

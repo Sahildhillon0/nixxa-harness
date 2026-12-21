@@ -742,6 +742,7 @@ fn printable(text: &str) -> String {
 pub(crate) fn tool_use_for(action: &Action) -> (String, Value) {
     match action {
         Action::Unavailable { tool, input, .. } => (tool.clone(), input.clone()),
+        Action::Subagent { task } => ("spawn_agent".to_string(), json!({ "task": task })),
         Action::Sandbox { action } => {
             let input = match action {
                 SandboxAction::Exec { command, cwd, timeout_ms, background } => {

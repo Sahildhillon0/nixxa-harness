@@ -63,6 +63,11 @@ fn decide(request: &ActionRequest, policy: &ProjectPolicy, root: &Path) -> (Verd
             }
             return (Verdict::Allow, Asking::ByMode);
         }
+        // A worker spends tokens and may write in its own place: it asks by mode like a write,
+        // and an Auto session runs it. The worker's own actions go through the gate again.
+        Action::Subagent { .. } => {
+            return (Verdict::Ask(format!("approval needed to {}", describe(&request.action))), Asking::ByMode);
+        }
         Action::Sandbox { action } => action,
     };
     match action {
@@ -149,6 +154,7 @@ fn ask_to_read(path: &str, policy: &ProjectPolicy, root: &Path) -> Option<(Verdi
 /// A short, human-readable description of an action for approval prompts.
 pub(crate) fn describe(action: &Action) -> String {
     match action {
+        Action::Subagent { task } => format!("start a worker on `{task}`"),
         Action::Sandbox { action } => match action {
             SandboxAction::Exec { command, background: false, .. } => format!("run `{command}` in the sandbox"),
             SandboxAction::Exec { command, background: true, .. } => {
