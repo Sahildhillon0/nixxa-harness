@@ -59,14 +59,14 @@ impl McpView {
             .collect()
     }
 
-    /// A key while the panel is open. `esc` closes, arrows and `j`/`k` move, `space` turns the
-    /// chosen server on or off, `enter` shows its details, and anything else typed narrows the
-    /// list (`backspace` widens it).
+    /// A key while the panel is open. `esc` closes, the arrows move, `space` turns the chosen
+    /// server on or off, `enter` shows its details, and anything else typed narrows the list
+    /// (`backspace` widens it). `j`/`k` are letters here, not movement: the filter takes them.
     pub(crate) fn key(&mut self, key: KeyEvent) -> McpKey {
         match key.code {
             KeyCode::Esc => return McpKey::Close,
-            KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
-            KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
+            KeyCode::Down => self.move_by(1),
+            KeyCode::Up => self.move_by(-1),
             KeyCode::Backspace => {
                 self.query.pop();
                 self.changed();
@@ -254,16 +254,29 @@ mod tests {
     }
 
     #[test]
-    fn arrows_and_j_k_move_the_selection_and_space_toggles_it() {
+    fn arrows_move_the_selection_and_space_toggles_it() {
         let mut view =
             McpView::new(vec![row("a", SourceStatus::Ready, true), row("b", SourceStatus::Ready, false)], true);
-        assert_eq!(view.key(key(KeyCode::Char('j'))), McpKey::Nothing);
+        assert_eq!(view.key(key(KeyCode::Down)), McpKey::Nothing);
         assert_eq!(view.key(key(KeyCode::Char(' '))), McpKey::Toggle(SourceId::new("b"), true));
         assert!(view.rows[1].enabled);
         assert_eq!(view.key(key(KeyCode::Down)), McpKey::Nothing, "wraps to the top");
         assert_eq!(view.key(key(KeyCode::Char(' '))), McpKey::Toggle(SourceId::new("a"), false));
         assert_eq!(view.key(key(KeyCode::Up)), McpKey::Nothing, "wraps to the bottom");
         assert_eq!(view.key(key(KeyCode::Esc)), McpKey::Close);
+    }
+
+    #[test]
+    fn j_and_k_are_letters_once_a_filter_is_typed() {
+        let mut view =
+            McpView::new(vec![row("jira", SourceStatus::Ready, true), row("kafka", SourceStatus::Ready, true)], true);
+        for c in "jira".chars() {
+            view.key(key(KeyCode::Char(c)));
+        }
+        let shown = lines(&view);
+        assert!(shown.iter().any(|line| line.contains("filter: jira")), "{shown:#?}");
+        assert!(shown.iter().any(|line| line.contains("jira")), "{shown:#?}");
+        assert!(!shown.iter().any(|line| line.contains("kafka")), "{shown:#?}");
     }
 
     #[test]

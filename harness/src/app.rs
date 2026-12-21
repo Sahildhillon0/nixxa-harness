@@ -631,7 +631,9 @@ impl App {
     /// spinner and the seconds count from the turn's start. None when there is nothing to show.
     pub(crate) fn thinking_line(&self, now: Instant) -> Option<String> {
         let waiting = self.approvals.front().is_some_and(|prompt| !prompt.is_abandoned());
-        if !self.busy || waiting || self.streaming.as_ref().is_some_and(|text| !text.is_empty()) {
+        // A running action isn't the model thinking: the activity line is the sign then.
+        let running = self.activity.iter().any(|activity| activity.state == ActivityState::Running);
+        if !self.busy || waiting || running || self.streaming.as_ref().is_some_and(|text| !text.is_empty()) {
             return None;
         }
         let started = self.turn_started?;
@@ -646,12 +648,31 @@ impl App {
         self.thinking_open = !self.thinking_open;
     }
 
-    /// A left click at `row`: on the thinking line it expands or folds it; anywhere else it is
-    /// not acted on.
+    /// A left click at `row`: on the thinking line it expands or folds it; anywhere else, or
+    /// under a view or the terminal, it is not acted on.
     pub(crate) fn click(&mut self, row: u16) {
-        if self.thinking_row == Some(row) {
-            self.fold_thinking();
+        if self.covered() || self.thinking_row != Some(row) {
+            return;
         }
+        self.fold_thinking();
+    }
+
+    /// Whether a view or the terminal covers the transcript.
+    fn covered(&self) -> bool {
+        self.terminal.shown
+            || self.plan.is_some()
+            || self.replay.is_some()
+            || self.sessions.is_some()
+            || self.profile.is_some()
+            || self.accounts.is_some()
+            || self.network.open
+            || self.policy.open
+            || self.knowledge.is_some()
+            || self.mcp_view.is_some()
+            || self.worktrees.is_some()
+            || self.undo.is_some()
+            || self.setup.is_some()
+            || self.place.is_some()
     }
 
     /// Whether `ctrl-w` may close this tab now: a busy tab needs a second press within

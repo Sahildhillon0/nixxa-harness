@@ -65,17 +65,17 @@ impl Workers for WorkerPlaces {
         let making = Arc::clone(&self.making);
         #[cfg(test)]
         let fake = self.fake;
-        let place = tokio::task::spawn_blocking(move || {
+        let (worktree, place) = tokio::task::spawn_blocking(move || {
             // The branch name is picked by looking, then taken: one worker at a time.
             let _one = making.lock().unwrap_or_else(PoisonError::into_inner);
             let worktree = trees.create_named("worker").map_err(WorkerError)?;
             let workspace = WorkspaceInfo { name: base.name, root: worktree.path.clone() };
             #[cfg(test)]
             if fake {
-                return Ok::<WorkerPlace, WorkerError>(WorkerPlace {
-                    sandbox: Arc::new(nixxa_sandbox::fake::FakeSandbox::default()),
-                    workspace,
-                });
+                return Ok::<_, WorkerError>((
+                    worktree,
+                    WorkerPlace { sandbox: Arc::new(nixxa_sandbox::fake::FakeSandbox::default()), workspace },
+                ));
             }
             let place = match Workplace::new(Place::SandboxHere, &workspace) {
                 Ok(place) => place,
@@ -85,14 +85,24 @@ impl Workers for WorkerPlaces {
                     return Err(WorkerError(why));
                 }
             };
-            Ok(WorkerPlace { sandbox: place.sandbox, workspace })
+            Ok((worktree, WorkerPlace { sandbox: place.sandbox, workspace }))
         })
         .await
         .map_err(|err| WorkerError(format!("making a worker place failed: {err}")))??;
-        match tokio::time::timeout(SANDBOX_START, place.sandbox.health()).await {
-            Ok(Ok(())) => Ok(place),
+        let healthy = match tokio::time::timeout(SANDBOX_START, place.sandbox.health()).await {
+            Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => Err(WorkerError(format!("the worker's sandbox did not start: {err}"))),
             Err(_) => Err(WorkerError("the worker's sandbox did not answer in time".into())),
+        };
+        match healthy {
+            Ok(()) => Ok(place),
+            Err(err) => {
+                // No sandbox, no worker: the worktree and its branch go too, never left behind.
+                if let Some(trees) = self.trees.clone() {
+                    let _ = tokio::task::spawn_blocking(move || trees.remove(&worktree)).await;
+                }
+                Err(err)
+            }
         }
     }
 }
