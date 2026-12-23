@@ -37,6 +37,8 @@ mod serve;
 mod sessions;
 mod settings;
 mod setup;
+#[cfg(test)]
+mod stress;
 mod terminal;
 mod tui;
 mod ui;
