@@ -59,13 +59,13 @@ pub(crate) async fn run(args: &Run, settings: &Settings) -> ExitCode {
     }
 }
 
-/// The channel keeps filesystem I/O out of EventSink. Text deltas aren't complete
+/// The channel keeps filesystem I/O out of EventSink. Text and reasoning deltas aren't complete
 /// enough to scrub; the controller sends the complete, stored message too.
 struct Events(mpsc::UnboundedSender<Event>);
 
 impl EventSink for Events {
     fn emit(&self, event: Event) {
-        if !matches!(event, Event::TextDelta { .. }) && self.0.send(event).is_err() {
+        if !matches!(event, Event::TextDelta { .. } | Event::ReasoningDelta { .. }) && self.0.send(event).is_err() {
             tracing::error!("CI event receiver closed");
         }
     }
