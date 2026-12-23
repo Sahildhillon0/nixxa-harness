@@ -335,7 +335,7 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
             message_lines(&mut lines, entry.speaker, &entry.text, false, theme, text_width);
         }
     }
-    if let Some(text) = &app.streaming {
+    if let Some(text) = app.streaming.as_ref().filter(|text| !text.trim().is_empty()) {
         message_lines(&mut lines, Speaker::Agent, &format!("{text}▌"), false, theme, text_width);
     }
     for text in &app.queued {
@@ -349,7 +349,10 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     if let Some(thinking) = app.thinking_line(Instant::now()) {
         thinking_at = Some(lines.len());
         lines.push(Line::from(Span::styled(thinking, theme.dim())));
-        if app.thinking_open && !app.reasoning.is_empty() {
+        if app.thinking_open && app.reasoning.trim().is_empty() {
+            // Some models never send it, or send it encrypted: say so, not an empty fold (D-204).
+            lines.push(Line::from(Span::styled("  no readable reasoning from this model so far", theme.dim())));
+        } else if app.thinking_open {
             for row in wrap(&safe::lines(&app.reasoning).join("\n"), text_width) {
                 lines.push(Line::from(Span::styled(row, theme.dim())));
             }
@@ -374,12 +377,18 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, theme: Theme, area: Rect) {
     }
     app.scroll_back = app.scroll_back.min(max_back);
     let top = max_back - app.scroll_back;
-    // Where the thinking line is on screen, for a click on it (D-198).
+    // Where the thinking line is on screen, for a click on it (D-198). Reasoning longer than the
+    // screen would push it off the top: it stays on the first row instead (D-204).
+    let pinned = thinking_at.filter(|at| *at < top).map(|at| lines[at].clone());
     app.thinking_row = thinking_at
-        .filter(|at| *at >= top && *at < top + height)
-        .and_then(|at| u16::try_from(at - top).ok())
+        .map(|at| at.saturating_sub(top))
+        .filter(|row| *row < height)
+        .and_then(|row| u16::try_from(row).ok())
         .map(|row| area.y + row);
-    let visible: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
+    let mut visible: Vec<Line> = lines.into_iter().skip(top).take(height).collect();
+    if let (Some(line), Some(first)) = (pinned, visible.first_mut()) {
+        *first = line;
+    }
     frame.render_widget(Paragraph::new(visible), area);
 }
 
@@ -2689,6 +2698,25 @@ pub(crate) mod tests {
         app.handle_key(ctrl('x'));
         assert!(!app.thinking_open, "the key folds it again");
         assert!(!screen(&mut app, 100, 20).contains("weighing the options"));
+    }
+
+    /// Expanded, reasoning longer than the screen follows its end with the line kept on top, where
+    /// a click still folds it; with none to show, it says so (D-204).
+    #[test]
+    fn the_expanded_thinking_line_stays_on_screen_and_says_when_there_is_nothing_to_show() {
+        let mut app = started();
+        app.apply(Event::TurnStarted { turn: TurnId::new("t") });
+        app.handle_key(ctrl('x'));
+        assert!(screen(&mut app, 100, 20).contains("no readable reasoning"));
+        let text: String = (0..60).map(|n| format!("thought {n}\n")).collect();
+        app.apply(Event::ReasoningDelta { turn: TurnId::new("t"), text });
+        let shown = screen(&mut app, 100, 20);
+        assert!(!shown.contains("no readable reasoning"), "{shown}");
+        assert!(shown.contains("- Thinking") && shown.contains("thought 59"), "{shown}");
+        let row = app.thinking_row.expect("the line is on screen");
+        assert!(shown.lines().nth(usize::from(row)).is_some_and(|line| line.contains("- Thinking")), "{shown}");
+        app.click(row);
+        assert!(!app.thinking_open, "a click there folds it");
     }
 
     #[test]

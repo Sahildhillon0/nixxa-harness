@@ -423,6 +423,8 @@ pub(crate) struct App {
     pub(crate) turn_started: Option<Instant>,
     /// The reasoning streamed this turn (D-198): the thinking line shows it when expanded.
     pub(crate) reasoning: String,
+    /// The last thing the model streamed was reasoning, not its answer or an action.
+    pub(crate) reasoning_now: bool,
     /// Whether the thinking line is expanded to show the reasoning.
     pub(crate) thinking_open: bool,
     /// The row the thinking line was last drawn on: a click there expands or folds it.
@@ -550,6 +552,7 @@ impl App {
             spinner: 0,
             turn_started: None,
             reasoning: String::new(),
+            reasoning_now: false,
             thinking_open: false,
             thinking_row: None,
             sidebar: false,
@@ -633,7 +636,9 @@ impl App {
         let waiting = self.approvals.front().is_some_and(|prompt| !prompt.is_abandoned());
         // A running action isn't the model thinking: the activity line is the sign then.
         let running = self.activity.iter().any(|activity| activity.state == ActivityState::Running);
-        if !self.busy || waiting || running || self.streaming.as_ref().is_some_and(|text| !text.is_empty()) {
+        // Blank text isn't an answer yet, and a model may reason again after some of it (D-204).
+        let answering = !self.reasoning_now && self.streaming.as_ref().is_some_and(|text| !text.trim().is_empty());
+        if !self.busy || waiting || running || answering {
             return None;
         }
         let started = self.turn_started?;
@@ -1052,6 +1057,7 @@ impl App {
         self.busy = false;
         self.turn_started = None;
         self.reasoning.clear();
+        self.reasoning_now = false;
         self.thinking_open = false;
         self.thinking_row = None;
         // The tokens and the cost are the session's: a new one counts from zero (the last
@@ -1184,14 +1190,25 @@ impl App {
                 self.spinner = 0;
                 self.turn_started = Some(Instant::now());
                 self.reasoning.clear();
+                self.reasoning_now = false;
                 self.thinking_open = false;
                 self.thinking_row = None;
                 self.streaming = None;
                 self.scroll_back = 0;
             }
-            Event::TextDelta { text, .. } => self.streaming.get_or_insert_with(String::new).push_str(&text),
+            Event::TextDelta { text, .. } => {
+                self.reasoning_now &= text.trim().is_empty();
+                self.streaming.get_or_insert_with(String::new).push_str(&text);
+            }
             // The model's reasoning, shown on the thinking line while it works (D-198).
-            Event::ReasoningDelta { text, .. } => self.reasoning.push_str(&text),
+            Event::ReasoningDelta { text, .. } => {
+                // Reasoning after an answer or an action is a new thought: a paragraph of its own.
+                if !self.reasoning_now && !self.reasoning.is_empty() {
+                    self.reasoning.push_str("\n\n");
+                }
+                self.reasoning_now = true;
+                self.reasoning.push_str(&text);
+            }
             // A stored plan, shown when a session is resumed (a live one comes as PlanProposed).
             Event::Message { message: nixxa_contracts::Message { content: Content::Plan { plan }, .. }, .. } => {
                 let steps = plan.steps.len();
@@ -1218,6 +1235,7 @@ impl App {
                 self.conversation.push(Entry { speaker, text });
             }
             Event::ActionProposed { request, .. } => {
+                self.reasoning_now = false;
                 self.activity.push(Activity {
                     at: self.conversation.len(),
                     request,
@@ -1260,6 +1278,7 @@ impl App {
                     self.streaming = None;
                     self.turn_started = None;
                     self.reasoning.clear();
+                    self.reasoning_now = false;
                     self.thinking_open = false;
                     self.thinking_row = None;
                 }
@@ -1280,6 +1299,7 @@ impl App {
                 self.busy = false;
                 self.turn_started = None;
                 self.reasoning.clear();
+                self.reasoning_now = false;
                 self.thinking_open = false;
                 self.thinking_row = None;
                 // Text streamed by a turn that never finished its message (interrupt, error).
@@ -3560,6 +3580,16 @@ pub(crate) mod tests {
         // The first answer text ends it.
         app.apply(Event::TextDelta { turn: turn(), text: "Hi".into() });
         assert_eq!(app.thinking_line(now), None);
+        // Reasoning again after some answer brings it back, as a paragraph of its own (D-204).
+        app.apply(Event::ReasoningDelta { turn: turn(), text: "again".into() });
+        assert!(app.thinking_line(now).is_some());
+        assert_eq!(app.reasoning, "weighing it\n\nagain");
+        app.apply(Event::TextDelta { turn: turn(), text: " there".into() });
+        assert_eq!(app.thinking_line(now), None);
+        // Blank text is no answer yet.
+        app.streaming = None;
+        app.apply(Event::TextDelta { turn: turn(), text: "\n\n".into() });
+        assert!(app.thinking_line(now).is_some());
         // So does the turn's end, and a failed turn, and the reasoning goes with it.
         app.streaming = None;
         app.apply(Event::TurnDone { turn: turn() });
