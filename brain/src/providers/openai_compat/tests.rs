@@ -1154,6 +1154,37 @@ async fn a_prompted_call_written_wrong_goes_back_to_the_model() {
     assert_eq!(said.len(), 2, "not done: the model gets it back");
 }
 
+/// Servers name their readable reasoning differently, and some send it only encrypted (D-204;
+/// OpenCode Go, seen live 2026-12-23).
+#[tokio::test]
+async fn readable_reasoning_is_found_wherever_the_server_puts_it() {
+    let deltas = [
+        json!({ "reasoning": "a" }),
+        json!({ "reasoning": "", "reasoning_content": "b" }),
+        json!({ "reasoning_details": [{ "type": "reasoning.summary", "summary": "c" }] }),
+        json!({ "reasoning": "d", "reasoning_details": [{ "type": "reasoning.text", "text": "d" }] }),
+        json!({ "reasoning_details": [{ "type": "reasoning.encrypted", "data": "SECRET" }] }),
+        json!({ "content": "hi" }),
+    ];
+    let mut body: String =
+        deltas.iter().map(|d| format!("data: {}\n\n", json!({ "choices": [{ "index": 0, "delta": d }] }))).collect();
+    let end = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
+    body.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+    let fixtures = Fixtures::with(vec![Ok(Canned { retry_after: None, status: 200, body: body.into_bytes() })]);
+    let (brain, account) = keyed("opencode-go", OpenAiCompatConfig::opencode_go("kimi-k3"), &fixtures);
+    let mut context = hello();
+    context.account = account;
+    let shown: Vec<String> = collect(&brain, context)
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            Ok(BrainEvent::ReasoningDelta { text }) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, ["a", "b", "c", "d"]);
+}
+
 /// gpt-oss writes its calls in a format of its own; with no tools declared, LM Studio drops them
 /// and streams only the reasoning (seen live, 2026-12-04). That is said, never "done".
 #[tokio::test]

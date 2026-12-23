@@ -448,7 +448,7 @@ async fn the_request_carries_key_version_tools_caching_and_fallback() {
             "spawn_agent"
         ]
     );
-    assert!(body.get("thinking").is_none(), "Sonnet 5.5 thinks adaptively by default");
+    assert_eq!(body["thinking"], json!({ "type": "adaptive", "display": "summarized" }), "its text is asked for");
     assert!(body.get("temperature").is_none());
 }
 
@@ -478,6 +478,20 @@ async fn fallback_and_caching_can_be_turned_off() {
     let sent = fixtures.sent().remove(0);
     let body = sent.body.unwrap();
     assert!(sent.beta.is_none() && body.get("fallbacks").is_none() && body.get("cache_control").is_none());
+}
+
+/// Only models that think anyway are asked for the text: the rest would start thinking, or refuse
+/// (D-204).
+#[test]
+fn a_summary_is_asked_only_of_models_that_think_unasked() {
+    for model in ["claude-sonnet-5-5", "claude-opus-5", "claude-haiku-5-5", "global.anthropic.claude-opus-5-6"] {
+        assert!(super::thinks_unasked(model), "{model}");
+    }
+    for model in
+        ["claude-haiku-4-5@20251001", "claude-opus-4-5", "claude-opus-4-8", "claude-sonnet-4-6", "my-deployment"]
+    {
+        assert!(!super::thinks_unasked(model), "{model}");
+    }
 }
 
 #[tokio::test]

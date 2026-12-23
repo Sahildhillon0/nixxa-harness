@@ -528,6 +528,10 @@ impl AnthropicBrain {
         if fallback {
             body["fallbacks"] = json!("default");
         }
+        if thinks_unasked(model) {
+            // These think whether asked or not, and leave the text empty unless asked for it.
+            body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+        }
         if let Some(effort) = self.config.effort {
             body["output_config"] = json!({ "effort": effort.as_str() });
         }
@@ -570,6 +574,15 @@ impl Brain for AnthropicBrain {
             }
         })
     }
+}
+
+/// Whether `model` (a cloud's id for it included) thinks when the request doesn't say. Asking
+/// these for a summary changes only what is shown (D-204); older models would start thinking, or
+/// refuse the request.
+fn thinks_unasked(model: &str) -> bool {
+    const FAMILIES: [&str; 5] =
+        ["claude-fable-5", "claude-mythos-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5"];
+    model.find("claude-").is_some_and(|at| FAMILIES.iter().any(|family| model[at..].starts_with(family)))
 }
 
 /// Reads (a bounded amount of) an error body and maps it.

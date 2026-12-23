@@ -120,9 +120,8 @@ impl Decoder {
             items.push(Ok(BrainEvent::TextDelta { text: piece.to_string() }));
         }
         // Reasoning is shown while it streams; the provider's own form isn't kept here.
-        let reasoning = delta["reasoning"].as_str().or_else(|| delta["reasoning_content"].as_str());
-        if let Some(piece) = reasoning.filter(|p| !p.is_empty()) {
-            items.push(Ok(BrainEvent::ReasoningDelta { text: piece.to_string() }));
+        if let Some(text) = reasoning_text(delta) {
+            items.push(Ok(BrainEvent::ReasoningDelta { text }));
         }
         if let Some(pieces) = delta["tool_calls"].as_array() {
             for piece in pieces {
@@ -273,6 +272,19 @@ fn prompted_id() -> String {
     let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     format!("prompted-{stamp:x}-{n}")
+}
+
+/// The readable reasoning in a delta: `reasoning` (OpenRouter, Groq) or `reasoning_content`
+/// (DeepSeek, Qwen), else the text or summaries in `reasoning_details`. An encrypted detail has
+/// nothing to show (D-204).
+fn reasoning_text(delta: &Value) -> Option<String> {
+    let plain = [&delta["reasoning"], &delta["reasoning_content"]];
+    if let Some(text) = plain.into_iter().filter_map(Value::as_str).find(|text| !text.is_empty()) {
+        return Some(text.to_string());
+    }
+    let details = delta["reasoning_details"].as_array()?;
+    let text: String = details.iter().filter_map(|d| d["text"].as_str().or_else(|| d["summary"].as_str())).collect();
+    Some(text).filter(|text| !text.is_empty())
 }
 
 fn malformed(why: &str) -> BrainError {
