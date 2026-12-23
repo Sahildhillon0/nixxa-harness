@@ -53,8 +53,9 @@ What Nixxa can do, and what is still to come. New features are added here as the
   disconnect, retry and sign-in wait on a lifecycle API in the MCP client.
 - **Thinking line**: while the model reasons, a `+ Thinking… 12s` line with moving dots and the
   seconds so far, expandable with `ctrl+x` or a click to show the reasoning as it streams (from the
-  providers that send it: Anthropic's thinking, OpenAI-compatible `reasoning` deltas). Gemini's
-  thought summaries stay hidden.
+  providers that send it: Anthropic's thinking summaries, OpenAI-compatible `reasoning` deltas). A
+  model that sends none, or only encrypted reasoning, is said to. Gemini's thought summaries stay
+  hidden.
 
 ## In progress
 
